@@ -345,7 +345,33 @@ async fn docker_cua_unavailable_degrades_gracefully_without_blocking_chat_or_rou
         .unwrap();
     let th_id = th["id"].as_str().unwrap().to_string();
 
-    // Subscribe to thread SSE stream before sending message
+    // First, a plain memory turn does NOT need the Computer and leaves sandbox stopped without touching Docker!
+    let plain_send = http
+        .post(format!("{base}/api/threads/{th_id}/messages"))
+        .json(&json!({
+            "content": r#"Hello! [call:kbots.memory_write key="lazy_no_docker" content="skipped_computer_boot"]"#
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_send.status().as_u16(), 201);
+    let plain_asst = wait_for_assistant_done(&http, &base, &th_id).await;
+    assert_eq!(plain_asst["status"], "completed");
+
+    let sb_before_computer: Value = http
+        .get(format!("{base}/api/bots/{bot_id}/sandbox"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sb_before_computer["state"], "stopped",
+        "plain turn must not wake Docker sandbox: {sb_before_computer}"
+    );
+
+    // Subscribe to thread SSE stream before sending a turn that actually requests the Computer
     let sse_resp = http
         .get(format!("{base}/api/threads/{th_id}/stream"))
         .send()
@@ -357,7 +383,7 @@ async fn docker_cua_unavailable_degrades_gracefully_without_blocking_chat_or_rou
     let send = http
         .post(format!("{base}/api/threads/{th_id}/messages"))
         .json(&json!({
-            "content": r#"Hello! [call:kbots.memory_write key="degraded" content="chat_works_without_docker"]"#
+            "content": r#"[call:cua.get_desktop_state] [call:kbots.memory_write key="degraded" content="chat_works_without_docker"]"#
         }))
         .send()
         .await

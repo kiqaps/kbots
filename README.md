@@ -6,7 +6,7 @@
 
 Each bot gets:
 - **BYOS Agent Runtime (ACP v1 over stdio)** — drive host-installed CLIs (`claude`, `codex`, `opencode`, `gemini`, or custom ACP agents) using your own subscriptions, plus a deterministic offline ACP emulator.
-- **Persistent Linux Bot Computer (Cua Docker Sandbox)** — on-demand `ghcr.io/trycua/linux:24.04` container with desktop GUI stream, interactive xterm.js PTY terminal, file explorer, and persistent `/home/cua/workspace` volume.
+- **Persistent Linux Bot Computer (Cua Docker Sandbox)** — optional, on-demand `ghcr.io/trycua/linux:24.04` container with desktop GUI stream, interactive xterm.js PTY terminal, file explorer, persistent `/home/cua/workspace` volume, lazy wake on tool call, and automatic idle shutdown (default 15 minutes, configurable via `--sandbox-idle-timeout-secs` / `KBOTS_SANDBOX_IDLE_TIMEOUT_SECS` or per bot).
 - **Routines Scheduler & Internal `kbots` MCP** — 5-field cron + IANA timezone schedules, one-shot timers, HMAC-SHA256 signed webhooks, integration event subscriptions, and 14 built-in MCP tools (`sandbox_*`, `routines_*`, `memory_*`, `notify_user`) so bots can self-schedule and manage durable FTS5 memory.
 - **Pluggable Integrations** — Streamable HTTP MCP (`2025-06-18`), owner-only local stdio MCP, Slack, and GitHub connectors with ChaCha20-Poly1305 encrypted secrets.
 - **Local Auth & RBAC** — Argon2id password hashing, HttpOnly sessions, SHA-256 `kb_...` API tokens, owner/member roles, and loopback-only `--dev-no-auth`.

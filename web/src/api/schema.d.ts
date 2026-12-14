@@ -1215,6 +1215,9 @@ export interface components {
             bot_id: string;
             error_message?: string | null;
             external_id?: string | null;
+            idle_shutdown_at?: string | null;
+            /** Format: int64 */
+            idle_timeout_secs?: number | null;
             last_active_at?: string | null;
             provider: components["schemas"]["SandboxKind"];
             state: components["schemas"]["SandboxState"];
@@ -1222,6 +1225,8 @@ export interface components {
         };
         SandboxSystemProbe: {
             cua_image_present: boolean;
+            /** Format: int64 */
+            default_idle_timeout_secs?: number;
             default_image: string;
             docker_available: boolean;
             docker_endpoint?: string | null;
@@ -2020,6 +2025,13 @@ export interface operations {
         responses: {
             /** @description WebSocket live PNG desktop stream */
             101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bot Computer is not currently running */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

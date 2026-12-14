@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
-use kbots_core::{DesktopInput, FileEntry, PtyInput};
+use kbots_core::{DesktopInput, FileEntry, PtyInput, SandboxHandle};
 use kbots_db::repos;
 use kbots_sandbox::SandboxStatusSummary;
 use serde::Deserialize;
@@ -177,7 +177,10 @@ pub async fn send_screen_input(
     path = "/api/bots/{id}/sandbox/screen/stream",
     tag = "computer",
     params(("id" = String, Path, description = "Bot ID")),
-    responses((status = 101, description = "WebSocket live PNG desktop stream"))
+    responses(
+        (status = 101, description = "WebSocket live PNG desktop stream"),
+        (status = 409, description = "Bot Computer is not currently running")
+    )
 )]
 pub async fn screen_stream_ws(
     State(state): State<Arc<AppState>>,
@@ -191,8 +194,17 @@ pub async fn screen_stream_ws(
             "Bot Computer is disabled for this bot. Enable a Computer provider in Bot Settings first.",
         ));
     }
+    let Some(handle) = state
+        .sandboxes
+        .running_handle(&auth.workspace_id, &bot_id)
+        .await?
+    else {
+        return Err(ApiError::conflict(
+            "Bot Computer is currently powered off. Start it manually or wait for the bot to wake it on demand.",
+        ));
+    };
     let ws_id = auth.workspace_id.clone();
-    Ok(ws.on_upgrade(move |socket| handle_screen_stream(socket, state, ws_id, bot_id)))
+    Ok(ws.on_upgrade(move |socket| handle_screen_stream(socket, state, ws_id, bot_id, handle)))
 }
 
 async fn handle_screen_stream(
@@ -200,28 +212,17 @@ async fn handle_screen_stream(
     state: Arc<AppState>,
     workspace_id: String,
     bot_id: String,
+    handle: SandboxHandle,
 ) {
     let started = Instant::now();
     let shutdown = state.shutdown.clone();
     if shutdown.is_cancelled() {
         return;
     }
-    let (handle, _lease) = match state.sandboxes.acquire_lease(&workspace_id, &bot_id).await {
-        Ok(res) => res,
-        Err(e) => {
-            tracing::warn!(
-                target: "kbots_server::computer",
-                workspace_id = %workspace_id,
-                bot_id = %bot_id,
-                error = %e,
-                "failed to acquire sandbox lease for desktop screen stream"
-            );
-            return;
-        }
-    };
     let Ok(provider) = state.sandboxes.provider_for(&handle.provider) else {
         return;
     };
+    let mut stop_rx = state.sandboxes.subscribe_stop(&bot_id);
 
     tracing::info!(
         target: "kbots_server::computer",
@@ -240,6 +241,10 @@ async fn handle_screen_stream(
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
+            }
+            _ = stop_rx.recv() => {
                 let _ = sender.send(Message::Close(None)).await;
                 break;
             }
@@ -338,7 +343,7 @@ async fn handle_terminal_ws(
     if shutdown.is_cancelled() {
         return;
     }
-    let (mut pty, _lease) = match state
+    let mut pty = match state
         .sandboxes
         .open_pty(&workspace_id, &bot_id, cols, rows)
         .await
@@ -357,6 +362,8 @@ async fn handle_terminal_ws(
             return;
         }
     };
+    let mut stop_rx_in = state.sandboxes.subscribe_stop(&bot_id);
+    let mut stop_rx_out = state.sandboxes.subscribe_stop(&bot_id);
 
     tracing::info!(
         target: "kbots_server::computer",
@@ -370,7 +377,11 @@ async fn handle_terminal_ws(
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let shutdown_out = shutdown.clone();
+    let state_out = state.clone();
+    let ws_out = workspace_id.clone();
+    let bot_out = bot_id.clone();
     let mut out_task = tokio::spawn(async move {
+        let mut last_db_touch = Instant::now();
         loop {
             tokio::select! {
                 biased;
@@ -378,8 +389,17 @@ async fn handle_terminal_ws(
                     let _ = ws_tx.send(Message::Close(None)).await;
                     break;
                 }
+                _ = stop_rx_out.recv() => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
                 chunk = pty.rx.recv() => match chunk {
                     Some(chunk) => {
+                        state_out.sandboxes.record_activity_in_memory(&bot_out);
+                        if last_db_touch.elapsed() >= Duration::from_secs(15) {
+                            last_db_touch = Instant::now();
+                            state_out.sandboxes.touch_activity(&ws_out, &bot_out).await;
+                        }
                         if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
                             break;
                         }
@@ -390,10 +410,12 @@ async fn handle_terminal_ws(
         }
     });
 
+    let mut last_db_touch_in = Instant::now();
     loop {
         let msg = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
+            _ = stop_rx_in.recv() => break,
             incoming = ws_rx.next() => match incoming {
                 Some(Ok(msg)) => msg,
                 _ => break,
@@ -401,6 +423,11 @@ async fn handle_terminal_ws(
         };
         match msg {
             Message::Text(text) => {
+                state.sandboxes.record_activity_in_memory(&bot_id);
+                if last_db_touch_in.elapsed() >= Duration::from_secs(15) {
+                    last_db_touch_in = Instant::now();
+                    state.sandboxes.touch_activity(&workspace_id, &bot_id).await;
+                }
                 if let Ok(ctrl) = serde_json::from_str::<TerminalControlMsg>(&text) {
                     if ctrl.kind == "resize"
                         && let (Some(c), Some(r)) = (ctrl.cols, ctrl.rows)
@@ -418,6 +445,11 @@ async fn handle_terminal_ws(
                 let _ = pty.tx.send(PtyInput::Data(text.as_bytes().to_vec())).await;
             }
             Message::Binary(bin) => {
+                state.sandboxes.record_activity_in_memory(&bot_id);
+                if last_db_touch_in.elapsed() >= Duration::from_secs(15) {
+                    last_db_touch_in = Instant::now();
+                    state.sandboxes.touch_activity(&workspace_id, &bot_id).await;
+                }
                 let _ = pty.tx.send(PtyInput::Data(bin.to_vec())).await;
             }
             Message::Close(_) => break,

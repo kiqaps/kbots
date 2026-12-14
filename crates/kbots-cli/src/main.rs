@@ -91,6 +91,13 @@ enum Commands {
         emulator_mode: bool,
         #[arg(long, env = "KBOTS_WEB_DIR")]
         web_dir: Option<PathBuf>,
+        /// Idle timeout in seconds before automatically stopping unused Bot Computers (0 disables default auto-stop)
+        #[arg(
+            long,
+            default_value_t = kbots_server::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
+            env = "KBOTS_SANDBOX_IDLE_TIMEOUT_SECS"
+        )]
+        sandbox_idle_timeout_secs: u64,
     },
     /// Inspect, filter, or live-tail persisted structured JSONL logs
     Logs {
@@ -288,6 +295,7 @@ async fn run_command(
             dev_no_auth,
             emulator_mode,
             web_dir,
+            sandbox_idle_timeout_secs,
         } => {
             tracing::info!(
                 target: "kbots_cli::startup",
@@ -298,6 +306,7 @@ async fn run_command(
                 db_path = %db_path.display(),
                 dev_no_auth,
                 emulator_mode,
+                sandbox_idle_timeout_secs,
                 log_file = ?log_hub.as_ref().and_then(|h| h.log_file_path()),
                 log_filter = ?log_hub.as_ref().map(|h| h.current_filter()),
                 "starting kbots single-binary server"
@@ -309,6 +318,7 @@ async fn run_command(
                 dev_no_auth,
                 emulator_mode,
                 web_dir,
+                sandbox_idle_timeout_secs,
                 log_hub,
             })
             .await?;

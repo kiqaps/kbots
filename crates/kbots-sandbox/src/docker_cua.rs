@@ -53,6 +53,12 @@ pub struct SandboxSystemProbe {
     pub pull_progress_pct: Option<u8>,
     #[serde(default)]
     pub pull_error: Option<String>,
+    #[serde(default = "default_idle_timeout_secs_value")]
+    pub default_idle_timeout_secs: u64,
+}
+
+fn default_idle_timeout_secs_value() -> u64 {
+    crate::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1028,6 +1034,7 @@ impl DockerCuaProvider {
                     pull_status: None,
                     pull_progress_pct: None,
                     pull_error: None,
+                    default_idle_timeout_secs: crate::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
                 };
             }
         };
@@ -1048,6 +1055,7 @@ impl DockerCuaProvider {
                     pull_status: None,
                     pull_progress_pct: None,
                     pull_error: None,
+                    default_idle_timeout_secs: crate::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
                 };
             }
         };
@@ -1067,6 +1075,7 @@ impl DockerCuaProvider {
                     pull_status: None,
                     pull_progress_pct: None,
                     pull_error: None,
+                    default_idle_timeout_secs: crate::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
                 };
             }
         };
@@ -1127,6 +1136,7 @@ impl DockerCuaProvider {
             pull_status,
             pull_progress_pct,
             pull_error,
+            default_idle_timeout_secs: crate::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
         }
     }
 

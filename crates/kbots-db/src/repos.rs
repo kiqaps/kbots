@@ -1129,6 +1129,19 @@ pub async fn touch_sandbox_activity(pool: &DbPool, workspace_id: &str, bot_id: &
     Ok(())
 }
 
+pub async fn reconcile_orphaned_creating_sandboxes(pool: &DbPool) -> Result<u64> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE sandboxes SET state = 'stopped', error_message = NULL, updated_at = ?
+         WHERE state = 'creating'",
+    )
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(res.rows_affected())
+}
+
 // ---------- Routines & Routine Runs ----------
 
 pub struct CreateRoutineParams<'a> {

@@ -228,13 +228,19 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
           } else if (type === "thinking_delta") {
             base.thinking += String(parsed.data.text ?? "");
           } else if (type === "tool_call_start") {
+            const serverName = String(parsed.data.server_name ?? "mcp");
+            const toolName = String(parsed.data.tool_name ?? "tool");
             base.tools.push({
               id: String(parsed.data.id ?? ""),
-              server_name: String(parsed.data.server_name ?? "mcp"),
-              tool_name: String(parsed.data.tool_name ?? "tool"),
+              server_name: serverName,
+              tool_name: toolName,
               arguments_json: parsed.data.arguments_json,
               status: "running",
             });
+            if (serverName === "cua" || toolName.startsWith("sandbox_")) {
+              void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
+              void qc.invalidateQueries({ queryKey: ["bots"] });
+            }
           } else if (type === "tool_call_result") {
             const tid = String(parsed.data.id ?? "");
             const idx = base.tools.findIndex((t) => t.id === tid);

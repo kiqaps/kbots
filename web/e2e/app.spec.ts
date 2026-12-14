@@ -673,3 +673,90 @@ test("optional computer: bot with Computer disabled chats, saves memory, and ren
   await expect(page.locator("#bot-sandbox")).toHaveValue("none");
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 });
+
+test("idle computer lifecycle: starts off, stays off for plain chat, wakes on demand, stops cleanly & persists idle timeout", async ({
+  page,
+}, testInfo) => {
+  const isMobile = testInfo.project.name.includes("mobile");
+  const tag = isMobile ? "Mobile" : "Desktop";
+  const botName = `IdleComputerBot ${tag}`;
+
+  await page.goto("/");
+  await openNewBotDialog(page, isMobile);
+  await page.fill("#bot-name", botName);
+  await page.fill("#bot-desc", "Bot with on-demand idle-shutdown Computer");
+  await page.selectOption("#bot-harness", "emulator");
+  await page.selectOption("#bot-sandbox", "emulator_cua");
+  await expect(page.getByTestId("bot-sandbox-idle-timeout")).toBeVisible();
+  await page.selectOption("#bot-sandbox-idle-timeout", "300");
+  await page.getByTestId("bot-form").locator('button[type="submit"]').click();
+
+  await expect(page.getByTestId("active-bot-name")).toHaveText(botName);
+
+  // 1. Computer starts powered off (sleeping) and does NOT auto-start when viewing Computer panel
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-computer").click();
+  } else {
+    await page.getByTestId("right-tab-computer").click();
+  }
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("stopped", {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("computer-sleeping-state")).toBeVisible();
+  await expect(page.getByTestId("computer-idle-policy")).toContainText("5 min");
+  await assertNoHorizontalOverflow(page);
+
+  // 2. Plain chat turn (no Computer tools) keeps the Computer powered off
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-chat").click();
+  }
+  await page.getByTestId("chat-input").fill("Just a quick question without Computer tools");
+  await page.getByTestId("chat-send-btn").click();
+  await expect(page.getByTestId("chat-msg-assistant").first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });
+
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-computer").click();
+  }
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("stopped");
+  await expect(page.getByTestId("computer-sleeping-state")).toBeVisible();
+
+  // 3. Chat turn using a Cua tool wakes the Computer on demand
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-chat").click();
+  }
+  await page
+    .getByTestId("chat-input")
+    .fill('Wake computer [call:cua.browser_navigate url="https://lazy-wake.kbots.dev"]');
+  await page.getByTestId("chat-send-btn").click();
+  await expect(page.getByTestId("tool-call-card").first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });
+
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-computer").click();
+  }
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("running", {
+    timeout: 15_000,
+  });
+  await expect(page.getByTestId("computer-screen-img")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("sandbox-idle-indicator")).toBeVisible();
+
+  // 4. Stopping the Computer keeps it powered off (does NOT auto-reconnect and restart!)
+  await page.getByRole("button", { name: "Stop" }).click();
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("stopped", {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("computer-sleeping-state")).toBeVisible();
+  await page.waitForTimeout(2000);
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("stopped");
+
+  // 5. Manual Start Computer button wakes it cleanly, and edit dialog hydrates 5 min idle timeout
+  await page.getByTestId("computer-wake-btn").click();
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("running", {
+    timeout: 15_000,
+  });
+
+  await openEditBotDialog(page, isMobile, botName);
+  await expect(page.getByTestId("bot-sandbox-idle-timeout")).toHaveValue("300");
+  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
+});

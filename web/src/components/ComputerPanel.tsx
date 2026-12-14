@@ -4,6 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import {
+  Clock,
   Download,
   FileText,
   Folder,
@@ -12,6 +13,7 @@ import {
   MonitorOff,
   Play,
   Plus,
+  Power,
   RefreshCw,
   RotateCcw,
   Save,
@@ -27,12 +29,41 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
-function ScreenView({ botId, agentTurnActive }: { botId: string; agentTurnActive: boolean }) {
+function formatIdleDuration(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs}h ${rem}m` : `${hrs} hr`;
+}
+
+function formatShutdownEta(iso: string): string {
+  const diffMs = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(diffMs) || diffMs <= 30_000) return "soon";
+  const mins = Math.ceil(diffMs / 60_000);
+  if (mins < 60) return `in ~${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `in ~${hrs}h ${rem}m` : `in ~${hrs}h`;
+}
+
+function ScreenView({
+  botId,
+  agentTurnActive,
+  onStreamClosed,
+}: {
+  botId: string;
+  agentTurnActive: boolean;
+  onStreamClosed?: () => void;
+}) {
   const [imgUrl, setImgUrl] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [typeText, setTypeText] = useState("");
   const [inputErr, setInputErr] = useState<string | null>(null);
   const urlRef = useRef<string | null>(null);
+  const onClosedRef = useRef(onStreamClosed);
+  onClosedRef.current = onStreamClosed;
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -54,7 +85,8 @@ function ScreenView({ botId, agentTurnActive }: { botId: string; agentTurnActive
       ws.onclose = () => {
         setConnected(false);
         if (!closed) {
-          setTimeout(connect, 1500);
+          // Refresh sandbox status instead of blindly reconnecting and waking a stopped sandbox.
+          onClosedRef.current?.();
         }
       };
     }
@@ -461,6 +493,13 @@ export function ComputerPanel({
   const st = statusQuery.data;
   const isDisabled = st?.provider === "none" || st?.state === "disabled";
   const isErrored = st?.state === "error";
+  const isCreating = st?.state === "creating";
+  const isSleeping =
+    !isDisabled &&
+    !isErrored &&
+    !isCreating &&
+    Boolean(st) &&
+    st?.state !== "running";
 
   const providerLabel =
     st?.provider === "none"
@@ -476,11 +515,22 @@ export function ComputerPanel({
     queryFn: async () => (await api.GET("/api/system/sandboxes")).data ?? null,
   });
 
+  const idleStatusLabel =
+    st?.state === "running"
+      ? st.agent_turn_active || (st.active_leases ?? 0) > 0
+        ? "Active"
+        : st.idle_shutdown_at
+          ? `Auto-stops ${formatShutdownEta(st.idle_shutdown_at)}`
+          : typeof st.idle_timeout_secs === "number"
+            ? `Auto-stops after ${formatIdleDuration(st.idle_timeout_secs)}`
+            : "Always on"
+      : null;
+
   return (
     <div className="p-3 space-y-3 h-full overflow-y-auto">
       {/* Sandbox Status Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2.5 bg-card">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Badge
             variant={
               st?.state === "running"
@@ -494,6 +544,15 @@ export function ComputerPanel({
             {st?.state ?? "loading"}
           </Badge>
           <Badge variant="outline">{providerLabel}</Badge>
+          {idleStatusLabel ? (
+            <span
+              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+              data-testid="sandbox-idle-indicator"
+            >
+              <Clock className="h-3 w-3 shrink-0" />
+              {idleStatusLabel}
+            </span>
+          ) : null}
         </div>
         {!isDisabled ? (
           <div className="flex items-center gap-1">
@@ -509,7 +568,7 @@ export function ComputerPanel({
             <Button
               size="sm"
               variant="outline"
-              disabled={busy || !st}
+              disabled={busy || !st || isSleeping}
               onClick={() => void runAction("stop")}
             >
               <Square className="h-3.5 w-3.5" />
@@ -527,7 +586,7 @@ export function ComputerPanel({
         ) : null}
       </div>
 
-      {!isDisabled && st?.state === "creating" ? (
+      {!isDisabled && isCreating ? (
         <div
           className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-2.5 text-xs space-y-1.5"
           data-testid="sandbox-creating-banner"
@@ -644,6 +703,59 @@ export function ComputerPanel({
         <p className="p-4 text-xs text-muted-foreground text-center">
           Checking Bot Computer status...
         </p>
+      ) : isCreating ? null : isSleeping ? (
+        <div
+          className="rounded-lg border border-dashed bg-muted/20 p-6 text-center space-y-3"
+          data-testid="computer-sleeping-state"
+        >
+          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+            <Power className="h-5 w-5" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-medium">Bot Computer is powered off</p>
+            <p className="text-xs text-muted-foreground">
+              To save resources, the Computer shuts down when idle and wakes automatically whenever
+              the bot needs desktop, terminal, or workspace file tools. Your workspace files stay
+              preserved.
+            </p>
+            <p
+              className="text-[11px] text-muted-foreground pt-0.5"
+              data-testid="computer-idle-policy"
+            >
+              {typeof st.idle_timeout_secs === "number"
+                ? `Auto-shutdown after ${formatIdleDuration(st.idle_timeout_secs)} of inactivity`
+                : "Auto-shutdown disabled (stays running once started)"}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              onClick={() => void runAction("start")}
+              data-testid="computer-wake-btn"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5 mr-1.5" />
+              )}
+              {busy ? "Starting..." : "Start Computer"}
+            </Button>
+            {onEditBot ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={onEditBot}
+                data-testid="computer-idle-settings-btn"
+              >
+                <Settings2 className="h-3.5 w-3.5 mr-1.5" />
+                Idle Settings
+              </Button>
+            ) : null}
+          </div>
+        </div>
       ) : (
         <Tabs defaultValue="screen">
           <TabsList className="w-full grid grid-cols-3">
@@ -662,7 +774,14 @@ export function ComputerPanel({
           </TabsList>
 
           <TabsContent value="screen">
-            <ScreenView botId={botId} agentTurnActive={Boolean(st.agent_turn_active)} />
+            <ScreenView
+              botId={botId}
+              agentTurnActive={Boolean(st.agent_turn_active)}
+              onStreamClosed={() => {
+                void qc.invalidateQueries({ queryKey: ["bots", botId, "sandbox"] });
+                void qc.invalidateQueries({ queryKey: ["bots"] });
+              }}
+            />
           </TabsContent>
           <TabsContent value="terminal">
             <TerminalView botId={botId} />
