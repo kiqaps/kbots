@@ -363,7 +363,10 @@ pub async fn handle_cua_mcp(
                     return Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32000, "message": e.to_string() }
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": e.to_string() }]
+                        }
                     }))
                     .into_response();
                 }
@@ -374,9 +377,12 @@ pub async fn handle_cua_mcp(
                 return Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": {
-                        "code": -32000,
-                        "message": "Bot Computer is disabled for this bot."
+                    "result": {
+                        "isError": true,
+                        "content": [{
+                            "type": "text",
+                            "text": "Bot Computer is disabled for this bot."
+                        }]
                     }
                 }))
                 .into_response();
@@ -500,7 +506,10 @@ pub async fn handle_cua_mcp(
                 Err(e) => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "error": { "code": -32000, "message": e.to_string() }
+                    "result": {
+                        "isError": true,
+                        "content": [{ "type": "text", "text": e.to_string() }]
+                    }
                 }))
                 .into_response(),
             }

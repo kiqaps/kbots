@@ -36,6 +36,8 @@ interface StreamOverlay {
   text: string;
   thinking: string;
   tools: ToolEvent[];
+  inputTokens?: number | null;
+  outputTokens?: number | null;
   status: "streaming" | "completed" | "failed" | "cancelled";
 }
 
@@ -258,6 +260,16 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
             if (typeof parsed.data.content === "string" && parsed.data.content.length >= base.text.length) {
               base.text = parsed.data.content;
             }
+            if (typeof parsed.data.thinking_content === "string" && parsed.data.thinking_content.length >= base.thinking.length) {
+              base.thinking = parsed.data.thinking_content;
+            }
+            const usage = parsed.data.usage as
+              | { input_tokens?: number | null; output_tokens?: number | null }
+              | undefined;
+            if (usage) {
+              base.inputTokens = usage.input_tokens ?? base.inputTokens;
+              base.outputTokens = usage.output_tokens ?? base.outputTokens;
+            }
             void qc.invalidateQueries({ queryKey: ["threads", threadId, "messages"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "routines"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "memories"] });
@@ -305,6 +317,9 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
       return {
         ...m,
         content: overlay.text || m.content,
+        thinking_content: overlay.thinking || m.thinking_content,
+        input_tokens: overlay.inputTokens ?? m.input_tokens,
+        output_tokens: overlay.outputTokens ?? m.output_tokens,
         status: overlay.status,
         tool_events_json:
           overlay.tools.length > 0 ? JSON.stringify(overlay.tools) : m.tool_events_json,
@@ -462,6 +477,20 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
                       : "border bg-card text-card-foreground"
                   }`}
                 >
+                  {!isUser && msg.thinking_content ? (
+                    <details
+                      className="mb-2 rounded-md border bg-muted/40 px-2.5 py-1.5 text-xs"
+                      data-testid="msg-thinking-block"
+                    >
+                      <summary className="cursor-pointer select-none font-medium text-muted-foreground">
+                        Thinking{msg.status === "streaming" ? "..." : ""}
+                      </summary>
+                      <p className="mt-1.5 whitespace-pre-wrap text-[11px] text-muted-foreground leading-relaxed">
+                        {msg.thinking_content}
+                      </p>
+                    </details>
+                  ) : null}
+
                   {tools.length > 0 ? (
                     <div className="mb-2">
                       {tools.map((t, idx) => (
@@ -508,7 +537,9 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
                           </p>
                           {onOpenSystemSettings &&
                           msg.error_message &&
-                          /docker|sandbox/i.test(msg.error_message) ? (
+                          /docker|sandbox|llm provider|openai|oauth|reconnect|api key/i.test(
+                            msg.error_message,
+                          ) ? (
                             <Button
                               type="button"
                               size="sm"
@@ -521,6 +552,17 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
                           ) : null}
                         </div>
                       )}
+                    </div>
+                  ) : null}
+
+                  {!isUser &&
+                  (msg.input_tokens != null || msg.output_tokens != null) ? (
+                    <div
+                      className="mt-1.5 flex items-center gap-2 text-[10px] text-muted-foreground"
+                      data-testid="msg-token-usage"
+                    >
+                      {msg.input_tokens != null ? <span>{msg.input_tokens} in</span> : null}
+                      {msg.output_tokens != null ? <span>{msg.output_tokens} out</span> : null}
                     </div>
                   ) : null}
                 </div>

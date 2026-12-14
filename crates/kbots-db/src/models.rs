@@ -104,6 +104,9 @@ pub struct MessageRow {
     pub tool_events_json: String,
     pub status: String,
     pub error_message: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub thinking_content: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
 }
@@ -228,4 +231,19 @@ pub struct WebhookEventRow {
     pub status: String,
     pub received_at: String,
     pub processed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct LlmProviderRow {
+    pub id: String,
+    pub workspace_id: String,
+    pub kind: String,
+    pub name: String,
+    pub config_json: String,
+    #[serde(skip_serializing)]
+    pub encrypted_secrets_blob: Option<Vec<u8>>,
+    pub is_default: i64,
+    pub enabled: i64,
+    pub created_at: String,
+    pub updated_at: String,
 }

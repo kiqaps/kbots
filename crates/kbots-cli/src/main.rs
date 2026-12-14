@@ -132,7 +132,7 @@ enum Commands {
         #[arg(short = 'f', long, default_value_t = false)]
         follow: bool,
     },
-    /// Run the local stateful emulator cluster (ACP, Cua, Slack, GitHub)
+    /// Run the local stateful emulator cluster (Cua, Slack, GitHub)
     Emulators {
         #[arg(long, default_value_t = 19000)]
         port_base: u16,

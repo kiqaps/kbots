@@ -1,386 +1,213 @@
-use std::process::Stdio;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use axum::{Json, Router};
-use kbots_core::{AgentHarness, AgentStreamEvent, AgentTurnRequest, HostSecurityPolicy};
+use axum::{Json, response::IntoResponse};
+use kbots_core::{
+    AgentHarness, AgentStreamEvent, AgentTurnRequest, HarnessKind, HarnessSessionRef,
+    HostSecurityPolicy, McpServerConfig,
+};
 use kbots_emulators::EmulatorAgentHarness;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+fn base_request(driver_key: &str, user_message: &str) -> AgentTurnRequest {
+    AgentTurnRequest {
+        workspace_id: "ws-1".into(),
+        bot_id: "bot-1".into(),
+        thread_id: "thr-1".into(),
+        driver_key: driver_key.into(),
+        existing_session: None,
+        recent_history: vec![],
+        system_prompt: "You are a helpful test assistant.".into(),
+        user_message: user_message.into(),
+        model: None,
+        harness_config: json!({}),
+        mcp_servers: vec![],
+        security_policy: HostSecurityPolicy::SandboxOnly,
+        timeout: Duration::from_secs(10),
+    }
+}
+
 #[tokio::test]
-async fn agent_emulator_stdio_lifecycle_resume_cancel_and_mcp() {
-    let seen_initialized = Arc::new(Mutex::new(false));
-    let seen_flag = seen_initialized.clone();
+async fn emulator_probe_and_session_persistence_across_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("emu_state.json");
+
+    let harness = EmulatorAgentHarness::with_state_path(state_path.clone());
+    let probe = harness.probe().await.unwrap();
+    assert_eq!(probe.kind, HarnessKind::Emulator);
+    assert!(probe.available);
+
+    let (tx1, mut rx1) = mpsc::channel(32);
+    let mut req1 = base_request("emulator", "Hello deterministic runtime");
+    let res1 = harness
+        .run_turn(req1, tx1, CancellationToken::new())
+        .await
+        .unwrap();
+    let sess = res1.session.clone().expect("session established");
+    assert_eq!(sess.driver, "emulator");
+    assert!(res1.usage.is_some());
+
+    let mut events = vec![];
+    while let Ok(ev) = rx1.try_recv() {
+        events.push(ev);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentStreamEvent::Completed { .. }))
+    );
+
+    // Reload from disk into a fresh harness instance and resume the session.
+    let harness_reloaded = EmulatorAgentHarness::with_state_path(state_path);
+    let (tx2, _rx2) = mpsc::channel(32);
+    req1 = AgentTurnRequest {
+        existing_session: Some(HarnessSessionRef {
+            driver: sess.driver.clone(),
+            session_id: sess.session_id.clone(),
+        }),
+        ..base_request("emulator", "Second turn in same session")
+    };
+    let res2 = harness_reloaded
+        .run_turn(req1, tx2, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(res2.session.unwrap().session_id, sess.session_id);
+    assert!(res2.full_text.contains("turn=2") || res2.full_text.contains("Second turn"));
+}
+
+#[tokio::test]
+async fn emulator_executes_http_mcp_directives_cancellation_and_errors() {
+    let seen_tool_call = Arc::new(AtomicBool::new(false));
     let mcp_app = Router::new()
         .route(
             "/mcp",
             post(
-                |State(flag): State<Arc<Mutex<bool>>>,
+                |State(seen): State<Arc<AtomicBool>>,
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
-                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    assert_eq!(
+                        headers.get("x-test").and_then(|v| v.to_str().ok()),
+                        Some("secret-hdr")
+                    );
                     let id = body.get("id").cloned().unwrap_or(Value::Null);
-                    let mut resp_headers = HeaderMap::new();
-                    resp_headers.insert("mcp-session-id", "test-mcp-session-1".parse().unwrap());
+                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
                     match method {
-                        "initialize" => (
-                            resp_headers,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocolVersion": "2025-06-18",
-                                    "capabilities": { "tools": {} },
-                                    "serverInfo": { "name": "test-mcp", "version": "0.1.0" }
-                                }
-                            })),
-                        ),
-                        "notifications/initialized" => {
-                            assert_eq!(
-                                headers.get("mcp-session-id").and_then(|v| v.to_str().ok()),
-                                Some("test-mcp-session-1")
-                            );
-                            *flag.lock().await = true;
-                            (resp_headers, Json(json!({})))
-                        }
-                        "tools/list" => (
-                            resp_headers,
-                            Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": { "tools": [{ "name": "ping" }] }
-                            })),
-                        ),
-                        "tools/call" => {
-                            assert!(
-                                *flag.lock().await,
-                                "notifications/initialized must precede tools/call"
-                            );
-                            let tool = body
-                                .pointer("/params/name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            (
-                                resp_headers,
-                                Json(json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "content": [{ "type": "text", "text": format!("pong:{tool}") }]
+                        "initialize" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": kbots_core::MCP_PROTOCOL_VERSION,
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock", "version": "1.0" }
+                            }
+                        }))
+                        .into_response(),
+                        "tools/list" => Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "ping",
+                                    "description": "Ping test tool",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": { "msg": { "type": "string" } }
                                     }
-                                })),
-                            )
-                        }
-                        _ => (
-                            resp_headers,
+                                }]
+                            }
+                        }))
+                        .into_response(),
+                        "tools/call" => {
+                            seen.store(true, Ordering::SeqCst);
                             Json(json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "error": { "code": -32601, "message": "unknown" }
-                            })),
-                        ),
+                                "result": { "content": [{ "type": "text", "text": "pong" }] }
+                            }))
+                            .into_response()
+                        }
+                        _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                            .into_response(),
                     }
                 },
             ),
         )
-        .with_state(seen_flag);
+        .with_state(seen_tool_call.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mcp_addr = listener.local_addr().unwrap();
+    let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, mcp_app).await;
     });
 
-    let state_dir = tempfile::tempdir().unwrap();
-    let state_file = state_dir.path().join("acp_state.json");
-    let bin = env!("CARGO_BIN_EXE_kbots-emu-acp");
-
-    // Spawn 1: initialize (sandbox-only), session/new, call MCP tool + host_tool_probe
-    let mut child = Command::new(bin)
-        .env("KBOTS_EMU_ACP_STATE_PATH", &state_file)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false
-            }
-        }
-    });
-    stdin
-        .write_all(format!("{init_req}\n").as_bytes())
-        .await
-        .unwrap();
-    let init_line = stdout.next_line().await.unwrap().unwrap();
-    let init_resp: Value = serde_json::from_str(&init_line).unwrap();
-    assert_eq!(init_resp["result"]["protocolVersion"], 1);
-    assert_eq!(
-        init_resp["result"]["agentCapabilities"]["loadSession"],
-        true
-    );
-
-    let new_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": {
-            "cwd": "/tmp",
-            "mcpServers": [{
-                "type": "http",
-                "name": "kbots",
-                "url": format!("http://{mcp_addr}/mcp"),
-                "headers": [{ "name": "Authorization", "value": "Bearer test" }]
-            }]
-        }
-    });
-    stdin
-        .write_all(format!("{new_req}\n").as_bytes())
-        .await
-        .unwrap();
-    let new_line = stdout.next_line().await.unwrap().unwrap();
-    let new_resp: Value = serde_json::from_str(&new_line).unwrap();
-    let session_id = new_resp["result"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let prompt_req = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": "[simulate:host_tool_probe] [call:kbots.ping]" }]
-        }
-    });
-    stdin
-        .write_all(format!("{prompt_req}\n").as_bytes())
-        .await
-        .unwrap();
-
-    let mut saw_tool_start = false;
-    let mut saw_tool_result = false;
-    let mut collected = String::new();
-    loop {
-        let line = stdout.next_line().await.unwrap().unwrap();
-        let val: Value = serde_json::from_str(&line).unwrap();
-        if val.get("id") == Some(&json!(3)) {
-            assert_eq!(val["result"]["stopReason"], "end_turn");
-            break;
-        }
-        if val.get("method") == Some(&json!("session/update")) {
-            let u = &val["params"]["update"];
-            match u["sessionUpdate"].as_str() {
-                Some("tool_call") => saw_tool_start = true,
-                Some("tool_call_update") => saw_tool_result = true,
-                Some("agent_message_chunk") => {
-                    collected.push_str(u["content"]["text"].as_str().unwrap_or(""));
-                }
-                _ => {}
-            }
-        }
-    }
-    assert!(saw_tool_start && saw_tool_result);
-    assert!(collected.contains("HOST_POLICY_OK"));
-    assert!(collected.contains("pong:ping"));
-    assert!(*seen_initialized.lock().await);
-
-    drop(stdin);
-    let _ = child.wait().await;
-
-    // Spawn 2: fresh process resumes session via session/load and cancels a slow prompt
-    let mut child2 = Command::new(bin)
-        .env("KBOTS_EMU_ACP_STATE_PATH", &state_file)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin2 = child2.stdin.take().unwrap();
-    let mut stdout2 = BufReader::new(child2.stdout.take().unwrap()).lines();
-
-    stdin2
-        .write_all(format!("{init_req}\n").as_bytes())
-        .await
-        .unwrap();
-    let _ = stdout2.next_line().await.unwrap().unwrap();
-
-    let load_req = json!({
-        "jsonrpc": "2.0",
-        "id": 10,
-        "method": "session/load",
-        "params": { "sessionId": session_id, "cwd": "/tmp", "mcpServers": [] }
-    });
-    stdin2
-        .write_all(format!("{load_req}\n").as_bytes())
-        .await
-        .unwrap();
-    let load_line = stdout2.next_line().await.unwrap().unwrap();
-    let load_resp: Value = serde_json::from_str(&load_line).unwrap();
-    assert_eq!(load_resp["result"]["sessionId"], session_id);
-
-    let slow_req = json!({
-        "jsonrpc": "2.0",
-        "id": 11,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": session_id,
-            "prompt": [{ "type": "text", "text": "[simulate:slow ms=5000]" }]
-        }
-    });
-    stdin2
-        .write_all(format!("{slow_req}\n").as_bytes())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let cancel_req = json!({
-        "jsonrpc": "2.0",
-        "method": "session/cancel",
-        "params": { "sessionId": session_id }
-    });
-    stdin2
-        .write_all(format!("{cancel_req}\n").as_bytes())
-        .await
-        .unwrap();
-
-    loop {
-        let line = stdout2.next_line().await.unwrap().unwrap();
-        let val: Value = serde_json::from_str(&line).unwrap();
-        if val.get("id") == Some(&json!(11)) {
-            assert_eq!(val["result"]["stopReason"], "cancelled");
-            break;
-        }
-    }
-
-    drop(stdin2);
-    let _ = child2.wait().await;
-}
-
-#[tokio::test]
-async fn agent_emulator_detects_host_policy_violation_and_in_process_harness_works() {
-    let bin = env!("CARGO_BIN_EXE_kbots-emu-acp");
-    let mut child = Command::new(bin)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-
-    // Unsafe client capabilities: terminal = true
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": true, "writeTextFile": false },
-                "terminal": true
-            }
-        }
-    });
-    stdin
-        .write_all(format!("{init_req}\n").as_bytes())
-        .await
-        .unwrap();
-    let _ = stdout.next_line().await.unwrap().unwrap();
-
-    let new_req = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": { "cwd": "/tmp", "mcpServers": [] }
-    });
-    stdin
-        .write_all(format!("{new_req}\n").as_bytes())
-        .await
-        .unwrap();
-    let new_resp: Value =
-        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
-    let sid = new_resp["result"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let probe_req = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "session/prompt",
-        "params": {
-            "sessionId": sid,
-            "prompt": [{ "type": "text", "text": "[simulate:host_tool_probe]" }]
-        }
-    });
-    stdin
-        .write_all(format!("{probe_req}\n").as_bytes())
-        .await
-        .unwrap();
-
-    loop {
-        let line = stdout.next_line().await.unwrap().unwrap();
-        let val: Value = serde_json::from_str(&line).unwrap();
-        if val.get("id") == Some(&json!(3)) {
-            assert!(val.get("error").is_some());
-            assert!(
-                val["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("HOST_POLICY_VIOLATION")
-            );
-            break;
-        }
-    }
-    drop(stdin);
-    let _ = child.wait().await;
-
-    // Also verify in-process EmulatorAgentHarness
     let harness = EmulatorAgentHarness::new();
+    let mut headers = BTreeMap::new();
+    headers.insert("x-test".to_string(), "secret-hdr".to_string());
+
+    let mut req = base_request("emulator", r#"[call:mock.ping msg="hi"]"#);
+    req.mcp_servers = vec![McpServerConfig::Http {
+        name: "mock".to_string(),
+        url: format!("http://{addr}/mcp"),
+        headers,
+    }];
+
     let (tx, mut rx) = mpsc::channel(32);
     let res = harness
-        .run_turn(
-            AgentTurnRequest {
-                workspace_id: "ws1".into(),
-                bot_id: "bot1".into(),
-                thread_id: "th1".into(),
-                driver_key: "emulator".into(),
-                existing_session: None,
-                recent_history: vec![],
-                system_prompt: "be helpful".into(),
-                user_message: "hello world".into(),
-                model: None,
-                harness_config: json!({}),
-                mcp_servers: vec![],
-                security_policy: HostSecurityPolicy::SandboxOnly,
-                timeout: Duration::from_secs(10),
-            },
-            tx,
-            CancellationToken::new(),
-        )
+        .run_turn(req, tx, CancellationToken::new())
         .await
         .unwrap();
-    assert!(res.full_text.contains("hello world"));
-    let mut got_completed = false;
+    assert!(seen_tool_call.load(Ordering::SeqCst));
+    assert!(!res.full_text.is_empty());
+
+    let mut saw_start = false;
+    let mut saw_result = false;
     while let Ok(ev) = rx.try_recv() {
-        if matches!(ev, AgentStreamEvent::Completed { .. }) {
-            got_completed = true;
+        match ev {
+            AgentStreamEvent::ToolCallStart { tool_name, .. } if tool_name == "ping" => {
+                saw_start = true
+            }
+            AgentStreamEvent::ToolCallResult { is_error, .. } if !is_error => saw_result = true,
+            _ => {}
         }
     }
-    assert!(got_completed);
+    assert!(saw_start && saw_result);
+
+    // Cancellation during [simulate:slow ms=2000]
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_trigger.cancel();
+    });
+    let (tx_c, _rx_c) = mpsc::channel(32);
+    let slow_res = harness
+        .run_turn(
+            base_request("emulator", "[simulate:slow ms=2000]"),
+            tx_c,
+            cancel,
+        )
+        .await;
+    assert!(slow_res.is_err());
+
+    // Error simulation
+    let (tx_e, _rx_e) = mpsc::channel(32);
+    let err_res = harness
+        .run_turn(
+            base_request("emulator", r#"[simulate:error msg="boom"]"#),
+            tx_e,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(err_res.is_err());
+    assert!(err_res.unwrap_err().to_string().contains("boom"));
 }

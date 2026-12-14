@@ -765,6 +765,52 @@ pub async fn get_message(
         .map_err(map_sqlx_err)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn update_message_state_with_metrics(
+    pool: &DbPool,
+    workspace_id: &str,
+    message_id: &str,
+    content: &str,
+    tool_events_json: &str,
+    status: &str,
+    error_message: Option<&str>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    thinking_content: Option<&str>,
+) -> Result<()> {
+    let completed_at = if status != "streaming" {
+        Some(now_rfc3339())
+    } else {
+        None
+    };
+    sqlx::query(
+        "UPDATE messages
+         SET content = ?,
+             tool_events_json = ?,
+             status = ?,
+             error_message = ?,
+             input_tokens = COALESCE(?, input_tokens),
+             output_tokens = COALESCE(?, output_tokens),
+             thinking_content = COALESCE(?, thinking_content),
+             completed_at = COALESCE(?, completed_at)
+         WHERE workspace_id = ? AND id = ?",
+    )
+    .bind(content)
+    .bind(tool_events_json)
+    .bind(status)
+    .bind(error_message)
+    .bind(input_tokens)
+    .bind(output_tokens)
+    .bind(thinking_content)
+    .bind(&completed_at)
+    .bind(workspace_id)
+    .bind(message_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 pub async fn update_message_state(
     pool: &DbPool,
     workspace_id: &str,
@@ -774,26 +820,19 @@ pub async fn update_message_state(
     status: &str,
     error_message: Option<&str>,
 ) -> Result<()> {
-    let completed_at = if status != "streaming" {
-        Some(now_rfc3339())
-    } else {
-        None
-    };
-    sqlx::query(
-        "UPDATE messages SET content = ?, tool_events_json = ?, status = ?, error_message = ?, completed_at = COALESCE(?, completed_at)
-         WHERE workspace_id = ? AND id = ?",
+    update_message_state_with_metrics(
+        pool,
+        workspace_id,
+        message_id,
+        content,
+        tool_events_json,
+        status,
+        error_message,
+        None,
+        None,
+        None,
     )
-    .bind(content)
-    .bind(tool_events_json)
-    .bind(status)
-    .bind(error_message)
-    .bind(&completed_at)
-    .bind(workspace_id)
-    .bind(message_id)
-    .execute(pool)
     .await
-    .map_err(map_sqlx_err)?;
-    Ok(())
 }
 
 pub async fn list_thread_messages(
@@ -2016,3 +2055,491 @@ pub async fn record_and_fanout_integration_webhook(
 
 #[allow(dead_code)]
 fn _assert_acquire<T: Acquire<'static, Database = sqlx::Sqlite>>(_: T) {}
+
+// --- LLM Providers ---
+
+pub struct CreateLlmProviderParams<'a> {
+    pub workspace_id: &'a str,
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub config_json: &'a str,
+    pub encrypted_secrets_blob: Option<&'a [u8]>,
+    pub is_default: bool,
+    pub enabled: bool,
+}
+
+#[derive(Default)]
+pub struct UpdateLlmProviderParams<'a> {
+    pub name: Option<&'a str>,
+    pub config_json: Option<&'a str>,
+    pub encrypted_secrets_blob: Option<Option<&'a [u8]>>,
+    pub is_default: Option<bool>,
+    pub enabled: Option<bool>,
+}
+
+pub async fn create_llm_provider(
+    pool: &DbPool,
+    p: CreateLlmProviderParams<'_>,
+) -> Result<LlmProviderRow> {
+    let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+    let res: Result<LlmProviderRow> = async {
+        if p.is_default {
+            sqlx::query(
+                "UPDATE llm_providers SET is_default = 0 WHERE workspace_id = ? AND is_default = 1",
+            )
+            .bind(p.workspace_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        let id = new_id();
+        let now = now_rfc3339();
+        sqlx::query(
+            "INSERT INTO llm_providers (id, workspace_id, kind, name, config_json, encrypted_secrets_blob, is_default, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(p.workspace_id)
+        .bind(p.kind)
+        .bind(p.name)
+        .bind(p.config_json)
+        .bind(p.encrypted_secrets_blob)
+        .bind(if p.is_default { 1i64 } else { 0i64 })
+        .bind(if p.enabled { 1i64 } else { 0i64 })
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let row: LlmProviderRow =
+            sqlx::query_as("SELECT * FROM llm_providers WHERE workspace_id = ? AND id = ?")
+                .bind(p.workspace_id)
+                .bind(&id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+        Ok(row)
+    }
+    .await;
+
+    match res {
+        Ok(row) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            Ok(row)
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e)
+        }
+    }
+}
+
+pub async fn list_llm_providers(pool: &DbPool, workspace_id: &str) -> Result<Vec<LlmProviderRow>> {
+    sqlx::query_as(
+        "SELECT * FROM llm_providers WHERE workspace_id = ? ORDER BY is_default DESC, created_at ASC",
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+pub async fn get_llm_provider(
+    pool: &DbPool,
+    workspace_id: &str,
+    provider_id: &str,
+) -> Result<LlmProviderRow> {
+    sqlx::query_as("SELECT * FROM llm_providers WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(provider_id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+/// Returns the enabled workspace default provider (`is_default = 1`), falling back to the
+/// earliest-created enabled provider when no explicit default is flagged.
+pub async fn get_default_llm_provider(
+    pool: &DbPool,
+    workspace_id: &str,
+) -> Result<Option<LlmProviderRow>> {
+    sqlx::query_as(
+        "SELECT * FROM llm_providers WHERE workspace_id = ? AND enabled = 1 ORDER BY is_default DESC, created_at ASC LIMIT 1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+pub async fn update_llm_provider(
+    pool: &DbPool,
+    workspace_id: &str,
+    provider_id: &str,
+    p: UpdateLlmProviderParams<'_>,
+) -> Result<LlmProviderRow> {
+    let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+    let res: Result<LlmProviderRow> = async {
+        let mut row: LlmProviderRow =
+            sqlx::query_as("SELECT * FROM llm_providers WHERE workspace_id = ? AND id = ?")
+                .bind(workspace_id)
+                .bind(provider_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+
+        if p.is_default == Some(true) {
+            sqlx::query(
+                "UPDATE llm_providers SET is_default = 0 WHERE workspace_id = ? AND is_default = 1 AND id != ?",
+            )
+            .bind(workspace_id)
+            .bind(provider_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+            row.is_default = 1;
+        } else if p.is_default == Some(false) {
+            row.is_default = 0;
+        }
+
+        if let Some(v) = p.name {
+            row.name = v.to_string();
+        }
+        if let Some(v) = p.config_json {
+            row.config_json = v.to_string();
+        }
+        if let Some(blob_opt) = p.encrypted_secrets_blob {
+            row.encrypted_secrets_blob = blob_opt.map(|b| b.to_vec());
+        }
+        if let Some(v) = p.enabled {
+            row.enabled = if v { 1 } else { 0 };
+        }
+        row.updated_at = now_rfc3339();
+
+        sqlx::query(
+            "UPDATE llm_providers
+             SET name = ?, config_json = ?, encrypted_secrets_blob = ?, is_default = ?, enabled = ?, updated_at = ?
+             WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(&row.name)
+        .bind(&row.config_json)
+        .bind(&row.encrypted_secrets_blob)
+        .bind(row.is_default)
+        .bind(row.enabled)
+        .bind(&row.updated_at)
+        .bind(workspace_id)
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(row)
+    }
+    .await;
+
+    match res {
+        Ok(row) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            Ok(row)
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e)
+        }
+    }
+}
+
+pub async fn update_llm_provider_secrets(
+    pool: &DbPool,
+    workspace_id: &str,
+    provider_id: &str,
+    config_json: Option<&str>,
+    encrypted_secrets_blob: Option<&[u8]>,
+) -> Result<()> {
+    let now = now_rfc3339();
+    let result = if let Some(cfg) = config_json {
+        sqlx::query(
+            "UPDATE llm_providers SET config_json = ?, encrypted_secrets_blob = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(cfg)
+        .bind(encrypted_secrets_blob)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(provider_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?
+    } else {
+        sqlx::query(
+            "UPDATE llm_providers SET encrypted_secrets_blob = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+        )
+        .bind(encrypted_secrets_blob)
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(provider_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?
+    };
+    if result.rows_affected() == 0 {
+        return Err(CoreError::NotFound(format!(
+            "LLM provider {provider_id} not found"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn delete_llm_provider(
+    pool: &DbPool,
+    workspace_id: &str,
+    provider_id: &str,
+) -> Result<()> {
+    let res = sqlx::query("DELETE FROM llm_providers WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(provider_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    if res.rows_affected() == 0 {
+        return Err(CoreError::NotFound(format!(
+            "LLM provider {provider_id} not found"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod llm_provider_tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
+
+    async fn test_pool_at_v2_only() -> DbPool {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn migration_0003_converts_acp_bots_and_threads_and_adds_message_columns() {
+        let pool = test_pool_at_v2_only().await;
+        // Apply 0001 and 0002 manually to seed pre-0003 ACP data, then apply 0003.
+        sqlx::raw_sql(include_str!("../migrations/0001_bootstrap.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0002_v1_schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let ws = create_workspace(&pool, "WS", "ws").await.unwrap();
+        let bot = create_bot(
+            &pool,
+            CreateBotParams {
+                workspace_id: &ws.id,
+                name: "Bot1",
+                description: "ACP bot",
+                system_prompt: "hi",
+                harness_type: "acp",
+                harness_model: Some("gpt-4o"),
+                harness_config_json: r#"{"preset":"codex","command":"npx","args":["x"],"env":{"A":"1"},"temperature":0.2}"#,
+                sandbox_provider: "none",
+                sandbox_config_json: "{}",
+            },
+        )
+        .await
+        .unwrap();
+
+        let thread = create_thread(&pool, &ws.id, &bot.id, "T1", "chat", None)
+            .await
+            .unwrap();
+        update_thread_harness_session(&pool, &ws.id, &thread.id, "acp:codex", "sess-123")
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/0003_rig_providers_and_usage.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let bot_after: BotRow = get_bot(&pool, &ws.id, &bot.id).await.unwrap();
+        assert_eq!(bot_after.harness_type, "rig");
+        let cfg: serde_json::Value = serde_json::from_str(&bot_after.harness_config_json).unwrap();
+        assert_eq!(cfg.get("preset"), None);
+        assert_eq!(cfg.get("command"), None);
+        assert_eq!(cfg.get("args"), None);
+        assert_eq!(cfg.get("env"), None);
+        assert_eq!(cfg["temperature"], 0.2);
+
+        let thread_after: ThreadRow = get_thread(&pool, &ws.id, &thread.id).await.unwrap();
+        assert_eq!(thread_after.harness_session_driver, None);
+        assert_eq!(thread_after.harness_session_id, None);
+    }
+
+    #[tokio::test]
+    async fn llm_provider_crud_single_default_and_message_metrics() {
+        let pool = crate::connect_and_migrate(&crate::DbConfig::in_memory())
+            .await
+            .unwrap();
+        let ws = create_workspace(&pool, "Acme", "acme").await.unwrap();
+
+        let p1 = create_llm_provider(
+            &pool,
+            CreateLlmProviderParams {
+                workspace_id: &ws.id,
+                kind: "openai_compatible",
+                name: "Primary",
+                config_json: r#"{"base_url":"https://api.openai.com/v1","api_mode":"chat"}"#,
+                encrypted_secrets_blob: Some(b"secret1"),
+                is_default: true,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p1.is_default, 1);
+
+        // Creating a second provider as default atomically clears p1.is_default
+        let p2 = create_llm_provider(
+            &pool,
+            CreateLlmProviderParams {
+                workspace_id: &ws.id,
+                kind: "openai_oauth",
+                name: "ChatGPT",
+                config_json: r#"{"default_model":"gpt-5.4"}"#,
+                encrypted_secrets_blob: Some(b"oauth1"),
+                is_default: true,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p2.is_default, 1);
+
+        let p1_after = get_llm_provider(&pool, &ws.id, &p1.id).await.unwrap();
+        assert_eq!(p1_after.is_default, 0);
+
+        let default_row = get_default_llm_provider(&pool, &ws.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_row.id, p2.id);
+
+        // Switching default back to p1 clears p2
+        let p1_switched = update_llm_provider(
+            &pool,
+            &ws.id,
+            &p1.id,
+            UpdateLlmProviderParams {
+                is_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(p1_switched.is_default, 1);
+        assert_eq!(
+            get_llm_provider(&pool, &ws.id, &p2.id)
+                .await
+                .unwrap()
+                .is_default,
+            0
+        );
+
+        // Update secrets only
+        update_llm_provider_secrets(&pool, &ws.id, &p2.id, None, Some(b"oauth2"))
+            .await
+            .unwrap();
+        assert_eq!(
+            get_llm_provider(&pool, &ws.id, &p2.id)
+                .await
+                .unwrap()
+                .encrypted_secrets_blob
+                .as_deref(),
+            Some(b"oauth2".as_slice())
+        );
+
+        // Message metrics persistence
+        let bot = create_bot(
+            &pool,
+            CreateBotParams {
+                workspace_id: &ws.id,
+                name: "Bot",
+                description: "Rig bot",
+                system_prompt: "prompt",
+                harness_type: "rig",
+                harness_model: Some("gpt-4o"),
+                harness_config_json: "{}",
+                sandbox_provider: "none",
+                sandbox_config_json: "{}",
+            },
+        )
+        .await
+        .unwrap();
+        let thread = create_thread(&pool, &ws.id, &bot.id, "Thread", "chat", None)
+            .await
+            .unwrap();
+        let msg = insert_message(
+            &pool,
+            &ws.id,
+            &thread.id,
+            Some(&bot.id),
+            "assistant",
+            None,
+            "",
+            "streaming",
+        )
+        .await
+        .unwrap();
+        update_message_state_with_metrics(
+            &pool,
+            &ws.id,
+            &msg.id,
+            "Hello world",
+            "[]",
+            "completed",
+            None,
+            Some(120),
+            Some(45),
+            Some("Reasoned step by step"),
+        )
+        .await
+        .unwrap();
+        let fetched = get_message(&pool, &ws.id, &msg.id).await.unwrap();
+        assert_eq!(fetched.input_tokens, Some(120));
+        assert_eq!(fetched.output_tokens, Some(45));
+        assert_eq!(
+            fetched.thinking_content.as_deref(),
+            Some("Reasoned step by step")
+        );
+
+        delete_llm_provider(&pool, &ws.id, &p2.id).await.unwrap();
+        assert!(get_llm_provider(&pool, &ws.id, &p2.id).await.is_err());
+    }
+}

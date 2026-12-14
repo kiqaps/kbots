@@ -245,23 +245,178 @@ pub async fn handle_internal_mcp(
             let mut tools = Vec::new();
             if include_sandbox_tools {
                 tools.extend([
-                    json!({ "name": "sandbox_exec", "description": "Run a shell command inside this bot's sandbox container" }),
-                    json!({ "name": "sandbox_file_list", "description": "List files under /home/cua/workspace" }),
-                    json!({ "name": "sandbox_file_read", "description": "Read a file under /home/cua/workspace" }),
-                    json!({ "name": "sandbox_file_write", "description": "Write a file under /home/cua/workspace" }),
-                    json!({ "name": "sandbox_file_delete", "description": "Delete a file under /home/cua/workspace" }),
+                    json!({
+                        "name": "sandbox_exec",
+                        "description": "Run a shell command inside this bot's sandbox container",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "command": { "type": "string", "description": "Shell command to run in the sandbox" },
+                                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds" }
+                            },
+                            "required": ["command"]
+                        }
+                    }),
+                    json!({
+                        "name": "sandbox_file_list",
+                        "description": "List files under /home/cua/workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Optional relative directory path under /home/cua/workspace" }
+                            }
+                        }
+                    }),
+                    json!({
+                        "name": "sandbox_file_read",
+                        "description": "Read a file under /home/cua/workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path under /home/cua/workspace" }
+                            },
+                            "required": ["path"]
+                        }
+                    }),
+                    json!({
+                        "name": "sandbox_file_write",
+                        "description": "Write a file under /home/cua/workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path under /home/cua/workspace" },
+                                "content": { "type": "string", "description": "File content to write" }
+                            },
+                            "required": ["path", "content"]
+                        }
+                    }),
+                    json!({
+                        "name": "sandbox_file_delete",
+                        "description": "Delete a file under /home/cua/workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path under /home/cua/workspace" }
+                            },
+                            "required": ["path"]
+                        }
+                    }),
                 ]);
             }
             tools.extend([
-                json!({ "name": "routines_list", "description": "List routines owned by this bot" }),
-                json!({ "name": "routines_create", "description": "Create a scheduled or one-shot routine for this bot" }),
-                json!({ "name": "routines_update", "description": "Update or pause/resume a routine owned by this bot" }),
-                json!({ "name": "routines_delete", "description": "Delete a routine owned by this bot" }),
-                json!({ "name": "memory_write", "description": "Upsert a durable bot memory entry (FTS5 indexed)" }),
-                json!({ "name": "memory_read", "description": "Read a bot memory entry by key" }),
-                json!({ "name": "memory_search", "description": "Full-text FTS5 search across this bot's memories" }),
-                json!({ "name": "memory_delete", "description": "Delete a bot memory entry by key" }),
-                json!({ "name": "notify_user", "description": "Persist a user notification and broadcast it via SSE" }),
+                json!({
+                    "name": "routines_list",
+                    "description": "List routines owned by this bot",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean", "description": "Optional filter for enabled (true) or paused (false) routines" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "routines_create",
+                    "description": "Create a scheduled or one-shot routine for this bot",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Routine name" },
+                            "prompt": { "type": "string", "description": "Instruction executed when the routine fires" },
+                            "trigger_type": { "type": "string", "enum": ["cron", "one_shot"], "description": "Schedule trigger type (default: cron)" },
+                            "cron_expr": { "type": "string", "description": "Cron expression (required when trigger_type is cron)" },
+                            "timezone": { "type": "string", "description": "IANA timezone name (default: UTC)" },
+                            "run_at": { "type": "string", "description": "RFC3339 timestamp for one_shot execution" },
+                            "timeout_secs": { "type": "integer", "description": "Optional execution timeout in seconds" }
+                        },
+                        "required": ["name", "prompt"]
+                    }
+                }),
+                json!({
+                    "name": "routines_update",
+                    "description": "Update or pause/resume a routine owned by this bot",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "routine_id": { "type": "string", "description": "Routine ID to update" },
+                            "name": { "type": "string", "description": "Updated routine name" },
+                            "prompt": { "type": "string", "description": "Updated instruction prompt" },
+                            "cron_expr": { "type": "string", "description": "Updated cron expression" },
+                            "timezone": { "type": "string", "description": "Updated IANA timezone" },
+                            "enabled": { "type": "boolean", "description": "Enable (true) or pause (false)" }
+                        },
+                        "required": ["routine_id"]
+                    }
+                }),
+                json!({
+                    "name": "routines_delete",
+                    "description": "Delete a routine owned by this bot",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "routine_id": { "type": "string", "description": "Routine ID to delete" }
+                        },
+                        "required": ["routine_id"]
+                    }
+                }),
+                json!({
+                    "name": "memory_write",
+                    "description": "Upsert a durable bot memory entry (FTS5 indexed)",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "description": "Unique memory key" },
+                            "content": { "type": "string", "description": "Memory text content" },
+                            "tags": { "type": "string", "description": "Optional comma-separated tags" }
+                        },
+                        "required": ["key", "content"]
+                    }
+                }),
+                json!({
+                    "name": "memory_read",
+                    "description": "Read a bot memory entry by key",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "description": "Memory key to read" }
+                        },
+                        "required": ["key"]
+                    }
+                }),
+                json!({
+                    "name": "memory_search",
+                    "description": "Full-text FTS5 search across this bot's memories",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Search query" },
+                            "limit": { "type": "integer", "description": "Maximum number of entries to return (default 20)" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "memory_delete",
+                    "description": "Delete a bot memory entry by key",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "description": "Memory key to delete" }
+                        },
+                        "required": ["key"]
+                    }
+                }),
+                json!({
+                    "name": "notify_user",
+                    "description": "Persist a user notification and broadcast it via SSE",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Notification title" },
+                            "body": { "type": "string", "description": "Optional notification body" },
+                            "level": { "type": "string", "enum": ["info", "warning", "error"], "description": "Severity level (default: info)" }
+                        },
+                        "required": ["title"]
+                    }
+                }),
             ]);
 
             Json(json!({
@@ -336,15 +491,15 @@ pub async fn handle_internal_mcp(
                         error = %msg,
                         "internal MCP tool call forbidden"
                     );
-                    (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": { "code": -32003, "message": msg }
-                        })),
-                    )
-                        .into_response()
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": msg }]
+                        }
+                    }))
+                    .into_response()
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -360,7 +515,10 @@ pub async fn handle_internal_mcp(
                     Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32000, "message": e.to_string() }
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": e.to_string() }]
+                        }
                     }))
                     .into_response()
                 }

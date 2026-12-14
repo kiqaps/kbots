@@ -169,10 +169,11 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
     assert!(tool_names.contains(&"routines_create"));
     assert!(tool_names.contains(&"notify_user"));
 
-    let exec_err = mcp
+    let exec_res = mcp
         .call_tool("sandbox_exec", json!({ "command": "echo nope" }))
-        .await;
-    assert!(exec_err.is_err());
+        .await
+        .unwrap();
+    assert_eq!(exec_res["isError"], true);
 
     // 5. Chat turn with memory_write, routines_create, and notify_user succeeds without any sandbox
     let th: Value = http

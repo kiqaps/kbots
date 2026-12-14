@@ -220,9 +220,10 @@ async fn internal_mcp_sandbox_routines_memory_notifications_and_bot_isolation() 
         .unwrap();
     assert_eq!(search_b["content"][0]["text"], "[]");
 
-    // Bot B attempting to delete Bot A's routine is rejected (403 Forbidden)
+    // Bot B attempting to delete Bot A's routine is returned as an MCP CallToolResult error
     let del_a_by_b = mcp_b
         .call_tool("routines_delete", json!({ "routine_id": routine_a_id }))
-        .await;
-    assert!(del_a_by_b.is_err());
+        .await
+        .unwrap();
+    assert_eq!(del_a_by_b["isError"], true);
 }

@@ -1,15 +1,19 @@
-pub mod acp;
-pub mod presets;
+pub mod mcp;
+pub mod oauth;
+pub mod provider;
 pub mod registry;
-pub mod sandbox_env;
+pub mod rig_harness;
 
-pub use acp::{AcpDriverConfig, AcpHarness};
-pub use presets::{
-    AcpPresetDescriptor, BUILTIN_ACP_PRESETS, ResolvedAcpConfig, check_min_version,
-    find_acp_preset, parse_semver_triple, resolve_acp_config,
+pub use mcp::{ConnectedMcpPool, McpToolOrigin};
+pub use oauth::{
+    DEFAULT_CHATGPT_MODEL, DeviceAuthPollOutcome, DeviceAuthStart, OAuthManager,
+    SqliteEncryptedTokenStore, UrlRewriteHttpClient, extract_jwt_profile, format_oauth_error,
+    merge_jwt_claims_into_secrets,
+};
+pub use provider::{
+    ProviderProbeResult, ResolvedLlmProvider, base_url_origin, build_http_client_with_headers,
+    build_openai_compatible_client, decode_provider_row, decrypt_typed_secrets,
+    encrypt_typed_secrets, normalize_base_url, probe_openai_compatible, resolve_workspace_provider,
 };
 pub use registry::HarnessRegistry;
-pub use sandbox_env::{
-    default_scratch_root, find_binary_on_path, prepare_bot_scratch_dir, spawn_sandboxed_process,
-    terminate_process_group,
-};
+pub use rig_harness::RigAgentHarness;

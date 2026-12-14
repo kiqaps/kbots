@@ -39,7 +39,7 @@ const FILTER_PRESETS: Array<{ label: string; directive: string }> = [
       "info,kbots=debug,kbots_cli=debug,kbots_server=debug,kbots_harness=debug,kbots_sandbox=debug,kbots_routines=debug,kbots_integrations=debug,kbots_db=debug,kbots_emulators=debug,tower_http=info,sqlx=warn",
   },
   {
-    label: "Trace ACP & Sandbox",
+    label: "Trace Agent & Sandbox",
     directive:
       "info,kbots_server=debug,kbots_harness=trace,kbots_sandbox=trace,kbots_routines=debug,tower_http=warn,sqlx=warn",
   },

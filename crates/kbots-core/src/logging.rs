@@ -613,6 +613,8 @@ fn is_sensitive_key(key: &str) -> bool {
     if matches!(
         lower.as_str(),
         "has_secrets"
+            | "has_api_key"
+            | "has_custom_headers"
             | "input_tokens"
             | "output_tokens"
             | "total_tokens"
@@ -635,13 +637,18 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower.contains("private_key")
         || lower.contains("passphrase")
         || lower.contains("credential")
+        || lower.contains("custom_headers")
+        || lower.contains("code_verifier")
+        || lower.contains("authorization_code")
+        || lower.contains("user_code")
+        || lower.contains("device_auth_id")
         || lower.starts_with("encrypted_")
 }
 
 /// Redacts common bearer/session/API token patterns inside arbitrary string log values.
 pub fn redact_string_value(input: &str) -> String {
     let mut out = input.to_string();
-    for prefix in ["Bearer ", "bearer ", "kb_", "kbmcp_", "cua_"] {
+    for prefix in ["Bearer ", "bearer ", "sk-", "kb_", "kbmcp_", "cua_"] {
         out = redact_prefixed_tokens(&out, prefix);
     }
     if out.len() > MAX_FIELD_STRING_LEN {
@@ -1171,18 +1178,27 @@ mod tests {
         assert!(is_sensitive_key("cua_env_token"));
         assert!(is_sensitive_key("encrypted_secrets_blob"));
         assert!(is_sensitive_key("api_key"));
+        assert!(is_sensitive_key("custom_headers"));
+        assert!(is_sensitive_key("code_verifier"));
+        assert!(is_sensitive_key("authorization_code"));
+        assert!(is_sensitive_key("user_code"));
+        assert!(is_sensitive_key("device_auth_id"));
         assert!(!is_sensitive_key("has_secrets"));
+        assert!(!is_sensitive_key("has_api_key"));
+        assert!(!is_sensitive_key("has_custom_headers"));
         assert!(!is_sensitive_key("input_tokens"));
         assert!(!is_sensitive_key("output_tokens"));
         assert!(!is_sensitive_key("token_id"));
 
         let scrubbed = redact_string_value(
-            "failed with Bearer supersecret12345 and token kb_abcdef123456 and kbmcp_xyz9876543",
+            "failed with Bearer supersecret12345 and sk-proj-secretkey99 and token kb_abcdef123456 and kbmcp_xyz9876543",
         );
         assert!(scrubbed.contains("Bearer [REDACTED]"));
+        assert!(scrubbed.contains("sk-[REDACTED]"));
         assert!(scrubbed.contains("kb_[REDACTED]"));
         assert!(scrubbed.contains("kbmcp_[REDACTED]"));
         assert!(!scrubbed.contains("supersecret12345"));
+        assert!(!scrubbed.contains("secretkey99"));
         assert!(!scrubbed.contains("abcdef123456"));
     }
 

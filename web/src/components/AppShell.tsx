@@ -36,7 +36,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import { useTheme } from "@/hooks/useTheme";
-import { formatBotHarnessLabel } from "@/lib/acpConfig";
+import { formatBotHarnessLabel } from "@/lib/harnessConfig";
 import { IntegrationsPage } from "@/pages/IntegrationsPage";
 import { SystemSettingsPage } from "@/pages/SystemSettingsPage";
 
@@ -457,7 +457,7 @@ export function WorkspaceShell({
         <div className="space-y-1">
           <h2 className="text-lg font-semibold">Create your first Bot</h2>
           <p className="text-sm text-muted-foreground">
-            Each bot gets its own ACP agent runtime, persistent memory, routines, integrations, and an optional Linux Computer sandbox.
+            Each bot gets an embedded Rig AI runtime, persistent memory, routines, integrations, and an optional Linux Computer sandbox.
           </p>
         </div>
         <Button onClick={openNewBot} data-testid="empty-create-bot-btn">

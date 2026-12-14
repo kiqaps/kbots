@@ -151,8 +151,15 @@ pub async fn create_bot(
     let default_harness = if state.emulator_mode {
         "emulator"
     } else {
-        "acp"
+        "rig"
     };
+    if let Some(ref ht) = req.harness_type
+        && !matches!(ht.as_str(), "rig" | "emulator")
+    {
+        return Err(ApiError::bad_request(
+            "invalid harness_type: expected 'rig' or 'emulator'",
+        ));
+    }
     let default_sandbox = if state.emulator_mode {
         "emulator_cua"
     } else {
@@ -245,6 +252,13 @@ pub async fn update_bot(
     }
     if let Some(ref sc) = req.sandbox_config {
         validate_sandbox_config(sc)?;
+    }
+    if let Some(ref ht) = req.harness_type
+        && !matches!(ht.as_str(), "rig" | "emulator")
+    {
+        return Err(ApiError::bad_request(
+            "invalid harness_type: expected 'rig' or 'emulator'",
+        ));
     }
     if let Some(ref sp) = req.sandbox_provider
         && SandboxKind::parse(sp).is_none()
@@ -749,9 +763,9 @@ pub async fn workspace_events(
 )]
 pub async fn system_harnesses(
     State(state): State<Arc<AppState>>,
-    _auth: AuthContext,
+    auth: AuthContext,
 ) -> ApiResult<Json<Vec<HarnessAvailability>>> {
-    Ok(Json(state.turns.probe_harnesses().await))
+    Ok(Json(state.turns.probe_harnesses(&auth.workspace_id).await))
 }
 
 #[utoipa::path(
@@ -763,10 +777,13 @@ pub async fn system_harnesses(
 )]
 pub async fn probe_system_harness(
     State(state): State<Arc<AppState>>,
-    _auth: AuthContext,
+    auth: AuthContext,
     Json(req): Json<ProbeHarnessRequest>,
 ) -> ApiResult<Json<HarnessAvailability>> {
-    let avail = state.turns.probe_acp_harness(&req).await?;
+    let avail = state
+        .turns
+        .probe_rig_harness(&auth.workspace_id, &req)
+        .await?;
     Ok(Json(avail))
 }
 

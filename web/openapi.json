@@ -1454,6 +1454,293 @@
         }
       }
     },
+    "/api/providers": {
+      "get": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "list_providers",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LlmProviderResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "create_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLlmProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmProviderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/providers/openai-oauth/device/poll": {
+      "post": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "poll_openai_oauth_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PollDeviceAuthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PollDeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/providers/openai-oauth/device/start": {
+      "post": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "start_openai_oauth_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartDeviceAuthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartDeviceAuthResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/providers/{id}": {
+      "put": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "update_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Provider ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLlmProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmProviderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "delete_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Provider ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/providers/{id}/disconnect": {
+      "post": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "disconnect_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Provider ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DisconnectProviderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/providers/{id}/probe": {
+      "post": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "probe_provider",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Provider ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderProbeResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/routines/{id}": {
       "get": {
         "tags": [
@@ -2704,6 +2991,60 @@
           "secrets": {}
         }
       },
+      "CreateLlmProviderRequest": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_mode": {
+            "$ref": "#/components/schemas/OpenAiApiMode"
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "custom_headers": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LlmProviderKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "CreateRoutineRequest": {
         "type": "object",
         "required": [
@@ -2965,6 +3306,24 @@
           }
         ]
       },
+      "DisconnectProviderResponse": {
+        "type": "object",
+        "required": [
+          "provider",
+          "warnings"
+        ],
+        "properties": {
+          "provider": {
+            "$ref": "#/components/schemas/LlmProviderResponse"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "EmulatorEndpointsResponse": {
         "type": "object",
         "required": [
@@ -3074,43 +3433,16 @@
           "available"
         ],
         "properties": {
-          "agent_name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "available": {
             "type": "boolean"
           },
-          "binary_path": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "default_args": {
-            "type": [
-              "array",
-              "null"
-            ],
+          "configured_providers": {
+            "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "default_command": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "display_name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "docs_url": {
             "type": [
               "string",
               "null"
@@ -3125,36 +3457,17 @@
               "null"
             ]
           },
-          "min_version": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "name": {
             "type": "string"
           },
-          "preset": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "protocol_version": {
+          "provider_count": {
             "type": [
               "integer",
               "null"
             ],
-            "format": "int32",
             "minimum": 0
           },
           "version": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "version_warning": {
             "type": [
               "string",
               "null"
@@ -3165,7 +3478,7 @@
       "HarnessKind": {
         "type": "string",
         "enum": [
-          "acp",
+          "rig",
           "emulator"
         ]
       },
@@ -3176,15 +3489,9 @@
           "version",
           "emulator_mode",
           "dev_no_auth",
-          "acp_protocol_version",
           "mcp_protocol_version"
         ],
         "properties": {
-          "acp_protocol_version": {
-            "type": "integer",
-            "format": "int32",
-            "minimum": 0
-          },
           "dev_no_auth": {
             "type": "boolean"
           },
@@ -3273,6 +3580,119 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "LlmProviderKind": {
+        "type": "string",
+        "description": "Supported LLM provider backends for the embedded Rig runtime.",
+        "enum": [
+          "openai_compatible",
+          "openai_oauth"
+        ]
+      },
+      "LlmProviderResponse": {
+        "type": "object",
+        "description": "Strictly redacted workspace LLM provider representation exposed over REST & OpenAPI.",
+        "required": [
+          "id",
+          "workspace_id",
+          "kind",
+          "name",
+          "is_default",
+          "enabled",
+          "has_api_key",
+          "has_custom_headers",
+          "custom_header_keys",
+          "oauth_connected",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "api_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenAiApiMode"
+              }
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "custom_header_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_api_key": {
+            "type": "boolean"
+          },
+          "has_custom_headers": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LlmProviderKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "oauth_account_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oauth_connected": {
+            "type": "boolean"
+          },
+          "oauth_email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oauth_expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oauth_plan_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
           }
         }
       },
@@ -3503,6 +3923,20 @@
           "id": {
             "type": "string"
           },
+          "input_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "sender_type": {
             "type": "string"
           },
@@ -3514,6 +3948,12 @@
           },
           "status": {
             "type": "string"
+          },
+          "thinking_content": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "thread_id": {
             "type": "string"
@@ -3575,38 +4015,97 @@
           }
         }
       },
+      "OpenAiApiMode": {
+        "type": "string",
+        "description": "Wire protocol mode for `openai_compatible` endpoints.",
+        "enum": [
+          "chat",
+          "responses"
+        ]
+      },
+      "PollDeviceAuthRequest": {
+        "type": "object",
+        "required": [
+          "session_id"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        }
+      },
+      "PollDeviceAuthResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "provider": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProviderResponse"
+              }
+            ]
+          },
+          "retry_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "ProbeHarnessRequest": {
         "type": "object",
         "properties": {
-          "args": {
+          "model": {
             "type": [
-              "array",
+              "string",
               "null"
-            ],
+            ]
+          },
+          "provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ProviderProbeResult": {
+        "type": "object",
+        "description": "Result of probing an LLM provider for connectivity, authentication, and models.",
+        "required": [
+          "ok",
+          "models",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "command": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "env": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "string"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
-          },
-          "preset": {
-            "type": [
-              "string",
-              "null"
-            ]
+          "ok": {
+            "type": "boolean"
           }
         }
       },
@@ -3638,6 +4137,62 @@
           },
           "workspace_id": {
             "type": "string"
+          }
+        }
+      },
+      "RigBotHarnessConfig": {
+        "type": "object",
+        "description": "Per-bot configuration stored inside `bots.harness_config_json` for `HarnessKind::Rig`.",
+        "properties": {
+          "api_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenAiApiMode"
+              }
+            ]
+          },
+          "max_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "max_turns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoning_effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "temperature": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
           }
         }
       },
@@ -4125,6 +4680,64 @@
           }
         }
       },
+      "StartDeviceAuthRequest": {
+        "type": "object",
+        "properties": {
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_default": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "StartDeviceAuthResponse": {
+        "type": "object",
+        "required": [
+          "session_id",
+          "verification_uri",
+          "user_code",
+          "interval_secs",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string"
+          },
+          "interval_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "type": "string"
+          }
+        }
+      },
       "SystemLogsResponse": {
         "type": "object",
         "required": [
@@ -4268,6 +4881,75 @@
             ]
           },
           "secrets": {}
+        }
+      },
+      "UpdateLlmProviderRequest": {
+        "type": "object",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenAiApiMode"
+              }
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_api_key": {
+            "type": "boolean"
+          },
+          "clear_custom_headers": {
+            "type": "boolean"
+          },
+          "custom_headers": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "is_default": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
         }
       },
       "UpdateLogFilterRequest": {

@@ -6,6 +6,7 @@ pub mod cua_mcp;
 pub mod error;
 pub mod integrations;
 pub mod observability;
+pub mod providers;
 pub mod routines;
 
 use std::collections::BTreeMap;
@@ -20,11 +21,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kbots_core::{
-    ACP_PROTOCOL_VERSION, LogHub, MCP_PROTOCOL_VERSION, McpServerConfig, Result as CoreResult,
-    SandboxKind, SecretCipher,
+    LogHub, MCP_PROTOCOL_VERSION, McpServerConfig, Result as CoreResult, SandboxKind, SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
+use kbots_harness::OAuthManager;
 use kbots_integrations::IntegrationRegistry;
 use kbots_routines::{
     InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token_for_turn,
@@ -273,6 +274,8 @@ pub struct AppState {
     pub cua_mcp: Arc<cua_mcp::CuaMcpProxy>,
     pub internal_base_url: Arc<RwLock<Option<String>>>,
     pub emulator_cluster_info: Arc<RwLock<Option<EmulatorClusterInfo>>>,
+    pub oauth: Arc<OAuthManager>,
+    pub device_auth_sessions: Arc<providers::DeviceAuthSessionStore>,
     pub shutdown: CancellationToken,
     pub auto_dispatch_webhooks: bool,
     pub dev_no_auth: bool,
@@ -307,6 +310,26 @@ impl AppState {
         web_dir: Option<PathBuf>,
         sandbox_idle_ttl: Duration,
     ) -> Self {
+        Self::new_with_oauth(
+            db,
+            cipher,
+            dev_no_auth,
+            emulator_mode,
+            web_dir,
+            sandbox_idle_ttl,
+            Arc::new(OAuthManager::new()),
+        )
+    }
+
+    pub fn new_with_oauth(
+        db: DbPool,
+        cipher: SecretCipher,
+        dev_no_auth: bool,
+        emulator_mode: bool,
+        web_dir: Option<PathBuf>,
+        sandbox_idle_ttl: Duration,
+        oauth: Arc<OAuthManager>,
+    ) -> Self {
         let default_sb_kind = if emulator_mode {
             SandboxKind::EmulatorCua
         } else {
@@ -326,8 +349,14 @@ impl AppState {
         let integrations = Arc::new(IntegrationRegistry::new());
         let internal_base_url = Arc::new(RwLock::new(None));
         let emulator_cluster_info = Arc::new(RwLock::new(None));
+        let cipher_arc = Arc::new(cipher.clone());
 
-        let resolver = Arc::new(RegistryHarnessResolver::new(emulator_mode));
+        let resolver = Arc::new(RegistryHarnessResolver::new(
+            emulator_mode,
+            db.clone(),
+            cipher_arc,
+            Arc::clone(&oauth),
+        ));
         let hook = Arc::new(SandboxTurnHook {
             db: db.clone(),
             sandboxes: sandboxes.clone(),
@@ -366,6 +395,7 @@ impl AppState {
             )),
         );
         let cua_mcp = Arc::new(cua_mcp::CuaMcpProxy::new());
+        let device_auth_sessions = Arc::new(providers::DeviceAuthSessionStore::new());
 
         Self {
             db,
@@ -378,6 +408,8 @@ impl AppState {
             cua_mcp,
             internal_base_url,
             emulator_cluster_info,
+            oauth,
+            device_auth_sessions,
             shutdown: CancellationToken::new(),
             auto_dispatch_webhooks: true,
             dev_no_auth,
@@ -408,7 +440,6 @@ pub struct HealthResponse {
     pub version: String,
     pub emulator_mode: bool,
     pub dev_no_auth: bool,
-    pub acp_protocol_version: u32,
     pub mcp_protocol_version: String,
 }
 
@@ -452,6 +483,14 @@ pub struct HealthResponse {
         api::workspace_events,
         api::system_harnesses,
         api::probe_system_harness,
+        providers::list_providers,
+        providers::create_provider,
+        providers::update_provider,
+        providers::delete_provider,
+        providers::probe_provider,
+        providers::start_openai_oauth_device,
+        providers::poll_openai_oauth_device,
+        providers::disconnect_provider,
         api::system_sandboxes,
         api::pull_system_sandbox_image,
         observability::get_system_logs,
@@ -536,6 +575,18 @@ pub struct HealthResponse {
         kbots_core::HarnessKind,
         kbots_core::HarnessAvailability,
         kbots_core::ProbeHarnessRequest,
+        kbots_core::LlmProviderKind,
+        kbots_core::OpenAiApiMode,
+        kbots_core::RigBotHarnessConfig,
+        kbots_harness::ProviderProbeResult,
+        providers::LlmProviderResponse,
+        providers::CreateLlmProviderRequest,
+        providers::UpdateLlmProviderRequest,
+        providers::StartDeviceAuthRequest,
+        providers::StartDeviceAuthResponse,
+        providers::PollDeviceAuthRequest,
+        providers::PollDeviceAuthResponse,
+        providers::DisconnectProviderResponse,
         kbots_core::SandboxKind,
         kbots_core::SandboxState,
         kbots_core::SandboxHealth,
@@ -572,7 +623,6 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
         version: env!("CARGO_PKG_VERSION").to_string(),
         emulator_mode: state.emulator_mode,
         dev_no_auth: state.dev_no_auth,
-        acp_protocol_version: ACP_PROTOCOL_VERSION,
         mcp_protocol_version: MCP_PROTOCOL_VERSION.to_string(),
     })
 }
@@ -717,6 +767,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/system/harnesses/probe",
             post(api::probe_system_harness),
+        )
+        // Workspace LLM Providers & OpenAI OAuth Device Flow
+        .route(
+            "/api/providers",
+            get(providers::list_providers).post(providers::create_provider),
+        )
+        .route(
+            "/api/providers/{id}",
+            put(providers::update_provider).delete(providers::delete_provider),
+        )
+        .route("/api/providers/{id}/probe", post(providers::probe_provider))
+        .route(
+            "/api/providers/{id}/disconnect",
+            post(providers::disconnect_provider),
+        )
+        .route(
+            "/api/providers/openai-oauth/device/start",
+            post(providers::start_openai_oauth_device),
+        )
+        .route(
+            "/api/providers/openai-oauth/device/poll",
+            post(providers::poll_openai_oauth_device),
         )
         .route("/api/system/sandboxes", get(api::system_sandboxes))
         .route(

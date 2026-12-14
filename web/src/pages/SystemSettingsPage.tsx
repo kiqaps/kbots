@@ -1,10 +1,8 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
   Cpu,
   Download,
-  ExternalLink,
   KeyRound,
   Loader2,
   Plus,
@@ -15,6 +13,7 @@ import {
   Users,
 } from "lucide-react";
 import { api, type AuthStatusResponse, extractErrorMessage } from "@/api/client";
+import { LlmProvidersPanel } from "@/components/LlmProvidersPanel";
 import { SystemLogsPanel } from "@/components/SystemLogsPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -152,9 +151,9 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
           <div className="space-y-1">
             <CardTitle className="flex items-center gap-2">
               <Cpu className="h-4 w-4" />
-              Host Runtime Probes
+              Host Runtime &amp; System Probes
             </CardTitle>
-            <CardDescription>Live BYOS ACP agent harnesses and Docker Cua sandbox status</CardDescription>
+            <CardDescription>Embedded Rig agent runtime status and Docker Cua sandbox status</CardDescription>
           </div>
           <Button
             type="button"
@@ -179,22 +178,16 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
         <CardContent className="space-y-4">
           <div className="space-y-2">
             <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-              Agent Harnesses &amp; ACP Presets
+              Agent Runtimes
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" data-testid="harness-probes-grid">
               {(harnessesQuery.data ?? []).map((h) => {
-                const cardKey = `${h.kind}:${h.preset ?? "default"}`;
-                const testIdKey = h.preset ?? h.kind;
-                const cmdPreview = h.default_command
-                  ? `${h.default_command}${h.default_args?.length ? ` ${h.default_args.join(" ")}` : ""}`
-                  : null;
+                const cardKey = `${h.kind}:${h.name}`;
                 return (
                   <div
                     key={cardKey}
-                    data-testid={`harness-probe-card-${testIdKey}`}
-                    className={`rounded-lg border p-3 flex flex-col justify-between gap-2 ${
-                      h.version_warning ? "border-amber-500/40 bg-amber-500/5" : ""
-                    }`}
+                    data-testid={`harness-probe-card-${h.kind}`}
+                    className="rounded-lg border p-3 flex flex-col justify-between gap-2"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -202,68 +195,35 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
                           <p className="text-sm font-medium truncate">
                             {h.display_name ?? h.name}
                           </p>
-                          {h.preset ? (
-                            <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono">
-                              {h.preset}
-                            </Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-[10px] px-1.5 py-0">
-                              {h.kind}
-                            </Badge>
-                          )}
+                          <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono">
+                            {h.kind}
+                          </Badge>
                         </div>
-                        {cmdPreview ? (
-                          <p className="text-[11px] font-mono text-muted-foreground truncate mt-0.5">
-                            $ {cmdPreview}
-                          </p>
-                        ) : null}
                       </div>
-                      {h.version_warning ? (
-                        <Badge variant="warning" className="shrink-0">
-                          Upgrade Required
-                        </Badge>
-                      ) : h.available ? (
+                      {h.available ? (
                         <Badge variant="success" className="shrink-0">
-                          Available
+                          Ready
                         </Badge>
                       ) : (
                         <Badge variant="secondary" className="shrink-0">
-                          Missing
+                          Unconfigured
                         </Badge>
                       )}
                     </div>
 
                     <div className="space-y-1 text-xs">
-                      {h.version || h.protocol_version ? (
-                        <p className="text-muted-foreground">
-                          {h.version ? `v${h.version}` : "version unknown"}
-                          {h.min_version ? ` (min v${h.min_version})` : ""}
-                          {h.protocol_version ? ` · ACP v${h.protocol_version}` : ""}
-                        </p>
+                      {h.version ? <p className="text-muted-foreground">v{h.version}</p> : null}
+                      {(h.configured_providers?.length ?? 0) > 0 ? (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {h.configured_providers!.map((name) => (
+                            <Badge key={name} variant="secondary" className="text-[10px]">
+                              {name}
+                            </Badge>
+                          ))}
+                        </div>
                       ) : null}
-                      {h.binary_path ? (
-                        <p className="text-[11px] font-mono text-muted-foreground break-all">
-                          {h.binary_path}
-                        </p>
-                      ) : null}
-                      {h.version_warning ? (
-                        <p className="flex items-start gap-1.5 text-amber-800 dark:text-amber-300 break-words">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-                          <span>{h.version_warning}</span>
-                        </p>
-                      ) : h.message ? (
+                      {h.message ? (
                         <p className="text-muted-foreground break-words">{h.message}</p>
-                      ) : null}
-                      {(!h.available || h.version_warning) && h.docs_url ? (
-                        <a
-                          href={h.docs_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline pt-0.5"
-                        >
-                          {h.version_warning ? "Upgrade" : "Install"} ({h.docs_url})
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
                       ) : null}
                     </div>
                   </div>
@@ -385,7 +345,8 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
       {/* Owner-Only Live Logs & Observability */}
       {isOwner ? <SystemLogsPanel /> : null}
 
-      {/* Owner-Only Workspace Users */}
+      {/* Owner-Only LLM Providers & Workspace Users */}
+      {isOwner ? <LlmProvidersPanel /> : null}
       {isOwner ? (
         <Card data-testid="workspace-users-section">
           <CardHeader>

@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use kbots_core::{
     AgentHarness, AgentStreamEvent, AgentTurnRequest, ConversationHistoryItem, CoreError,
     HarnessAvailability, HarnessSessionRef, HostSecurityPolicy, McpServerConfig,
-    ProbeHarnessRequest, Result,
+    ProbeHarnessRequest, Result, SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, MessageRow, NotificationRow, ThreadRow, repos};
 use kbots_emulators::EmulatorAgentHarness;
+use kbots_harness::OAuthManager;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -129,13 +130,17 @@ pub trait TurnContextHook: Send + Sync {
     ) -> Result<PreparedTurnContext>;
 }
 
-/// Resolves an `AgentHarness` for a given bot (default: `EmulatorAgentHarness` in M1.2;
-/// wired to `HarnessRegistry` with ACP v1 in M1.3).
+/// Resolves an `AgentHarness` for a given bot (Rig embedded runtime in production,
+/// `EmulatorAgentHarness` when running in `--emulator-mode`).
 #[async_trait::async_trait]
 pub trait HarnessResolver: Send + Sync {
     async fn resolve(&self, bot: &BotRow) -> Result<(String, Arc<dyn AgentHarness>)>;
-    async fn probe_all(&self) -> Vec<HarnessAvailability>;
-    async fn probe_acp(&self, req: &ProbeHarnessRequest) -> Result<HarnessAvailability>;
+    async fn probe_all(&self, workspace_id: &str) -> Vec<HarnessAvailability>;
+    async fn probe_rig(
+        &self,
+        workspace_id: &str,
+        req: &ProbeHarnessRequest,
+    ) -> Result<HarnessAvailability>;
 }
 
 pub struct RegistryHarnessResolver {
@@ -143,14 +148,19 @@ pub struct RegistryHarnessResolver {
 }
 
 impl RegistryHarnessResolver {
-    pub fn new(emulator_mode: bool) -> Self {
+    pub fn new(
+        emulator_mode: bool,
+        db: DbPool,
+        cipher: Arc<SecretCipher>,
+        oauth: Arc<OAuthManager>,
+    ) -> Self {
         let emu: Option<Arc<dyn AgentHarness>> = if emulator_mode {
             Some(Arc::new(EmulatorAgentHarness::new()))
         } else {
             None
         };
         Self {
-            registry: kbots_harness::HarnessRegistry::new(emu),
+            registry: kbots_harness::HarnessRegistry::new(emu, db, cipher, oauth),
         }
     }
 }
@@ -160,15 +170,20 @@ impl HarnessResolver for RegistryHarnessResolver {
     async fn resolve(&self, bot: &BotRow) -> Result<(String, Arc<dyn AgentHarness>)> {
         let cfg: serde_json::Value =
             serde_json::from_str(&bot.harness_config_json).unwrap_or_else(|_| json!({}));
-        self.registry.resolve(&bot.harness_type, &cfg)
+        self.registry
+            .resolve(&bot.workspace_id, &bot.harness_type, &cfg)
     }
 
-    async fn probe_all(&self) -> Vec<HarnessAvailability> {
-        self.registry.probe_all().await
+    async fn probe_all(&self, workspace_id: &str) -> Vec<HarnessAvailability> {
+        self.registry.probe_all(workspace_id).await
     }
 
-    async fn probe_acp(&self, req: &ProbeHarnessRequest) -> Result<HarnessAvailability> {
-        self.registry.probe_acp(req).await
+    async fn probe_rig(
+        &self,
+        workspace_id: &str,
+        req: &ProbeHarnessRequest,
+    ) -> Result<HarnessAvailability> {
+        self.registry.probe_rig(workspace_id, req).await
     }
 }
 
@@ -212,15 +227,16 @@ impl TurnCoordinator {
         let _ = self.notifications_tx.send(notif);
     }
 
-    pub async fn probe_harnesses(&self) -> Vec<HarnessAvailability> {
-        self.harness_resolver.probe_all().await
+    pub async fn probe_harnesses(&self, workspace_id: &str) -> Vec<HarnessAvailability> {
+        self.harness_resolver.probe_all(workspace_id).await
     }
 
-    pub async fn probe_acp_harness(
+    pub async fn probe_rig_harness(
         &self,
+        workspace_id: &str,
         req: &ProbeHarnessRequest,
     ) -> Result<HarnessAvailability> {
-        self.harness_resolver.probe_acp(req).await
+        self.harness_resolver.probe_rig(workspace_id, req).await
     }
 
     pub async fn get_or_create_stream(&self, thread_id: &str) -> Arc<ThreadStreamHub> {
@@ -382,6 +398,7 @@ impl TurnCoordinator {
         let thread_clone = thread.clone();
         let bot_clone = bot.clone();
         let prompt = user_content.to_string();
+        let user_msg_id = user_msg.id.clone();
         let asst_id = assistant_msg.id.clone();
 
         tracing::info!(
@@ -412,6 +429,7 @@ impl TurnCoordinator {
                         ws_id,
                         thread_clone,
                         bot_clone,
+                        user_msg_id,
                         asst_id,
                         prompt,
                         timeout,
@@ -432,6 +450,7 @@ impl TurnCoordinator {
         workspace_id: String,
         thread: ThreadRow,
         bot: BotRow,
+        user_msg_id: String,
         assistant_msg_id: String,
         prompt: String,
         timeout: Duration,
@@ -487,6 +506,7 @@ impl TurnCoordinator {
                 &workspace_id,
                 &thread,
                 &bot,
+                &user_msg_id,
                 &assistant_msg_id,
                 &prompt,
                 timeout,
@@ -515,6 +535,7 @@ impl TurnCoordinator {
         workspace_id: &str,
         thread: &ThreadRow,
         bot: &BotRow,
+        user_msg_id: &str,
         assistant_msg_id: &str,
         prompt: &str,
         timeout: Duration,
@@ -618,23 +639,34 @@ impl TurnCoordinator {
             _ => None,
         };
 
-        // Load compact recent history for driver-switch fallback
-        let recent_history: Vec<ConversationHistoryItem> =
-            repos::list_thread_messages(&self.db, workspace_id, &thread.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|m| m.id != assistant_msg_id && m.status == "completed")
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|m| ConversationHistoryItem {
-                    role: m.sender_type,
-                    content: m.content,
-                })
-                .collect();
+        // Load bounded multi-turn conversation history for Rig (and emulator fallback),
+        // excluding both the in-progress assistant row and the current turn's user message.
+        const MAX_HISTORY_MESSAGES: usize = 50;
+        const MAX_HISTORY_CHARS: usize = 80_000;
+        let all_msgs = repos::list_thread_messages(&self.db, workspace_id, &thread.id)
+            .await
+            .unwrap_or_default();
+        let mut selected_history = Vec::new();
+        let mut total_chars = 0usize;
+        for m in all_msgs.into_iter().rev() {
+            if m.id == assistant_msg_id || m.id == user_msg_id || m.status != "completed" {
+                continue;
+            }
+            if selected_history.len() >= MAX_HISTORY_MESSAGES {
+                break;
+            }
+            let msg_len = m.content.len();
+            if !selected_history.is_empty() && total_chars + msg_len > MAX_HISTORY_CHARS {
+                break;
+            }
+            total_chars += msg_len;
+            selected_history.push(ConversationHistoryItem {
+                role: m.sender_type,
+                content: m.content,
+            });
+        }
+        selected_history.reverse();
+        let recent_history = selected_history;
 
         let harness_config: serde_json::Value =
             serde_json::from_str(&bot.harness_config_json).unwrap_or_else(|_| json!({}));
@@ -687,6 +719,7 @@ impl TurnCoordinator {
         let consumer = tokio::spawn(
             async move {
                 let mut accumulated_text = String::new();
+                let mut accumulated_thinking = String::new();
                 let mut tool_events: Vec<serde_json::Value> = Vec::new();
                 let mut session_ref: Option<(String, String)> = None;
 
@@ -704,6 +737,7 @@ impl TurnCoordinator {
                                 .await;
                         }
                         AgentStreamEvent::ThinkingDelta { text } => {
+                            accumulated_thinking.push_str(&text);
                             hub_clone
                                 .publish(
                                     "thinking_delta",
@@ -806,7 +840,12 @@ impl TurnCoordinator {
                         AgentStreamEvent::Completed { .. } | AgentStreamEvent::Failed { .. } => {}
                     }
                 }
-                (accumulated_text, tool_events, session_ref)
+                (
+                    accumulated_text,
+                    accumulated_thinking,
+                    tool_events,
+                    session_ref,
+                )
             }
             .instrument(consumer_span),
         );
@@ -814,9 +853,9 @@ impl TurnCoordinator {
         let harness_res =
             tokio::time::timeout(timeout, harness.run_turn(req, ev_tx, child_cancel.clone())).await;
 
-        let (accumulated_text, tool_events, _session_ref) = consumer
+        let (accumulated_text, accumulated_thinking, tool_events, _session_ref) = consumer
             .await
-            .unwrap_or_else(|_| (String::new(), Vec::new(), None));
+            .unwrap_or_else(|_| (String::new(), String::new(), Vec::new(), None));
         let tool_events_str =
             serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".to_string());
 
@@ -838,6 +877,20 @@ impl TurnCoordinator {
                 } else {
                     accumulated_text
                 };
+                let final_thinking = turn_out
+                    .thinking_content
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!accumulated_thinking.is_empty()).then_some(accumulated_thinking));
+                let input_tokens = turn_out
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.input_tokens)
+                    .map(|v| v as i64);
+                let output_tokens = turn_out
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.output_tokens)
+                    .map(|v| v as i64);
                 tracing::info!(
                     target: "kbots_server::chat",
                     driver_key = %driver_key,
@@ -845,9 +898,11 @@ impl TurnCoordinator {
                     duration_ms,
                     response_len = final_text.len(),
                     tool_calls = tool_events.len(),
+                    input_tokens = ?input_tokens,
+                    output_tokens = ?output_tokens,
                     "agent turn completed"
                 );
-                let _ = repos::update_message_state(
+                let _ = repos::update_message_state_with_metrics(
                     &self.db,
                     workspace_id,
                     assistant_msg_id,
@@ -855,6 +910,9 @@ impl TurnCoordinator {
                     &tool_events_str,
                     "completed",
                     None,
+                    input_tokens,
+                    output_tokens,
+                    final_thinking.as_deref(),
                 )
                 .await;
                 stream_hub
@@ -865,7 +923,9 @@ impl TurnCoordinator {
                         json!({
                             "status": "completed",
                             "content": final_text,
-                            "tool_events": tool_events
+                            "tool_events": tool_events,
+                            "usage": turn_out.usage,
+                            "thinking_content": final_thinking,
                         }),
                     )
                     .await;

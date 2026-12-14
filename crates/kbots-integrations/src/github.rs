@@ -60,10 +60,56 @@ pub fn github_webhook_secret(secrets: &Value) -> Result<String> {
 
 pub fn github_tool_definitions() -> Vec<Value> {
     vec![
-        json!({ "name": "github_list_issues", "description": "List issues in a GitHub repository" }),
-        json!({ "name": "github_list_pulls", "description": "List pull requests in a GitHub repository" }),
-        json!({ "name": "github_comment_issue", "description": "Post a comment on a GitHub issue or PR" }),
-        json!({ "name": "github_create_issue", "description": "Create a new GitHub issue" }),
+        json!({
+            "name": "github_list_issues",
+            "description": "List issues in a GitHub repository",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string", "description": "Repository owner (optional if integration default_repo is configured)" },
+                    "repo": { "type": "string", "description": "Repository name or owner/repo (optional if integration default_repo is configured)" }
+                }
+            }
+        }),
+        json!({
+            "name": "github_list_pulls",
+            "description": "List pull requests in a GitHub repository",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string", "description": "Repository owner (optional if integration default_repo is configured)" },
+                    "repo": { "type": "string", "description": "Repository name or owner/repo (optional if integration default_repo is configured)" }
+                }
+            }
+        }),
+        json!({
+            "name": "github_comment_issue",
+            "description": "Post a comment on a GitHub issue or PR",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string", "description": "Repository owner (optional if integration default_repo is configured)" },
+                    "repo": { "type": "string", "description": "Repository name or owner/repo (optional if integration default_repo is configured)" },
+                    "issue_number": { "type": "integer", "description": "Issue or pull request number" },
+                    "body": { "type": "string", "description": "Comment markdown body" }
+                },
+                "required": ["issue_number", "body"]
+            }
+        }),
+        json!({
+            "name": "github_create_issue",
+            "description": "Create a new GitHub issue",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": { "type": "string", "description": "Repository owner (optional if integration default_repo is configured)" },
+                    "repo": { "type": "string", "description": "Repository name or owner/repo (optional if integration default_repo is configured)" },
+                    "title": { "type": "string", "description": "Issue title" },
+                    "body": { "type": "string", "description": "Optional issue body" }
+                },
+                "required": ["title"]
+            }
+        }),
     ]
 }
 
