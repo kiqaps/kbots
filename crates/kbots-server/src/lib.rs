@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 pub mod chat;
+pub mod computer;
 pub mod error;
 
 use std::collections::BTreeMap;
@@ -208,6 +209,18 @@ pub struct HealthResponse {
         api::workspace_events,
         api::system_harnesses,
         api::system_sandboxes,
+        computer::get_sandbox,
+        computer::start_sandbox,
+        computer::stop_sandbox,
+        computer::restart_sandbox,
+        computer::get_screenshot,
+        computer::send_screen_input,
+        computer::screen_stream_ws,
+        computer::terminal_ws,
+        computer::list_sandbox_files,
+        computer::read_sandbox_file,
+        computer::write_sandbox_file,
+        computer::delete_sandbox_file,
     ),
     components(schemas(
         HealthResponse,
@@ -242,6 +255,8 @@ pub struct HealthResponse {
         kbots_core::SandboxKind,
         kbots_core::SandboxState,
         kbots_core::SandboxHealth,
+        kbots_core::DesktopInput,
+        kbots_core::FileEntry,
         kbots_sandbox::SandboxSystemProbe,
         kbots_sandbox::SandboxStatusSummary,
         kbots_core::IntegrationKind,
@@ -387,6 +402,41 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // System Probes
         .route("/api/system/harnesses", get(api::system_harnesses))
         .route("/api/system/sandboxes", get(api::system_sandboxes))
+        // Bot Computer Proxy APIs
+        .route("/api/bots/{id}/sandbox", get(computer::get_sandbox))
+        .route(
+            "/api/bots/{id}/sandbox/start",
+            post(computer::start_sandbox),
+        )
+        .route("/api/bots/{id}/sandbox/stop", post(computer::stop_sandbox))
+        .route(
+            "/api/bots/{id}/sandbox/restart",
+            post(computer::restart_sandbox),
+        )
+        .route(
+            "/api/bots/{id}/sandbox/screenshot",
+            get(computer::get_screenshot),
+        )
+        .route(
+            "/api/bots/{id}/sandbox/screen/stream",
+            get(computer::screen_stream_ws),
+        )
+        .route(
+            "/api/bots/{id}/sandbox/screen/input",
+            post(computer::send_screen_input),
+        )
+        .route(
+            "/api/bots/{id}/sandbox/terminal",
+            get(computer::terminal_ws),
+        )
+        .route(
+            "/api/bots/{id}/sandbox/files",
+            get(computer::list_sandbox_files).delete(computer::delete_sandbox_file),
+        )
+        .route(
+            "/api/bots/{id}/sandbox/files/content",
+            get(computer::read_sandbox_file).put(computer::write_sandbox_file),
+        )
         .fallback(spa_fallback)
         .with_state(state)
         .layer(TraceLayer::new_for_http())

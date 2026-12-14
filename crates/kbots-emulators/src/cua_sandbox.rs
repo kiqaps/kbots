@@ -519,8 +519,14 @@ impl CuaSandboxInner {
                 match msg {
                     PtyInput::Data(bytes) => {
                         let s = String::from_utf8_lossy(&bytes);
+                        let mut echo_buf = String::new();
                         for ch in s.chars() {
                             if ch == '\r' || ch == '\n' {
+                                if !echo_buf.is_empty() {
+                                    let _ = out_tx
+                                        .send(std::mem::take(&mut echo_buf).into_bytes())
+                                        .await;
+                                }
                                 let _ = out_tx.send(b"\r\n".to_vec()).await;
                                 let cmd = line_buf.trim().to_string();
                                 line_buf.clear();
@@ -544,12 +550,15 @@ impl CuaSandboxInner {
                                     .await;
                             } else if ch == '\u{7f}' || ch == '\u{8}' {
                                 if line_buf.pop().is_some() {
-                                    let _ = out_tx.send(b"\x08 \x08".to_vec()).await;
+                                    echo_buf.push_str("\x08 \x08");
                                 }
                             } else {
                                 line_buf.push(ch);
-                                let _ = out_tx.send(ch.to_string().into_bytes()).await;
+                                echo_buf.push(ch);
                             }
+                        }
+                        if !echo_buf.is_empty() {
+                            let _ = out_tx.send(echo_buf.into_bytes()).await;
                         }
                     }
                     PtyInput::Resize { .. } => {}

@@ -482,6 +482,390 @@
         }
       }
     },
+    "/api/bots/{id}/sandbox": {
+      "get": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "get_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusSummary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/files": {
+      "get": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "list_sandbox_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Relative workspace path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FileEntry"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "delete_sandbox_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Relative file or directory path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/files/content": {
+      "get": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "read_sandbox_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Relative file path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "File contents"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "write_sandbox_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Relative file path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "File written"
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/restart": {
+      "post": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "restart_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/screen/input": {
+      "post": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "send_screen_input",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DesktopInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Input forwarded"
+          },
+          "409": {
+            "description": "Agent turn currently owns the Computer"
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/screen/stream": {
+      "get": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "screen_stream_ws",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket live PNG desktop stream"
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/screenshot": {
+      "get": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "get_screenshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PNG desktop screenshot"
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/start": {
+      "post": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "start_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/stop": {
+      "post": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "stop_sandbox",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/sandbox/terminal": {
+      "get": {
+        "tags": [
+          "computer"
+        ],
+        "operationId": "terminal_ws",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket interactive PTY terminal"
+          }
+        }
+      }
+    },
     "/api/bots/{id}/threads": {
       "get": {
         "tags": [
@@ -661,6 +1045,26 @@
                   "items": {
                     "$ref": "#/components/schemas/HarnessAvailability"
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/sandboxes": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "system_sandboxes",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxSystemProbe"
                 }
               }
             }
@@ -1282,6 +1686,124 @@
           }
         }
       },
+      "DesktopInput": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "x",
+              "y",
+              "type"
+            ],
+            "properties": {
+              "button": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "click"
+                ]
+              },
+              "x": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "y": {
+                "type": "integer",
+                "format": "int32"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "x",
+              "y",
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "double_click"
+                ]
+              },
+              "x": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "y": {
+                "type": "integer",
+                "format": "int32"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "x",
+              "y",
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "right_click"
+                ]
+              },
+              "x": {
+                "type": "integer",
+                "format": "int32"
+              },
+              "y": {
+                "type": "integer",
+                "format": "int32"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "text",
+              "type"
+            ],
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "type_text"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "key",
+              "type"
+            ],
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "press_key"
+                ]
+              }
+            }
+          }
+        ]
+      },
       "ErrorBody": {
         "type": "object",
         "required": [
@@ -1290,6 +1812,37 @@
         "properties": {
           "error": {
             "type": "string"
+          }
+        }
+      },
+      "FileEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "path",
+          "is_dir",
+          "size"
+        ],
+        "properties": {
+          "is_dir": {
+            "type": "boolean"
+          },
+          "modified_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },
@@ -1583,6 +2136,93 @@
           "error",
           "destroyed"
         ]
+      },
+      "SandboxStatusSummary": {
+        "type": "object",
+        "required": [
+          "bot_id",
+          "provider",
+          "state",
+          "active_leases",
+          "agent_turn_active"
+        ],
+        "properties": {
+          "active_leases": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "agent_turn_active": {
+            "type": "boolean"
+          },
+          "bot_id": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_active_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/SandboxKind"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SandboxState"
+          },
+          "volume_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SandboxSystemProbe": {
+        "type": "object",
+        "required": [
+          "docker_available",
+          "cua_image_present",
+          "default_image",
+          "emulator_available"
+        ],
+        "properties": {
+          "cua_image_present": {
+            "type": "boolean"
+          },
+          "default_image": {
+            "type": "string"
+          },
+          "docker_available": {
+            "type": "boolean"
+          },
+          "docker_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "emulator_available": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "SendMessageRequest": {
         "type": "object",
