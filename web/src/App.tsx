@@ -1,160 +1,165 @@
-import { useQuery } from "@tanstack/react-query";
+import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
   createRoute,
   createRouter,
   Outlet,
   RouterProvider,
+  useLocation,
+  useNavigate,
 } from "@tanstack/react-router";
-import { Bot, Cpu, ShieldCheck, Terminal } from "lucide-react";
-import { api } from "@/api/client";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { WorkspaceShell } from "@/components/AppShell";
+import { useAuthStatus } from "@/hooks/useAuth";
+import { LoginPage, SetupPage } from "@/pages/AuthPages";
 
-function HomePage() {
-  const healthQuery = useQuery({
-    queryKey: ["health"],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/api/health");
-      if (error || !data) {
-        throw new Error("Failed to fetch /api/health");
-      }
-      return data;
-    },
-  });
+function RootLayout() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const authQuery = useAuthStatus();
+  const auth = authQuery.data;
 
+  useEffect(() => {
+    if (!auth) return;
+    const p = location.pathname;
+    if (auth.needs_setup && p !== "/setup") {
+      void navigate({ to: "/setup", replace: true });
+    } else if (!auth.needs_setup && !auth.authenticated && p !== "/login") {
+      void navigate({ to: "/login", replace: true });
+    } else if (auth.authenticated && (p === "/login" || p === "/setup")) {
+      void navigate({ to: "/", replace: true });
+    }
+  }, [auth, location.pathname, navigate]);
+
+  if (authQuery.isLoading) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-background text-muted-foreground text-sm">
+        Loading kbots...
+      </div>
+    );
+  }
+
+  if (authQuery.isError || !auth) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-background text-destructive text-sm p-4">
+        Failed to connect to kbots API. Please check that the server is running.
+      </div>
+    );
+  }
+
+  return <Outlet />;
+}
+
+function SetupRouteComponent() {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
   return (
-    <div className="min-h-dvh bg-background text-foreground">
-      <header className="border-b px-4 py-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-            <Bot className="h-4 w-4" />
-          </div>
-          <span className="font-semibold tracking-tight truncate">kbots</span>
-          {healthQuery.data?.emulator_mode ? (
-            <Badge variant="warning">Emulator Mode</Badge>
-          ) : null}
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge variant={healthQuery.isSuccess ? "success" : "secondary"}>
-            {healthQuery.isSuccess ? "API Online" : "Connecting..."}
-          </Badge>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-4xl p-4 sm:p-6 space-y-6">
-        <Card>
-          <CardHeader>
-            <CardTitle>Self-Hosted Multi-Bot Workspace</CardTitle>
-            <CardDescription>
-              Rust/Tokio core + React 19 + shadcn v4 (@base-ui/react) + Tailwind CSS v4
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="rounded-lg border p-3 space-y-1">
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>Status</span>
-                </div>
-                <p className="font-medium text-sm" data-testid="health-status">
-                  {healthQuery.data?.status ?? "loading"}
-                </p>
-              </div>
-              <div className="rounded-lg border p-3 space-y-1">
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Terminal className="h-3.5 w-3.5" />
-                  <span>ACP / MCP</span>
-                </div>
-                <p className="font-medium text-sm">
-                  ACP v{healthQuery.data?.acp_protocol_version ?? 1} /{" "}
-                  {healthQuery.data?.mcp_protocol_version ?? "2025-06-18"}
-                </p>
-              </div>
-              <div className="rounded-lg border p-3 space-y-1">
-                <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Cpu className="h-3.5 w-3.5" />
-                  <span>Version</span>
-                </div>
-                <p className="font-medium text-sm">
-                  {healthQuery.data?.version ?? "0.1.0"}
-                </p>
-              </div>
-            </div>
-
-            <Tabs defaultValue="overview">
-              <TabsList>
-                <TabsTrigger value="overview">Overview</TabsTrigger>
-                <TabsTrigger value="emulators">Emulators</TabsTrigger>
-              </TabsList>
-              <TabsContent value="overview">
-                <p className="text-sm text-muted-foreground">
-                  Workspace foundation initialized with OpenAPI TypeScript codegen and Base UI primitives.
-                </p>
-              </TabsContent>
-              <TabsContent value="emulators">
-                <p className="text-sm text-muted-foreground">
-                  Local stateful emulators power offline verification across Desktop and Mobile viewports.
-                </p>
-              </TabsContent>
-            </Tabs>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Dialog>
-                <DialogTrigger
-                  render={
-                    <Button variant="outline" size="sm">
-                      Test Base UI Dialog
-                    </Button>
-                  }
-                />
-                <DialogContent>
-                  <DialogHeader>
-                    <DialogTitle>kbots Workspace Ready</DialogTitle>
-                    <DialogDescription>
-                      Rendered with @base-ui/react Dialog and Tailwind CSS v4 tokens.
-                    </DialogDescription>
-                  </DialogHeader>
-                  <Input placeholder="Bot name..." aria-label="Bot name" />
-                </DialogContent>
-              </Dialog>
-            </div>
-          </CardContent>
-        </Card>
-      </main>
-    </div>
+    <SetupPage
+      onComplete={() => {
+        void qc.invalidateQueries({ queryKey: ["auth", "status"] });
+        void navigate({ to: "/", replace: true });
+      }}
+    />
   );
 }
 
+function LoginRouteComponent() {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  return (
+    <LoginPage
+      onComplete={() => {
+        void qc.invalidateQueries({ queryKey: ["auth", "status"] });
+        void navigate({ to: "/", replace: true });
+      }}
+    />
+  );
+}
+
+function HomeRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  if (!auth?.authenticated) return null;
+  return <WorkspaceShell auth={auth} />;
+}
+
+function BotRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  const { botId } = botRoute.useParams();
+  if (!auth?.authenticated) return null;
+  return <WorkspaceShell auth={auth} routeBotId={botId} />;
+}
+
+function IntegrationsRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  if (!auth?.authenticated) return null;
+  return <WorkspaceShell auth={auth} settingsView="integrations" />;
+}
+
+function SystemSettingsRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  if (!auth?.authenticated) return null;
+  return <WorkspaceShell auth={auth} settingsView="system" />;
+}
+
 const rootRoute = createRootRoute({
-  component: () => <Outlet />,
+  component: RootLayout,
+});
+
+const setupRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/setup",
+  component: SetupRouteComponent,
+});
+
+const loginRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/login",
+  component: LoginRouteComponent,
 });
 
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
-  component: HomePage,
+  component: HomeRouteComponent,
 });
 
-const routeTree = rootRoute.addChildren([indexRoute]);
-const router = createRouter({ routeTree });
+const botRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/$botId",
+  component: BotRouteComponent,
+});
+
+const integrationsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/integrations",
+  component: IntegrationsRouteComponent,
+});
+
+const systemSettingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/system",
+  component: SystemSettingsRouteComponent,
+});
+
+const routeTree = rootRoute.addChildren([
+  indexRoute,
+  setupRoute,
+  loginRoute,
+  botRoute,
+  integrationsRoute,
+  systemSettingsRoute,
+]);
+
+const router = createRouter({
+  routeTree,
+  defaultNotFoundComponent: HomeRouteComponent,
+});
+
+declare module "@tanstack/react-router" {
+  interface Register {
+    router: typeof router;
+  }
+}
 
 export function App() {
   return <RouterProvider router={router} />;

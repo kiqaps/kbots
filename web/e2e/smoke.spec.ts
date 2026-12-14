@@ -6,7 +6,7 @@ import {
   test,
 } from "./fixtures";
 
-test("smoke: server health, starter UI, layout guardrails and screenshot", async ({
+test("smoke: server health, workspace shell, layout guardrails and screenshot", async ({
   page,
   request,
 }, testInfo) => {
@@ -18,7 +18,7 @@ test("smoke: server health, starter UI, layout guardrails and screenshot", async
   expect(body.dev_no_auth).toBe(true);
 
   await page.goto("/");
-  await expect(page.getByTestId("health-status")).toHaveText("ok");
+  await expect(page.getByTestId("theme-toggle-btn")).toBeVisible();
   await assertNoHorizontalOverflow(page);
 
   const shotPath = await captureVerificationScreenshot(page, testInfo, "smoke-home");

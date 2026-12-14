@@ -1,0 +1,830 @@
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+import {
+  Bot,
+  Brain,
+  Clock,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Plug,
+  Plus,
+  Settings,
+  Sun,
+} from "lucide-react";
+import {
+  api,
+  type AuthStatusResponse,
+  type BotResponse,
+  type ThreadRow,
+} from "@/api/client";
+import { BotFormDialog } from "@/components/BotFormDialog";
+import { ChatPanel } from "@/components/ChatPanel";
+import { ComputerPanel } from "@/components/ComputerPanel";
+import { MemoryPanel } from "@/components/MemoryPanel";
+import { NotificationsPopover } from "@/components/NotificationsPopover";
+import { RoutinesPanel } from "@/components/RoutinesPanel";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
+import { useTheme } from "@/hooks/useTheme";
+import { IntegrationsPage } from "@/pages/IntegrationsPage";
+import { SystemSettingsPage } from "@/pages/SystemSettingsPage";
+
+type RightTab = "computer" | "routines" | "memory";
+type MobileTab = "chat" | "computer" | "routines" | "settings";
+
+function SandboxDot({ status }: { status?: string }) {
+  const color =
+    status === "running"
+      ? "bg-emerald-500"
+      : status === "starting"
+        ? "bg-amber-500 animate-pulse"
+        : status === "error"
+          ? "bg-destructive"
+          : "bg-muted-foreground/40";
+  return <span className={`inline-block h-2 w-2 rounded-full shrink-0 ${color}`} />;
+}
+
+interface WorkspaceShellProps {
+  auth: AuthStatusResponse;
+  routeBotId?: string;
+  settingsView?: "integrations" | "system" | null;
+}
+
+function useIsDesktop(): boolean {
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : true,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return isDesktop;
+}
+
+export function WorkspaceShell({
+  auth,
+  routeBotId,
+  settingsView = null,
+}: WorkspaceShellProps) {
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { theme, toggle: toggleTheme } = useTheme();
+  const isDesktop = useIsDesktop();
+
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [rightOpen, setRightOpen] = useState(true);
+  const [rightTab, setRightTab] = useState<RightTab>("computer");
+  const [mobileTab, setMobileTab] = useState<MobileTab>(settingsView ? "settings" : "chat");
+  const [mobileRoutinesSubtab, setMobileRoutinesSubtab] = useState<"routines" | "memory">(
+    "routines",
+  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [botDialogOpen, setBotDialogOpen] = useState(false);
+  const [editingBot, setEditingBot] = useState<BotResponse | null>(null);
+
+  const healthQuery = useQuery({
+    queryKey: ["health"],
+    queryFn: async () => {
+      const { data } = await api.GET("/api/health");
+      return data ?? null;
+    },
+  });
+
+  const botsQuery = useQuery({
+    queryKey: ["bots"],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/bots");
+      if (error) throw error;
+      return data ?? [];
+    },
+    refetchInterval: 5000,
+  });
+
+  const bots = botsQuery.data ?? [];
+  const activeBot: BotResponse | null =
+    (routeBotId ? bots.find((b) => b.id === routeBotId) : null) ?? bots[0] ?? null;
+
+  // Sync mobileTab when route changes to settings vs bot
+  useEffect(() => {
+    if (settingsView) {
+      setMobileTab("settings");
+    } else if (location.pathname.startsWith("/bots/") || location.pathname === "/") {
+      setMobileTab((prev) => (prev === "settings" ? "chat" : prev));
+    }
+  }, [settingsView, location.pathname]);
+
+  const threadsQuery = useQuery({
+    queryKey: ["threads", activeBot?.id],
+    enabled: Boolean(activeBot?.id),
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/bots/{id}/threads", {
+        params: { path: { id: activeBot!.id } },
+      });
+      if (error) throw error;
+      return data ?? [];
+    },
+    refetchInterval: 5000,
+  });
+
+  const threads = threadsQuery.data ?? [];
+
+  // Select first thread when switching bots or when threads load
+  useEffect(() => {
+    if (!activeBot) {
+      setSelectedThreadId(null);
+      return;
+    }
+    if (selectedThreadId && threads.some((t) => t.id === selectedThreadId)) {
+      return;
+    }
+    setSelectedThreadId(threads[0]?.id ?? null);
+  }, [activeBot?.id, threads, selectedThreadId]);
+
+  const activeThread: ThreadRow | null =
+    threads.find((t) => t.id === selectedThreadId) ?? threads[0] ?? null;
+
+  async function handleCreateThread(): Promise<ThreadRow | null> {
+    if (!activeBot) return null;
+    const { data, error } = await api.POST("/api/bots/{id}/threads", {
+      params: { path: { id: activeBot.id } },
+      body: { title: "New Chat" },
+    });
+    if (error || !data) return null;
+    await qc.invalidateQueries({ queryKey: ["threads", activeBot.id] });
+    setSelectedThreadId(data.id);
+    if (settingsView) {
+      void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+    }
+    setMobileTab("chat");
+    setDrawerOpen(false);
+    return data;
+  }
+
+  function handleSelectBot(bot: BotResponse) {
+    setSelectedThreadId(null);
+    setMobileTab("chat");
+    setDrawerOpen(false);
+    void navigate({ to: "/bots/$botId", params: { botId: bot.id } });
+  }
+
+  function handleSelectThread(threadId: string) {
+    setSelectedThreadId(threadId);
+    setMobileTab("chat");
+    setDrawerOpen(false);
+    if (settingsView && activeBot) {
+      void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+    }
+  }
+
+  async function handleLogout() {
+    await api.POST("/api/auth/logout");
+    await qc.invalidateQueries({ queryKey: ["auth", "status"] });
+    void navigate({ to: "/login" });
+  }
+
+  function openNewBot() {
+    setEditingBot(null);
+    setBotDialogOpen(true);
+    setDrawerOpen(false);
+  }
+
+  function openEditBot(bot: BotResponse) {
+    setEditingBot(bot);
+    setBotDialogOpen(true);
+    setDrawerOpen(false);
+  }
+
+  const emulatorMode = Boolean(healthQuery.data?.emulator_mode);
+
+  const sidebarContent = (isDrawer: boolean) => (
+    <div className="flex flex-col h-full min-h-0 gap-3">
+      {/* Workspace Header */}
+      <div className="flex items-center justify-between gap-2 px-1">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+            <Bot className="h-4 w-4" />
+          </div>
+          {!railCollapsed || isDrawer ? (
+            <div className="min-w-0">
+              <p className="text-sm font-semibold leading-tight truncate">
+                {auth.workspace?.name ?? "kbots"}
+              </p>
+              {emulatorMode ? (
+                <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+                  Emulator
+                </Badge>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        {!isDrawer ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 shrink-0"
+            onClick={() => setRailCollapsed((v) => !v)}
+            aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          >
+            {railCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </Button>
+        ) : null}
+      </div>
+
+      {/* Bots Section */}
+      <div className="space-y-1.5">
+        {!railCollapsed || isDrawer ? (
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Bots
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-xs"
+              data-testid={isDrawer ? "drawer-new-bot-btn" : "new-bot-btn"}
+              onClick={openNewBot}
+            >
+              <Plus className="h-3.5 w-3.5 mr-0.5" />
+              New
+            </Button>
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="w-full h-8"
+            onClick={openNewBot}
+            title="New Bot"
+          >
+            <Plus className="h-4 w-4" />
+          </Button>
+        )}
+
+        <div className="space-y-0.5 max-h-44 overflow-y-auto">
+          {bots.map((b) => {
+            const isActive = !settingsView && activeBot?.id === b.id;
+            return (
+              <div
+                key={b.id}
+                className={`group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors ${
+                  isActive
+                    ? "bg-accent text-accent-foreground font-medium"
+                    : "hover:bg-accent/60 text-foreground"
+                }`}
+              >
+                <button
+                  type="button"
+                  className="flex flex-1 items-center gap-2 min-w-0 text-left cursor-pointer"
+                  onClick={() => handleSelectBot(b)}
+                  data-testid={`bot-item-${b.id}`}
+                >
+                  <SandboxDot status={b.sandbox_state} />
+                  {!railCollapsed || isDrawer ? (
+                    <span className="truncate">{b.name}</span>
+                  ) : null}
+                </button>
+                {!railCollapsed || isDrawer ? (
+                  <button
+                    type="button"
+                    aria-label={`Edit ${b.name}`}
+                    className="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-background/60 cursor-pointer"
+                    onClick={() => openEditBot(b)}
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+          {bots.length === 0 && (!railCollapsed || isDrawer) ? (
+            <p className="px-2 py-1 text-xs text-muted-foreground">No bots yet.</p>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Threads Section */}
+      {activeBot && (!railCollapsed || isDrawer) ? (
+        <div className="flex-1 min-h-0 flex flex-col space-y-1.5 border-t pt-2.5">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Threads
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-xs"
+              data-testid={isDrawer ? "drawer-new-thread-btn" : "new-thread-btn"}
+              onClick={() => void handleCreateThread()}
+            >
+              <Plus className="h-3.5 w-3.5 mr-0.5" />
+              New
+            </Button>
+          </div>
+          <div className="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
+            {threads.map((t) => {
+              const isSelected = !settingsView && activeThread?.id === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => handleSelectThread(t.id)}
+                  data-testid={`thread-item-${t.id}`}
+                  className={`w-full flex items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                    isSelected
+                      ? "bg-primary/10 text-foreground font-medium"
+                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                  }`}
+                >
+                  <span className="truncate">{t.title || "Untitled Thread"}</span>
+                  {t.origin && t.origin !== "chat" ? (
+                    <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">
+                      {t.origin}
+                    </Badge>
+                  ) : null}
+                </button>
+              );
+            })}
+            {threads.length === 0 ? (
+              <p className="px-2 py-1 text-xs text-muted-foreground">
+                Start chatting to create a thread.
+              </p>
+            ) : null}
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1" />
+      )}
+
+      {/* Footer Nav */}
+      <div className="border-t pt-2.5 space-y-1 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setDrawerOpen(false);
+            void navigate({ to: "/settings/integrations" });
+          }}
+          data-testid={isDrawer ? "drawer-nav-integrations" : "nav-integrations"}
+          className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
+            settingsView === "integrations"
+              ? "bg-accent text-accent-foreground font-medium"
+              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+          }`}
+        >
+          <Plug className="h-4 w-4 shrink-0" />
+          {!railCollapsed || isDrawer ? <span>Integrations</span> : null}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setDrawerOpen(false);
+            void navigate({ to: "/settings/system" });
+          }}
+          data-testid={isDrawer ? "drawer-nav-system" : "nav-system"}
+          className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
+            settingsView === "system"
+              ? "bg-accent text-accent-foreground font-medium"
+              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+          }`}
+        >
+          <Settings className="h-4 w-4 shrink-0" />
+          {!railCollapsed || isDrawer ? <span>System Settings</span> : null}
+        </button>
+
+        {!auth.dev_no_auth && auth.user ? (
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            data-testid={isDrawer ? "drawer-logout-btn" : "logout-btn"}
+            className="w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground cursor-pointer"
+          >
+            <LogOut className="h-4 w-4 shrink-0" />
+            {!railCollapsed || isDrawer ? (
+              <span className="truncate">Sign out ({auth.user.display_name || auth.user.email})</span>
+            ) : null}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+
+  const emptyBotCard = (
+    <div className="flex flex-1 items-center justify-center p-6">
+      <div className="max-w-sm text-center space-y-4">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+          <Bot className="h-6 w-6" />
+        </div>
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold">Create your first Bot</h2>
+          <p className="text-sm text-muted-foreground">
+            Each bot gets its own ACP agent runtime, persistent Cua Computer sandbox, routines, and memory.
+          </p>
+        </div>
+        <Button onClick={openNewBot} data-testid="empty-create-bot-btn">
+          <Plus className="h-4 w-4 mr-1.5" />
+          Create Bot
+        </Button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="h-dvh w-full max-w-full overflow-hidden bg-background text-foreground flex flex-col lg:flex-row">
+      {/* Desktop Left Rail (>= 1024px) */}
+      {isDesktop ? (
+      <aside
+        className={`flex flex-col border-r bg-card/40 p-2.5 shrink-0 transition-[width] ${
+          railCollapsed ? "w-14" : "w-64"
+        }`}
+        data-testid="desktop-sidebar"
+      >
+        {sidebarContent(false)}
+      </aside>
+      ) : null}
+
+      {/* Main Column */}
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        {/* Top Bar */}
+        <header className="h-12 border-b px-3 flex items-center justify-between gap-2 shrink-0 bg-background">
+          <div className="flex items-center gap-2 min-w-0">
+            {/* Mobile Drawer Trigger */}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="lg:hidden h-8 w-8 shrink-0"
+              aria-label="Open navigation drawer"
+              data-testid="mobile-menu-btn"
+              onClick={() => setDrawerOpen(true)}
+            >
+              <Menu className="h-4 w-4" />
+            </Button>
+
+            {settingsView ? (
+              <span className="font-semibold text-sm truncate">
+                {settingsView === "integrations" ? "Integrations" : "System Settings"}
+              </span>
+            ) : activeBot ? (
+              <div className="flex items-center gap-2 min-w-0">
+                <SandboxDot status={activeBot.sandbox_state} />
+                <span className="font-semibold text-sm truncate" data-testid="active-bot-name">
+                  {activeBot.name}
+                </span>
+                <Badge variant="outline" className="hidden sm:inline-flex text-[10px]">
+                  {activeBot.harness_type}
+                </Badge>
+              </div>
+            ) : (
+              <span className="font-semibold text-sm truncate">kbots</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {!settingsView && activeBot ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="hidden lg:inline-flex h-8 text-xs"
+                onClick={() => setRightOpen((v) => !v)}
+                data-testid="toggle-right-pane-btn"
+              >
+                {rightOpen ? (
+                  <>
+                    <PanelRightClose className="h-3.5 w-3.5 mr-1" />
+                    Hide Panel
+                  </>
+                ) : (
+                  <>
+                    <PanelRightOpen className="h-3.5 w-3.5 mr-1" />
+                    Computer &amp; Tools
+                  </>
+                )}
+              </Button>
+            ) : null}
+
+            <NotificationsPopover />
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8"
+              onClick={toggleTheme}
+              aria-label="Toggle theme"
+              data-testid="theme-toggle-btn"
+            >
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+          </div>
+        </header>
+
+        {/* Desktop Content (>= 1024px) */}
+        {isDesktop ? (
+        <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+          {settingsView === "integrations" ? (
+            <div className="flex-1 overflow-y-auto">
+              <IntegrationsPage auth={auth} />
+            </div>
+          ) : settingsView === "system" ? (
+            <div className="flex-1 overflow-y-auto">
+              <SystemSettingsPage auth={auth} />
+            </div>
+          ) : !activeBot ? (
+            emptyBotCard
+          ) : (
+            <>
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+                <ChatPanel
+                  bot={activeBot}
+                  thread={activeThread}
+                  onCreateThread={handleCreateThread}
+                />
+              </div>
+
+              {rightOpen ? (
+                <section
+                  className="w-[46%] max-w-[680px] min-w-[380px] border-l flex flex-col min-h-0 bg-card/20"
+                  data-testid="desktop-right-pane"
+                >
+                  <div className="border-b px-2 py-1.5 flex items-center gap-1 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={rightTab === "computer" ? "secondary" : "ghost"}
+                      className="h-7 text-xs flex-1"
+                      data-testid="right-tab-computer"
+                      onClick={() => setRightTab("computer")}
+                    >
+                      <Monitor className="h-3.5 w-3.5 mr-1" />
+                      Computer
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={rightTab === "routines" ? "secondary" : "ghost"}
+                      className="h-7 text-xs flex-1"
+                      data-testid="right-tab-routines"
+                      onClick={() => setRightTab("routines")}
+                    >
+                      <Clock className="h-3.5 w-3.5 mr-1" />
+                      Routines
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={rightTab === "memory" ? "secondary" : "ghost"}
+                      className="h-7 text-xs flex-1"
+                      data-testid="right-tab-memory"
+                      onClick={() => setRightTab("memory")}
+                    >
+                      <Brain className="h-3.5 w-3.5 mr-1" />
+                      Memory
+                    </Button>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-hidden">
+                    {rightTab === "computer" ? (
+                      <ComputerPanel botId={activeBot.id} />
+                    ) : rightTab === "routines" ? (
+                      <RoutinesPanel
+                        botId={activeBot.id}
+                        onSelectThread={handleSelectThread}
+                      />
+                    ) : (
+                      <MemoryPanel botId={activeBot.id} />
+                    )}
+                  </div>
+                </section>
+              ) : null}
+            </>
+          )}
+        </div>
+        ) : (
+        /* Mobile / Tablet Content (< 1024px) */
+        <div className="flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden pb-14">
+          {mobileTab === "settings" || settingsView ? (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="border-b px-3 py-2 flex items-center gap-2 shrink-0 bg-muted/20">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={settingsView !== "system" ? "secondary" : "ghost"}
+                  className="h-7 text-xs flex-1"
+                  data-testid="mobile-settings-integrations"
+                  onClick={() => void navigate({ to: "/settings/integrations" })}
+                >
+                  <Plug className="h-3.5 w-3.5 mr-1" />
+                  Integrations
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={settingsView === "system" ? "secondary" : "ghost"}
+                  className="h-7 text-xs flex-1"
+                  data-testid="mobile-settings-system"
+                  onClick={() => void navigate({ to: "/settings/system" })}
+                >
+                  <Settings className="h-3.5 w-3.5 mr-1" />
+                  System
+                </Button>
+              </div>
+              <div className="flex-1 overflow-y-auto">
+                {settingsView === "system" ? (
+                  <SystemSettingsPage auth={auth} />
+                ) : (
+                  <IntegrationsPage auth={auth} />
+                )}
+              </div>
+            </div>
+          ) : !activeBot ? (
+            emptyBotCard
+          ) : mobileTab === "chat" ? (
+            <ChatPanel
+              bot={activeBot}
+              thread={activeThread}
+              onCreateThread={handleCreateThread}
+            />
+          ) : mobileTab === "computer" ? (
+            <ComputerPanel botId={activeBot.id} />
+          ) : (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="border-b px-3 py-1.5 flex items-center gap-2 shrink-0 bg-muted/20">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={mobileRoutinesSubtab === "routines" ? "secondary" : "ghost"}
+                  className="h-7 text-xs flex-1"
+                  data-testid="mobile-subtab-routines"
+                  onClick={() => setMobileRoutinesSubtab("routines")}
+                >
+                  <Clock className="h-3.5 w-3.5 mr-1" />
+                  Routines
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={mobileRoutinesSubtab === "memory" ? "secondary" : "ghost"}
+                  className="h-7 text-xs flex-1"
+                  data-testid="mobile-subtab-memory"
+                  onClick={() => setMobileRoutinesSubtab("memory")}
+                >
+                  <Brain className="h-3.5 w-3.5 mr-1" />
+                  Memory
+                </Button>
+              </div>
+              <div className="flex-1 min-h-0 overflow-hidden">
+                {mobileRoutinesSubtab === "routines" ? (
+                  <RoutinesPanel
+                    botId={activeBot.id}
+                    onSelectThread={handleSelectThread}
+                  />
+                ) : (
+                  <MemoryPanel botId={activeBot.id} />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+        )}
+
+        {/* Mobile Fixed Bottom Tab Bar (< 1024px) */}
+        <nav
+          className="lg:hidden fixed bottom-0 inset-x-0 h-14 border-t bg-background/95 backdrop-blur grid grid-cols-4 z-40"
+          aria-label="Primary mobile navigation"
+          data-testid="mobile-bottom-nav"
+        >
+          <button
+            type="button"
+            data-testid="mobile-tab-chat"
+            onClick={() => {
+              setMobileTab("chat");
+              if (settingsView) {
+                if (activeBot) {
+                  void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+                } else {
+                  void navigate({ to: "/" });
+                }
+              }
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] cursor-pointer ${
+              mobileTab === "chat" && !settingsView
+                ? "text-primary font-medium"
+                : "text-muted-foreground"
+            }`}
+          >
+            <MessageSquare className="h-4 w-4" />
+            <span>Chat</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="mobile-tab-computer"
+            onClick={() => {
+              setMobileTab("computer");
+              if (settingsView) {
+                if (activeBot) {
+                  void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+                } else {
+                  void navigate({ to: "/" });
+                }
+              }
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] cursor-pointer ${
+              mobileTab === "computer" && !settingsView
+                ? "text-primary font-medium"
+                : "text-muted-foreground"
+            }`}
+          >
+            <Monitor className="h-4 w-4" />
+            <span>Computer</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="mobile-tab-routines"
+            onClick={() => {
+              setMobileTab("routines");
+              if (settingsView) {
+                if (activeBot) {
+                  void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+                } else {
+                  void navigate({ to: "/" });
+                }
+              }
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] cursor-pointer ${
+              mobileTab === "routines" && !settingsView
+                ? "text-primary font-medium"
+                : "text-muted-foreground"
+            }`}
+          >
+            <Clock className="h-4 w-4" />
+            <span>Routines</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="mobile-tab-settings"
+            onClick={() => {
+              setMobileTab("settings");
+              if (!settingsView) {
+                void navigate({ to: "/settings/system" });
+              }
+            }}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] cursor-pointer ${
+              mobileTab === "settings" || Boolean(settingsView)
+                ? "text-primary font-medium"
+                : "text-muted-foreground"
+            }`}
+          >
+            <Settings className="h-4 w-4" />
+            <span>Settings</span>
+          </button>
+        </nav>
+      </div>
+
+      {/* Mobile Navigation Drawer (Base UI Dialog) */}
+      <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <DrawerContent side="left">
+          <DrawerTitle className="sr-only">Workspace Navigation</DrawerTitle>
+          {sidebarContent(true)}
+        </DrawerContent>
+      </Drawer>
+
+      {/* Bot Create / Edit Modal */}
+      <BotFormDialog
+        open={botDialogOpen}
+        onOpenChange={setBotDialogOpen}
+        editingBot={editingBot}
+        emulatorMode={emulatorMode}
+        onSaved={(saved) => {
+          void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
+          setMobileTab("chat");
+        }}
+      />
+    </div>
+  );
+}

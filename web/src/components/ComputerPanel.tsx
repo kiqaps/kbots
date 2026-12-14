@@ -1,0 +1,531 @@
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal as XTerm } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import {
+  Download,
+  FileText,
+  Folder,
+  Monitor,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Square,
+  Terminal as TerminalIcon,
+  Trash2,
+} from "lucide-react";
+import { api, buildWsUrl, type FileEntry } from "@/api/client";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+
+function ScreenView({ botId, agentTurnActive }: { botId: string; agentTurnActive: boolean }) {
+  const [imgUrl, setImgUrl] = useState<string | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [typeText, setTypeText] = useState("");
+  const [inputErr, setInputErr] = useState<string | null>(null);
+  const urlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let closed = false;
+
+    function connect() {
+      if (closed) return;
+      ws = new WebSocket(buildWsUrl(`/api/bots/${botId}/sandbox/screen/stream`));
+      ws.binaryType = "blob";
+      ws.onopen = () => setConnected(true);
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof Blob) {
+          const nextUrl = URL.createObjectURL(ev.data);
+          if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+          urlRef.current = nextUrl;
+          setImgUrl(nextUrl);
+        }
+      };
+      ws.onclose = () => {
+        setConnected(false);
+        if (!closed) {
+          setTimeout(connect, 1500);
+        }
+      };
+    }
+
+    connect();
+    return () => {
+      closed = true;
+      ws?.close();
+      if (urlRef.current) {
+        URL.revokeObjectURL(urlRef.current);
+        urlRef.current = null;
+      }
+    };
+  }, [botId]);
+
+  async function sendInput(payload: Record<string, unknown>) {
+    setInputErr(null);
+    const resp = await fetch(`/api/bots/${botId}/sandbox/screen/input`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      const body = (await resp.json().catch(() => ({}))) as { error?: string };
+      setInputErr(body.error ?? `Input rejected (${resp.status})`);
+    }
+  }
+
+  function handleImageClick(e: React.MouseEvent<HTMLImageElement>) {
+    if (agentTurnActive) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = Math.round(((e.clientX - rect.left) / rect.width) * 1280);
+    const y = Math.round(((e.clientY - rect.top) / rect.height) * 800);
+    void sendInput({ type: "click", x, y });
+  }
+
+  async function handleTypeSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!typeText) return;
+    await sendInput({ type: "type_text", text: typeText });
+    setTypeText("");
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="relative rounded-lg border bg-slate-950 overflow-hidden aspect-[16/10] flex items-center justify-center">
+        {imgUrl ? (
+          <img
+            src={imgUrl}
+            alt="Bot Computer live desktop"
+            onClick={handleImageClick}
+            className={`w-full h-full object-contain ${agentTurnActive ? "cursor-not-allowed" : "cursor-crosshair"}`}
+            data-testid="computer-screen-img"
+          />
+        ) : (
+          <p className="text-xs text-slate-400">
+            {connected ? "Waiting for desktop frame..." : "Connecting to Bot Computer stream..."}
+          </p>
+        )}
+        {agentTurnActive ? (
+          <div className="absolute top-2 right-2 rounded-md bg-amber-500/90 px-2 py-0.5 text-[11px] font-medium text-slate-950">
+            Agent controlling Computer
+          </div>
+        ) : null}
+      </div>
+
+      <form onSubmit={handleTypeSubmit} className="flex gap-2">
+        <Input
+          placeholder={
+            agentTurnActive
+              ? "Input locked while agent turn is active..."
+              : "Type text into Bot Computer..."
+          }
+          value={typeText}
+          onChange={(e) => setTypeText(e.target.value)}
+          disabled={agentTurnActive}
+          data-testid="screen-type-input"
+        />
+        <Button type="submit" size="sm" disabled={agentTurnActive || !typeText}>
+          Send
+        </Button>
+      </form>
+      {inputErr ? <p className="text-xs text-destructive">{inputErr}</p> : null}
+    </div>
+  );
+}
+
+function TerminalView({ botId }: { botId: string }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const term = new XTerm({
+      cursorBlink: true,
+      fontSize: 13,
+      theme: {
+        background: "#0b1120",
+        foreground: "#e2e8f0",
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(el);
+    try {
+      fit.fit();
+    } catch {
+      // ignore initial layout fit error
+    }
+
+    const ws = new WebSocket(
+      buildWsUrl(`/api/bots/${botId}/sandbox/terminal?cols=${term.cols}&rows=${term.rows}`),
+    );
+    ws.binaryType = "arraybuffer";
+
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        term.write(new Uint8Array(ev.data));
+      } else if (typeof ev.data === "string") {
+        term.write(ev.data);
+      }
+    };
+
+    const disp = term.onData((data) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "input", data }));
+      }
+    });
+
+    const ro = new ResizeObserver(() => {
+      try {
+        fit.fit();
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
+        }
+      } catch {
+        // ignore hidden container resize
+      }
+    });
+    ro.observe(el);
+
+    return () => {
+      ro.disconnect();
+      disp.dispose();
+      ws.close();
+      term.dispose();
+    };
+  }, [botId]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="h-72 sm:h-80 w-full rounded-lg border bg-[#0b1120] overflow-hidden p-1"
+      data-testid="computer-terminal"
+    />
+  );
+}
+
+function FilesView({ botId }: { botId: string }) {
+  const qc = useQueryClient();
+  const [cwd, setCwd] = useState("");
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [fileContent, setFileContent] = useState("");
+  const [newFileName, setNewFileName] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const filesQuery = useQuery({
+    queryKey: ["bots", botId, "files", cwd],
+    queryFn: async () => {
+      const { data } = await api.GET("/api/bots/{id}/sandbox/files", {
+        params: { path: { id: botId }, query: { path: cwd } },
+      });
+      return data ?? [];
+    },
+  });
+
+  async function openFile(entry: FileEntry) {
+    if (entry.is_dir) {
+      setCwd(entry.path);
+      setSelectedPath(null);
+      return;
+    }
+    const resp = await fetch(
+      `/api/bots/${botId}/sandbox/files/content?path=${encodeURIComponent(entry.path)}`,
+      { credentials: "include" },
+    );
+    if (resp.ok) {
+      setSelectedPath(entry.path);
+      setFileContent(await resp.text());
+    }
+  }
+
+  async function handleSaveFile() {
+    if (!selectedPath) return;
+    setSaving(true);
+    try {
+      await fetch(
+        `/api/bots/${botId}/sandbox/files/content?path=${encodeURIComponent(selectedPath)}`,
+        {
+          method: "PUT",
+          credentials: "include",
+          body: fileContent,
+        },
+      );
+      await qc.invalidateQueries({ queryKey: ["bots", botId, "files"] });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCreateFile(e: React.FormEvent) {
+    e.preventDefault();
+    const name = newFileName.trim();
+    if (!name) return;
+    const full = cwd ? `${cwd}/${name}` : name;
+    await fetch(
+      `/api/bots/${botId}/sandbox/files/content?path=${encodeURIComponent(full)}`,
+      {
+        method: "PUT",
+        credentials: "include",
+        body: "",
+      },
+    );
+    setNewFileName("");
+    setSelectedPath(full);
+    setFileContent("");
+    await qc.invalidateQueries({ queryKey: ["bots", botId, "files"] });
+  }
+
+  async function handleDelete(path: string) {
+    await api.DELETE("/api/bots/{id}/sandbox/files", {
+      params: { path: { id: botId }, query: { path } },
+    });
+    if (selectedPath === path) {
+      setSelectedPath(null);
+      setFileContent("");
+    }
+    await qc.invalidateQueries({ queryKey: ["bots", botId, "files"] });
+  }
+
+  const breadcrumbs = cwd ? cwd.split("/").filter(Boolean) : [];
+
+  return (
+    <div className="space-y-3" data-testid="computer-files">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 text-xs font-mono overflow-x-auto">
+          <button
+            type="button"
+            className="hover:underline text-primary cursor-pointer"
+            onClick={() => setCwd("")}
+          >
+            /home/cua/workspace
+          </button>
+          {breadcrumbs.map((seg, idx) => (
+            <span key={seg + idx} className="flex items-center gap-1">
+              <span>/</span>
+              <button
+                type="button"
+                className="hover:underline cursor-pointer"
+                onClick={() => setCwd(breadcrumbs.slice(0, idx + 1).join("/"))}
+              >
+                {seg}
+              </button>
+            </span>
+          ))}
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => void qc.invalidateQueries({ queryKey: ["bots", botId, "files"] })}
+          aria-label="Refresh files"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+        </Button>
+      </div>
+
+      <form onSubmit={handleCreateFile} className="flex gap-2">
+        <Input
+          placeholder="New file name (e.g. notes.txt)"
+          value={newFileName}
+          onChange={(e) => setNewFileName(e.target.value)}
+          data-testid="new-file-input"
+        />
+        <Button type="submit" size="sm">
+          <Plus className="h-3.5 w-3.5" />
+          New File
+        </Button>
+      </form>
+
+      <div className="divide-y rounded-lg border max-h-48 overflow-y-auto">
+        {(filesQuery.data ?? []).length === 0 ? (
+          <p className="p-3 text-xs text-muted-foreground text-center">Empty directory</p>
+        ) : (
+          (filesQuery.data ?? []).map((entry) => (
+            <div
+              key={entry.path}
+              className="flex items-center justify-between gap-2 px-3 py-2 text-xs hover:bg-accent/40"
+            >
+              <button
+                type="button"
+                className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                onClick={() => void openFile(entry)}
+              >
+                {entry.is_dir ? (
+                  <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                )}
+                <span className="truncate font-mono">{entry.name}</span>
+                {!entry.is_dir ? (
+                  <span className="text-muted-foreground shrink-0">{entry.size} B</span>
+                ) : null}
+              </button>
+              <div className="flex items-center gap-1 shrink-0">
+                {!entry.is_dir ? (
+                  <a
+                    href={`/api/bots/${botId}/sandbox/files/content?path=${encodeURIComponent(entry.path)}`}
+                    download={entry.name}
+                    className="p-1 hover:text-primary"
+                    aria-label={`Download ${entry.name}`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </a>
+                ) : null}
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-6 w-6"
+                  aria-label={`Delete ${entry.name}`}
+                  onClick={() => void handleDelete(entry.path)}
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                </Button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      {selectedPath ? (
+        <div className="rounded-lg border p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <code className="text-xs font-medium truncate">{selectedPath}</code>
+            <Button size="sm" onClick={() => void handleSaveFile()} disabled={saving}>
+              <Save className="h-3.5 w-3.5" />
+              {saving ? "Saving..." : "Save"}
+            </Button>
+          </div>
+          <Textarea
+            rows={5}
+            className="font-mono text-xs"
+            value={fileContent}
+            onChange={(e) => setFileContent(e.target.value)}
+            data-testid="file-editor-textarea"
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function ComputerPanel({ botId }: { botId: string }) {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+
+  const statusQuery = useQuery({
+    queryKey: ["bots", botId, "sandbox"],
+    refetchInterval: 4000,
+    queryFn: async () => {
+      const { data } = await api.GET("/api/bots/{id}/sandbox", {
+        params: { path: { id: botId } },
+      });
+      return data;
+    },
+  });
+
+  async function runAction(action: "start" | "stop" | "restart") {
+    setBusy(true);
+    try {
+      if (action === "start") {
+        await api.POST("/api/bots/{id}/sandbox/start", { params: { path: { id: botId } } });
+      } else if (action === "stop") {
+        await api.POST("/api/bots/{id}/sandbox/stop", { params: { path: { id: botId } } });
+      } else {
+        await api.POST("/api/bots/{id}/sandbox/restart", { params: { path: { id: botId } } });
+      }
+      await qc.invalidateQueries({ queryKey: ["bots", botId, "sandbox"] });
+      await qc.invalidateQueries({ queryKey: ["bots"] });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const st = statusQuery.data;
+
+  return (
+    <div className="p-3 space-y-3 h-full overflow-y-auto">
+      {/* Sandbox Status Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2.5 bg-card">
+        <div className="flex items-center gap-2 min-w-0">
+          <Badge
+            variant={
+              st?.state === "running"
+                ? "success"
+                : st?.state === "error"
+                  ? "destructive"
+                  : "secondary"
+            }
+            data-testid="sandbox-state-badge"
+          >
+            {st?.state ?? "stopped"}
+          </Badge>
+          <Badge variant="outline">
+            {st?.provider === "docker_cua" ? "Docker Cua" : "Emulator Cua"}
+          </Badge>
+        </div>
+        <div className="flex items-center gap-1">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void runAction("start")}
+          >
+            <Play className="h-3.5 w-3.5" />
+            Start
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void runAction("stop")}
+          >
+            <Square className="h-3.5 w-3.5" />
+            Stop
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void runAction("restart")}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      <Tabs defaultValue="screen">
+        <TabsList className="w-full grid grid-cols-3">
+          <TabsTrigger value="screen" data-testid="computer-tab-screen">
+            <Monitor className="h-3.5 w-3.5 mr-1.5" />
+            Screen
+          </TabsTrigger>
+          <TabsTrigger value="terminal" data-testid="computer-tab-terminal">
+            <TerminalIcon className="h-3.5 w-3.5 mr-1.5" />
+            Terminal
+          </TabsTrigger>
+          <TabsTrigger value="files" data-testid="computer-tab-files">
+            <Folder className="h-3.5 w-3.5 mr-1.5" />
+            Files
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="screen">
+          <ScreenView botId={botId} agentTurnActive={Boolean(st?.agent_turn_active)} />
+        </TabsContent>
+        <TabsContent value="terminal">
+          <TerminalView botId={botId} />
+        </TabsContent>
+        <TabsContent value="files">
+          <FilesView botId={botId} />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
