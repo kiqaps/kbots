@@ -109,7 +109,7 @@ node -e '
 ' "$NEW_VERSION"
 
 # 3. Sync Cargo.lock workspace entries without changing external dependencies
-cargo update --workspace --offline >&2
+cargo update --workspace >&2
 
 # 4. Regenerate OpenAPI schema and TypeScript API types
 cargo run -p kbots-cli -- openapi > web/openapi.json
