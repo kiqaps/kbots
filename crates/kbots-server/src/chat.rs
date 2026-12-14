@@ -1,0 +1,751 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use kbots_core::{
+    AgentHarness, AgentStreamEvent, AgentTurnRequest, ConversationHistoryItem, CoreError,
+    HarnessAvailability, HarnessSessionRef, HostSecurityPolicy, McpServerConfig, Result,
+};
+use kbots_db::{BotRow, DbPool, MessageRow, NotificationRow, ThreadRow, repos};
+use kbots_emulators::EmulatorAgentHarness;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Mutex, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use utoipa::ToSchema;
+
+const MAX_REPLAY_EVENTS: usize = 2048;
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SequencedSseEvent {
+    pub seq: u64,
+    pub event: String,
+    pub thread_id: String,
+    pub message_id: String,
+    pub data: serde_json::Value,
+}
+
+struct ThreadStreamInner {
+    next_seq: u64,
+    history: VecDeque<SequencedSseEvent>,
+    tx: broadcast::Sender<SequencedSseEvent>,
+}
+
+pub struct ThreadStreamHub {
+    inner: Mutex<ThreadStreamInner>,
+}
+
+impl Default for ThreadStreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadStreamHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(512);
+        Self {
+            inner: Mutex::new(ThreadStreamInner {
+                next_seq: 1,
+                history: VecDeque::with_capacity(256),
+                tx,
+            }),
+        }
+    }
+
+    pub async fn publish(
+        &self,
+        event: &str,
+        thread_id: &str,
+        message_id: &str,
+        data: serde_json::Value,
+    ) -> SequencedSseEvent {
+        let mut guard = self.inner.lock().await;
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        let ev = SequencedSseEvent {
+            seq,
+            event: event.to_string(),
+            thread_id: thread_id.to_string(),
+            message_id: message_id.to_string(),
+            data,
+        };
+        if guard.history.len() >= MAX_REPLAY_EVENTS {
+            guard.history.pop_front();
+        }
+        guard.history.push_back(ev.clone());
+        let _ = guard.tx.send(ev.clone());
+        ev
+    }
+
+    pub async fn subscribe(
+        &self,
+        last_event_id: Option<u64>,
+    ) -> (
+        Vec<SequencedSseEvent>,
+        broadcast::Receiver<SequencedSseEvent>,
+    ) {
+        let guard = self.inner.lock().await;
+        let rx = guard.tx.subscribe();
+        let replay = match last_event_id {
+            Some(after) => guard
+                .history
+                .iter()
+                .filter(|e| e.seq > after)
+                .cloned()
+                .collect(),
+            None => guard.history.iter().cloned().collect(),
+        };
+        (replay, rx)
+    }
+}
+
+#[derive(Clone)]
+struct ActiveThreadTurn {
+    bot_id: String,
+    cancel: CancellationToken,
+}
+
+/// Optional hook invoked right before an agent turn executes to wake the bot's sandbox,
+/// hold an active lease, and assemble injected MCP servers (Cua + Internal kbots + Integrations).
+#[async_trait::async_trait]
+pub trait TurnContextHook: Send + Sync {
+    async fn prepare_turn(
+        &self,
+        workspace_id: &str,
+        bot: &BotRow,
+        thread_id: &str,
+    ) -> Result<(Vec<McpServerConfig>, Option<Box<dyn Send + Sync>>)>;
+}
+
+/// Resolves an `AgentHarness` for a given bot (default: `EmulatorAgentHarness` in M1.2;
+/// wired to `HarnessRegistry` with ACP v1 in M1.3).
+#[async_trait::async_trait]
+pub trait HarnessResolver: Send + Sync {
+    async fn resolve(&self, bot: &BotRow) -> Result<(String, Arc<dyn AgentHarness>)>;
+    async fn probe_all(&self) -> Vec<HarnessAvailability>;
+}
+
+pub struct DefaultEmulatorResolver {
+    emulator: Arc<EmulatorAgentHarness>,
+}
+
+impl Default for DefaultEmulatorResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DefaultEmulatorResolver {
+    pub fn new() -> Self {
+        Self {
+            emulator: Arc::new(EmulatorAgentHarness::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl HarnessResolver for DefaultEmulatorResolver {
+    async fn resolve(&self, bot: &BotRow) -> Result<(String, Arc<dyn AgentHarness>)> {
+        Ok((bot.harness_type.clone(), self.emulator.clone()))
+    }
+
+    async fn probe_all(&self) -> Vec<HarnessAvailability> {
+        match self.emulator.probe().await {
+            Ok(a) => vec![a],
+            Err(_) => vec![],
+        }
+    }
+}
+
+/// Coordinates per-thread single-turn locking, per-bot Computer execution serialization,
+/// SSE replay hubs, and workspace notification broadcasting.
+pub struct TurnCoordinator {
+    db: DbPool,
+    streams: Mutex<HashMap<String, Arc<ThreadStreamHub>>>,
+    active_threads: Mutex<HashMap<String, ActiveThreadTurn>>,
+    bot_queues: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    bot_active_execution: Mutex<HashMap<String, usize>>,
+    notifications_tx: broadcast::Sender<NotificationRow>,
+    harness_resolver: Arc<dyn HarnessResolver>,
+    turn_hook: Option<Arc<dyn TurnContextHook>>,
+}
+
+impl TurnCoordinator {
+    pub fn new(
+        db: DbPool,
+        harness_resolver: Arc<dyn HarnessResolver>,
+        turn_hook: Option<Arc<dyn TurnContextHook>>,
+    ) -> Self {
+        let (notifications_tx, _) = broadcast::channel(256);
+        Self {
+            db,
+            streams: Mutex::new(HashMap::new()),
+            active_threads: Mutex::new(HashMap::new()),
+            bot_queues: Mutex::new(HashMap::new()),
+            bot_active_execution: Mutex::new(HashMap::new()),
+            notifications_tx,
+            harness_resolver,
+            turn_hook,
+        }
+    }
+
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<NotificationRow> {
+        self.notifications_tx.subscribe()
+    }
+
+    pub fn broadcast_notification(&self, notif: NotificationRow) {
+        let _ = self.notifications_tx.send(notif);
+    }
+
+    pub async fn probe_harnesses(&self) -> Vec<HarnessAvailability> {
+        self.harness_resolver.probe_all().await
+    }
+
+    pub async fn get_or_create_stream(&self, thread_id: &str) -> Arc<ThreadStreamHub> {
+        let mut guard = self.streams.lock().await;
+        guard
+            .entry(thread_id.to_string())
+            .or_insert_with(|| Arc::new(ThreadStreamHub::new()))
+            .clone()
+    }
+
+    async fn bot_queue_lock(&self, bot_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.bot_queues.lock().await;
+        guard
+            .entry(bot_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn is_bot_turn_active(&self, bot_id: &str) -> bool {
+        self.bot_active_execution
+            .lock()
+            .await
+            .get(bot_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    pub async fn cancel_thread_turn(&self, thread_id: &str) -> bool {
+        let guard = self.active_threads.lock().await;
+        if let Some(active) = guard.get(thread_id) {
+            active.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn cancel_bot_turns(&self, bot_id: &str) -> usize {
+        let guard = self.active_threads.lock().await;
+        let mut cancelled = 0;
+        for active in guard.values() {
+            if active.bot_id == bot_id {
+                active.cancel.cancel();
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Starts a user chat turn on `thread_id`.
+    /// Enforces single-active-turn-per-thread (`409 Conflict` if busy) and spawns execution
+    /// serialized on the per-bot Computer execution queue.
+    pub async fn start_chat_turn(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        thread: &ThreadRow,
+        bot: &BotRow,
+        sender_user_id: Option<&str>,
+        user_content: &str,
+        timeout: Duration,
+    ) -> Result<(
+        MessageRow,
+        MessageRow,
+        tokio::task::JoinHandle<Result<MessageRow>>,
+    )> {
+        let cancel = CancellationToken::new();
+
+        // Enforce single active/queued turn per thread_id
+        {
+            let mut active = self.active_threads.lock().await;
+            if active.contains_key(&thread.id) {
+                return Err(CoreError::Conflict(
+                    "a turn is already active on this thread".to_string(),
+                ));
+            }
+            active.insert(
+                thread.id.clone(),
+                ActiveThreadTurn {
+                    bot_id: bot.id.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+
+        let user_msg = match repos::insert_message(
+            &self.db,
+            workspace_id,
+            &thread.id,
+            None,
+            "user",
+            sender_user_id,
+            user_content,
+            "completed",
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.active_threads.lock().await.remove(&thread.id);
+                return Err(e);
+            }
+        };
+
+        let assistant_msg = match repos::insert_message(
+            &self.db,
+            workspace_id,
+            &thread.id,
+            Some(&bot.id),
+            "assistant",
+            None,
+            "",
+            "streaming",
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                self.active_threads.lock().await.remove(&thread.id);
+                return Err(e);
+            }
+        };
+
+        let stream_hub = self.get_or_create_stream(&thread.id).await;
+        let coord = self.clone();
+        let ws_id = workspace_id.to_string();
+        let thread_clone = thread.clone();
+        let bot_clone = bot.clone();
+        let prompt = user_content.to_string();
+        let asst_id = assistant_msg.id.clone();
+
+        let join = tokio::spawn(async move {
+            coord
+                .execute_turn_task(
+                    ws_id,
+                    thread_clone,
+                    bot_clone,
+                    asst_id,
+                    prompt,
+                    timeout,
+                    stream_hub,
+                    cancel,
+                )
+                .await
+        });
+
+        Ok((user_msg, assistant_msg, join))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_turn_task(
+        &self,
+        workspace_id: String,
+        thread: ThreadRow,
+        bot: BotRow,
+        assistant_msg_id: String,
+        prompt: String,
+        timeout: Duration,
+        stream_hub: Arc<ThreadStreamHub>,
+        cancel: CancellationToken,
+    ) -> Result<MessageRow> {
+        let bot_lock = self.bot_queue_lock(&bot.id).await;
+
+        // Wait for per-bot Computer execution queue, aborting cleanly if cancelled while queued
+        let _bot_guard = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = repos::update_message_state(
+                    &self.db,
+                    &workspace_id,
+                    &assistant_msg_id,
+                    "",
+                    "[]",
+                    "cancelled",
+                    Some("Cancelled while queued"),
+                ).await;
+                stream_hub.publish(
+                    "message_completed",
+                    &thread.id,
+                    &assistant_msg_id,
+                    json!({ "status": "cancelled" }),
+                ).await;
+                self.active_threads.lock().await.remove(&thread.id);
+                return repos::get_message(&self.db, &workspace_id, &assistant_msg_id).await;
+            }
+            guard = bot_lock.lock_owned() => guard,
+        };
+
+        {
+            let mut exec_map = self.bot_active_execution.lock().await;
+            *exec_map.entry(bot.id.clone()).or_insert(0) += 1;
+        }
+
+        let turn_res = self
+            .run_locked_turn(
+                &workspace_id,
+                &thread,
+                &bot,
+                &assistant_msg_id,
+                &prompt,
+                timeout,
+                &stream_hub,
+                &cancel,
+            )
+            .await;
+
+        {
+            let mut exec_map = self.bot_active_execution.lock().await;
+            if let Some(cnt) = exec_map.get_mut(&bot.id) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    exec_map.remove(&bot.id);
+                }
+            }
+        }
+        self.active_threads.lock().await.remove(&thread.id);
+
+        turn_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_locked_turn(
+        &self,
+        workspace_id: &str,
+        thread: &ThreadRow,
+        bot: &BotRow,
+        assistant_msg_id: &str,
+        prompt: &str,
+        timeout: Duration,
+        stream_hub: &Arc<ThreadStreamHub>,
+        cancel: &CancellationToken,
+    ) -> Result<MessageRow> {
+        // Prepare optional sandbox lease + MCP servers via TurnContextHook
+        let (mcp_servers, _lease_guard) = match &self.turn_hook {
+            Some(hook) => match hook.prepare_turn(workspace_id, bot, &thread.id).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let msg = format!("failed to prepare sandbox/MCP context: {e}");
+                    let _ = repos::update_message_state(
+                        &self.db,
+                        workspace_id,
+                        assistant_msg_id,
+                        "",
+                        "[]",
+                        "failed",
+                        Some(&msg),
+                    )
+                    .await;
+                    stream_hub
+                        .publish(
+                            "error",
+                            &thread.id,
+                            assistant_msg_id,
+                            json!({ "message": msg }),
+                        )
+                        .await;
+                    return repos::get_message(&self.db, workspace_id, assistant_msg_id).await;
+                }
+            },
+            None => (Vec::new(), None),
+        };
+
+        let (driver_key, harness) = match self.harness_resolver.resolve(bot).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = format!("harness resolution failed: {e}");
+                let _ = repos::update_message_state(
+                    &self.db,
+                    workspace_id,
+                    assistant_msg_id,
+                    "",
+                    "[]",
+                    "failed",
+                    Some(&msg),
+                )
+                .await;
+                stream_hub
+                    .publish(
+                        "error",
+                        &thread.id,
+                        assistant_msg_id,
+                        json!({ "message": msg }),
+                    )
+                    .await;
+                return repos::get_message(&self.db, workspace_id, assistant_msg_id).await;
+            }
+        };
+
+        let existing_session = match (&thread.harness_session_driver, &thread.harness_session_id) {
+            (Some(drv), Some(sid)) => Some(HarnessSessionRef {
+                driver: drv.clone(),
+                session_id: sid.clone(),
+            }),
+            _ => None,
+        };
+
+        // Load compact recent history for driver-switch fallback
+        let recent_history: Vec<ConversationHistoryItem> =
+            repos::list_thread_messages(&self.db, workspace_id, &thread.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.id != assistant_msg_id && m.status == "completed")
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|m| ConversationHistoryItem {
+                    role: m.sender_type,
+                    content: m.content,
+                })
+                .collect();
+
+        let harness_config: serde_json::Value =
+            serde_json::from_str(&bot.harness_config_json).unwrap_or_else(|_| json!({}));
+
+        let req = AgentTurnRequest {
+            workspace_id: workspace_id.to_string(),
+            bot_id: bot.id.clone(),
+            thread_id: thread.id.clone(),
+            driver_key: driver_key.clone(),
+            existing_session,
+            recent_history,
+            system_prompt: bot.system_prompt.clone(),
+            user_message: prompt.to_string(),
+            model: bot.harness_model.clone(),
+            harness_config,
+            mcp_servers,
+            security_policy: HostSecurityPolicy::SandboxOnly,
+            timeout,
+        };
+
+        let (ev_tx, mut ev_rx) = mpsc::channel::<AgentStreamEvent>(128);
+        let child_cancel = cancel.child_token();
+
+        let hub_clone = stream_hub.clone();
+        let db_clone = self.db.clone();
+        let ws_owned = workspace_id.to_string();
+        let th_owned = thread.id.clone();
+        let msg_owned = assistant_msg_id.to_string();
+
+        let consumer = tokio::spawn(async move {
+            let mut accumulated_text = String::new();
+            let mut tool_events: Vec<serde_json::Value> = Vec::new();
+            let mut session_ref: Option<(String, String)> = None;
+
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    AgentStreamEvent::TextDelta { text } => {
+                        accumulated_text.push_str(&text);
+                        hub_clone
+                            .publish("text_delta", &th_owned, &msg_owned, json!({ "text": text }))
+                            .await;
+                    }
+                    AgentStreamEvent::ThinkingDelta { text } => {
+                        hub_clone
+                            .publish(
+                                "thinking_delta",
+                                &th_owned,
+                                &msg_owned,
+                                json!({ "text": text }),
+                            )
+                            .await;
+                    }
+                    AgentStreamEvent::ToolCallStart {
+                        id,
+                        server_name,
+                        tool_name,
+                        arguments_json,
+                    } => {
+                        let ev_json = json!({
+                            "id": id,
+                            "server_name": server_name,
+                            "tool_name": tool_name,
+                            "arguments_json": arguments_json,
+                            "status": "running"
+                        });
+                        tool_events.push(ev_json.clone());
+                        hub_clone
+                            .publish("tool_call_start", &th_owned, &msg_owned, ev_json)
+                            .await;
+                    }
+                    AgentStreamEvent::ToolCallResult {
+                        id,
+                        is_error,
+                        output_preview,
+                    } => {
+                        if let Some(entry) = tool_events
+                            .iter_mut()
+                            .rev()
+                            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(&id))
+                        {
+                            entry["status"] = json!(if is_error { "error" } else { "completed" });
+                            entry["is_error"] = json!(is_error);
+                            entry["output_preview"] = json!(output_preview);
+                        }
+                        hub_clone
+                            .publish(
+                                "tool_call_result",
+                                &th_owned,
+                                &msg_owned,
+                                json!({
+                                    "id": id,
+                                    "is_error": is_error,
+                                    "output_preview": output_preview
+                                }),
+                            )
+                            .await;
+                    }
+                    AgentStreamEvent::SessionEstablished {
+                        driver,
+                        harness_session_id,
+                    } => {
+                        let _ = repos::update_thread_harness_session(
+                            &db_clone,
+                            &ws_owned,
+                            &th_owned,
+                            &driver,
+                            &harness_session_id,
+                        )
+                        .await;
+                        session_ref = Some((driver, harness_session_id));
+                    }
+                    AgentStreamEvent::Completed { .. } | AgentStreamEvent::Failed { .. } => {}
+                }
+            }
+            (accumulated_text, tool_events, session_ref)
+        });
+
+        let harness_res =
+            tokio::time::timeout(timeout, harness.run_turn(req, ev_tx, child_cancel.clone())).await;
+
+        let (accumulated_text, tool_events, _session_ref) = consumer
+            .await
+            .unwrap_or_else(|_| (String::new(), Vec::new(), None));
+        let tool_events_str =
+            serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".to_string());
+
+        match harness_res {
+            Ok(Ok(turn_out)) => {
+                if let Some(sess) = turn_out.session {
+                    let _ = repos::update_thread_harness_session(
+                        &self.db,
+                        workspace_id,
+                        &thread.id,
+                        &sess.driver,
+                        &sess.session_id,
+                    )
+                    .await;
+                }
+                let final_text = if accumulated_text.is_empty() {
+                    turn_out.full_text
+                } else {
+                    accumulated_text
+                };
+                let _ = repos::update_message_state(
+                    &self.db,
+                    workspace_id,
+                    assistant_msg_id,
+                    &final_text,
+                    &tool_events_str,
+                    "completed",
+                    None,
+                )
+                .await;
+                stream_hub
+                    .publish(
+                        "message_completed",
+                        &thread.id,
+                        assistant_msg_id,
+                        json!({
+                            "status": "completed",
+                            "content": final_text,
+                            "tool_events": tool_events
+                        }),
+                    )
+                    .await;
+            }
+            Ok(Err(CoreError::Cancelled(_))) => {
+                let _ = repos::update_message_state(
+                    &self.db,
+                    workspace_id,
+                    assistant_msg_id,
+                    &accumulated_text,
+                    &tool_events_str,
+                    "cancelled",
+                    Some("Turn cancelled"),
+                )
+                .await;
+                stream_hub
+                    .publish(
+                        "message_completed",
+                        &thread.id,
+                        assistant_msg_id,
+                        json!({
+                            "status": "cancelled",
+                            "content": accumulated_text
+                        }),
+                    )
+                    .await;
+            }
+            Ok(Err(e)) => {
+                let err_msg = e.to_string();
+                let _ = repos::update_message_state(
+                    &self.db,
+                    workspace_id,
+                    assistant_msg_id,
+                    &accumulated_text,
+                    &tool_events_str,
+                    "failed",
+                    Some(&err_msg),
+                )
+                .await;
+                stream_hub
+                    .publish(
+                        "error",
+                        &thread.id,
+                        assistant_msg_id,
+                        json!({ "status": "failed", "message": err_msg }),
+                    )
+                    .await;
+            }
+            Err(_) => {
+                child_cancel.cancel();
+                let err_msg = format!("turn timed out after {}s", timeout.as_secs());
+                let _ = repos::update_message_state(
+                    &self.db,
+                    workspace_id,
+                    assistant_msg_id,
+                    &accumulated_text,
+                    &tool_events_str,
+                    "failed",
+                    Some(&err_msg),
+                )
+                .await;
+                stream_hub
+                    .publish(
+                        "error",
+                        &thread.id,
+                        assistant_msg_id,
+                        json!({ "status": "timed_out", "message": err_msg }),
+                    )
+                    .await;
+            }
+        }
+
+        repos::get_message(&self.db, workspace_id, assistant_msg_id).await
+    }
+}

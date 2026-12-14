@@ -13,13 +13,13 @@ async fn test_app(dev_no_auth: bool) -> (axum::Router, Arc<AppState>, tempfile::
         kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(dir.path().join("test.db")))
             .await
             .unwrap();
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::new(
         db,
-        cipher: SecretCipher::generate(),
+        SecretCipher::generate(),
         dev_no_auth,
-        emulator_mode: true,
-        web_dir: None,
-    });
+        true,
+        None,
+    ));
     (build_router(state.clone()), state, dir)
 }
 

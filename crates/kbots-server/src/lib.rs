@@ -1,4 +1,6 @@
+pub mod api;
 pub mod auth;
+pub mod chat;
 pub mod error;
 
 use std::net::{IpAddr, SocketAddr};
@@ -8,14 +10,16 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kbots_core::{ACP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, SecretCipher};
-use kbots_db::DbPool;
+use kbots_db::{DbPool, repos};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
+
+use crate::chat::{DefaultEmulatorResolver, TurnCoordinator};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -71,9 +75,31 @@ impl ServerConfig {
 pub struct AppState {
     pub db: DbPool,
     pub cipher: SecretCipher,
+    pub turns: Arc<TurnCoordinator>,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
+}
+
+impl AppState {
+    pub fn new(
+        db: DbPool,
+        cipher: SecretCipher,
+        dev_no_auth: bool,
+        emulator_mode: bool,
+        web_dir: Option<PathBuf>,
+    ) -> Self {
+        let resolver = Arc::new(DefaultEmulatorResolver::new());
+        let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, None));
+        Self {
+            db,
+            cipher,
+            turns,
+            dev_no_auth,
+            emulator_mode,
+            web_dir,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -105,6 +131,27 @@ pub struct HealthResponse {
         auth::delete_api_token,
         auth::list_workspace_users,
         auth::create_workspace_user,
+        api::list_bots,
+        api::create_bot,
+        api::get_bot,
+        api::update_bot,
+        api::delete_bot,
+        api::list_bot_threads,
+        api::create_bot_thread,
+        api::get_thread,
+        api::update_thread,
+        api::delete_thread,
+        api::list_thread_messages,
+        api::send_thread_message,
+        api::stream_thread,
+        api::cancel_thread_turn,
+        api::list_bot_memories,
+        api::upsert_bot_memory,
+        api::delete_bot_memory,
+        api::list_notifications,
+        api::mark_notification_read,
+        api::workspace_events,
+        api::system_harnesses,
     ),
     components(schemas(
         HealthResponse,
@@ -118,9 +165,22 @@ pub struct HealthResponse {
         auth::CreateApiTokenResponse,
         auth::CreateWorkspaceUserRequest,
         auth::CreateWorkspaceUserResponse,
+        api::BotResponse,
+        api::CreateBotRequest,
+        api::UpdateBotRequest,
+        api::CreateThreadRequest,
+        api::UpdateThreadRequest,
+        api::SendMessageRequest,
+        api::SendMessageResponse,
+        api::UpsertMemoryRequest,
+        chat::SequencedSseEvent,
         kbots_db::WorkspaceRow,
         kbots_db::PublicUser,
         kbots_db::ApiTokenRow,
+        kbots_db::ThreadRow,
+        kbots_db::MessageRow,
+        kbots_db::BotMemoryRow,
+        kbots_db::NotificationRow,
         kbots_core::HarnessKind,
         kbots_core::HarnessAvailability,
         kbots_core::SandboxKind,
@@ -228,10 +288,63 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/workspace/users",
             get(auth::list_workspace_users).post(auth::create_workspace_user),
         )
+        // Bots
+        .route("/api/bots", get(api::list_bots).post(api::create_bot))
+        .route(
+            "/api/bots/{id}",
+            get(api::get_bot)
+                .patch(api::update_bot)
+                .delete(api::delete_bot),
+        )
+        // Threads & Streaming Chat
+        .route(
+            "/api/bots/{id}/threads",
+            get(api::list_bot_threads).post(api::create_bot_thread),
+        )
+        .route(
+            "/api/threads/{id}",
+            get(api::get_thread)
+                .patch(api::update_thread)
+                .delete(api::delete_thread),
+        )
+        .route(
+            "/api/threads/{id}/messages",
+            get(api::list_thread_messages).post(api::send_thread_message),
+        )
+        .route("/api/threads/{id}/stream", get(api::stream_thread))
+        .route("/api/threads/{id}/cancel", post(api::cancel_thread_turn))
+        // Bot Memories (REST + FTS5)
+        .route("/api/bots/{id}/memories", get(api::list_bot_memories))
+        .route(
+            "/api/bots/{id}/memories/{key}",
+            put(api::upsert_bot_memory).delete(api::delete_bot_memory),
+        )
+        // Notifications & Workspace SSE
+        .route("/api/notifications", get(api::list_notifications))
+        .route(
+            "/api/notifications/{id}/read",
+            post(api::mark_notification_read),
+        )
+        .route("/api/events", get(api::workspace_events))
+        // System Probes
+        .route("/api/system/harnesses", get(api::system_harnesses))
         .fallback(spa_fallback)
         .with_state(state)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+}
+
+pub async fn reconcile_on_startup(db: &DbPool) -> anyhow::Result<()> {
+    let msgs = repos::reconcile_orphaned_streaming_messages(db).await?;
+    let runs = repos::reconcile_orphaned_running_routine_runs(db).await?;
+    if msgs > 0 || runs > 0 {
+        tracing::warn!(
+            orphaned_messages = msgs,
+            orphaned_routine_runs = runs,
+            "reconciled orphaned in-flight records on startup"
+        );
+    }
+    Ok(())
 }
 
 pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
@@ -239,14 +352,15 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let cipher = SecretCipher::load_or_create(&cfg.data_dir())
         .map_err(|e| anyhow::anyhow!("master key initialization failed: {e}"))?;
     let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(&cfg.db_path)).await?;
+    reconcile_on_startup(&db).await?;
 
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::new(
         db,
         cipher,
-        dev_no_auth: cfg.dev_no_auth,
-        emulator_mode: cfg.emulator_mode,
-        web_dir: cfg.web_dir,
-    });
+        cfg.dev_no_auth,
+        cfg.emulator_mode,
+        cfg.web_dir,
+    ));
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -279,13 +393,13 @@ mod tests {
         let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::in_memory())
             .await
             .unwrap();
-        let state = Arc::new(AppState {
+        let state = Arc::new(AppState::new(
             db,
-            cipher: SecretCipher::generate(),
-            dev_no_auth: true,
-            emulator_mode: true,
-            web_dir: None,
-        });
+            SecretCipher::generate(),
+            true,
+            true,
+            None,
+        ));
         let app = build_router(state);
 
         let resp = app
@@ -320,7 +434,8 @@ mod tests {
             .unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
         assert!(doc["paths"]["/api/health"].is_object());
-        assert!(doc["paths"]["/api/auth/setup"].is_object());
+        assert!(doc["paths"]["/api/bots"].is_object());
+        assert!(doc["paths"]["/api/threads/{id}/stream"].is_object());
     }
 
     #[test]

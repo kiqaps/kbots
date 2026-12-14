@@ -1,0 +1,665 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use futures::stream::Stream;
+use kbots_core::HarnessAvailability;
+use kbots_db::repos::{CreateBotParams, UpdateBotParams};
+use kbots_db::{BotMemoryRow, BotRow, MessageRow, NotificationRow, ThreadRow, repos};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::AppState;
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+
+// ---------- Bots ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BotResponse {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub harness_type: String,
+    pub harness_model: Option<String>,
+    pub harness_config: serde_json::Value,
+    pub sandbox_provider: String,
+    pub sandbox_config: serde_json::Value,
+    pub status: String,
+    pub sandbox_state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+async fn to_bot_response(state: &AppState, bot: BotRow) -> BotResponse {
+    let sb_state = repos::get_sandbox_by_bot(&state.db, &bot.workspace_id, &bot.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.state)
+        .unwrap_or_else(|| "stopped".to_string());
+    BotResponse {
+        id: bot.id,
+        workspace_id: bot.workspace_id,
+        name: bot.name,
+        slug: bot.slug,
+        description: bot.description,
+        system_prompt: bot.system_prompt,
+        harness_type: bot.harness_type,
+        harness_model: bot.harness_model,
+        harness_config: serde_json::from_str(&bot.harness_config_json)
+            .unwrap_or_else(|_| serde_json::json!({})),
+        sandbox_provider: bot.sandbox_provider,
+        sandbox_config: serde_json::from_str(&bot.sandbox_config_json)
+            .unwrap_or_else(|_| serde_json::json!({})),
+        status: bot.status,
+        sandbox_state: sb_state,
+        created_at: bot.created_at,
+        updated_at: bot.updated_at,
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateBotRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    pub harness_type: Option<String>,
+    pub harness_model: Option<String>,
+    pub harness_config: Option<serde_json::Value>,
+    pub sandbox_provider: Option<String>,
+    pub sandbox_config: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateBotRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub system_prompt: Option<String>,
+    pub harness_type: Option<String>,
+    pub harness_model: Option<Option<String>>,
+    pub harness_config: Option<serde_json::Value>,
+    pub sandbox_provider: Option<String>,
+    pub sandbox_config: Option<serde_json::Value>,
+    pub status: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/bots",
+    tag = "bots",
+    responses((status = 200, body = [BotResponse]))
+)]
+pub async fn list_bots(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<BotResponse>>> {
+    let bots = repos::list_bots(&state.db, &auth.workspace_id).await?;
+    let mut out = Vec::with_capacity(bots.len());
+    for b in bots {
+        out.push(to_bot_response(&state, b).await);
+    }
+    Ok(Json(out))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/bots",
+    tag = "bots",
+    request_body = CreateBotRequest,
+    responses((status = 201, body = BotResponse))
+)]
+pub async fn create_bot(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<CreateBotRequest>,
+) -> ApiResult<(StatusCode, Json<BotResponse>)> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("bot name is required"));
+    }
+    let default_harness = if state.emulator_mode {
+        "emulator"
+    } else {
+        "acp"
+    };
+    let default_sandbox = if state.emulator_mode {
+        "emulator_cua"
+    } else {
+        "docker_cua"
+    };
+    let harness_cfg_str =
+        serde_json::to_string(&req.harness_config.unwrap_or_else(|| serde_json::json!({})))
+            .unwrap_or_else(|_| "{}".to_string());
+    let sandbox_cfg_str =
+        serde_json::to_string(&req.sandbox_config.unwrap_or_else(|| serde_json::json!({})))
+            .unwrap_or_else(|_| "{}".to_string());
+
+    let bot = repos::create_bot(
+        &state.db,
+        CreateBotParams {
+            workspace_id: &auth.workspace_id,
+            name: req.name.trim(),
+            description: &req.description,
+            system_prompt: &req.system_prompt,
+            harness_type: req.harness_type.as_deref().unwrap_or(default_harness),
+            harness_model: req.harness_model.as_deref(),
+            harness_config_json: &harness_cfg_str,
+            sandbox_provider: req.sandbox_provider.as_deref().unwrap_or(default_sandbox),
+            sandbox_config_json: &sandbox_cfg_str,
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(to_bot_response(&state, bot).await),
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/bots/{id}",
+    tag = "bots",
+    params(("id" = String, Path, description = "Bot ID")),
+    responses((status = 200, body = BotResponse), (status = 404))
+)]
+pub async fn get_bot(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<Json<BotResponse>> {
+    let bot = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
+    Ok(Json(to_bot_response(&state, bot).await))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/bots/{id}",
+    tag = "bots",
+    params(("id" = String, Path, description = "Bot ID")),
+    request_body = UpdateBotRequest,
+    responses((status = 200, body = BotResponse), (status = 404))
+)]
+pub async fn update_bot(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBotRequest>,
+) -> ApiResult<Json<BotResponse>> {
+    let bot = repos::update_bot(
+        &state.db,
+        &auth.workspace_id,
+        &id,
+        UpdateBotParams {
+            name: req.name,
+            description: req.description,
+            system_prompt: req.system_prompt,
+            harness_type: req.harness_type,
+            harness_model: req.harness_model,
+            harness_config_json: req
+                .harness_config
+                .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())),
+            sandbox_provider: req.sandbox_provider,
+            sandbox_config_json: req
+                .sandbox_config
+                .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())),
+            status: req.status,
+        },
+    )
+    .await?;
+    Ok(Json(to_bot_response(&state, bot).await))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/bots/{id}",
+    tag = "bots",
+    params(("id" = String, Path, description = "Bot ID")),
+    responses((status = 204), (status = 404))
+)]
+pub async fn delete_bot(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    state.turns.cancel_bot_turns(&id).await;
+    repos::delete_bot(&state.db, &auth.workspace_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Threads & Messages + SSE Chat ----------
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateThreadRequest {
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateThreadRequest {
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SendMessageRequest {
+    pub content: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SendMessageResponse {
+    pub user_message: MessageRow,
+    pub assistant_message: MessageRow,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/bots/{id}/threads",
+    tag = "threads",
+    params(("id" = String, Path, description = "Bot ID")),
+    responses((status = 200, body = [ThreadRow]))
+)]
+pub async fn list_bot_threads(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(bot_id): Path<String>,
+) -> ApiResult<Json<Vec<ThreadRow>>> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let threads = repos::list_bot_threads(&state.db, &auth.workspace_id, &bot_id).await?;
+    Ok(Json(threads))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/bots/{id}/threads",
+    tag = "threads",
+    params(("id" = String, Path, description = "Bot ID")),
+    request_body = CreateThreadRequest,
+    responses((status = 201, body = ThreadRow))
+)]
+pub async fn create_bot_thread(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(bot_id): Path<String>,
+    Json(req): Json<CreateThreadRequest>,
+) -> ApiResult<(StatusCode, Json<ThreadRow>)> {
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("New Thread");
+    let thread = repos::create_thread(
+        &state.db,
+        &auth.workspace_id,
+        &bot_id,
+        title,
+        "chat",
+        Some(&auth.user_id),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/threads/{id}",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    responses((status = 200, body = ThreadRow), (status = 404))
+)]
+pub async fn get_thread(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ThreadRow>> {
+    let thread = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
+    Ok(Json(thread))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/threads/{id}",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    request_body = UpdateThreadRequest,
+    responses((status = 200, body = ThreadRow), (status = 404))
+)]
+pub async fn update_thread(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateThreadRequest>,
+) -> ApiResult<Json<ThreadRow>> {
+    let thread =
+        repos::update_thread_title(&state.db, &auth.workspace_id, &id, req.title.trim()).await?;
+    Ok(Json(thread))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/threads/{id}",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    responses((status = 204), (status = 404))
+)]
+pub async fn delete_thread(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    state.turns.cancel_thread_turn(&id).await;
+    repos::delete_thread(&state.db, &auth.workspace_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/threads/{id}/messages",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    responses((status = 200, body = [MessageRow]))
+)]
+pub async fn list_thread_messages(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<MessageRow>>> {
+    let _ = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
+    let msgs = repos::list_thread_messages(&state.db, &auth.workspace_id, &id).await?;
+    Ok(Json(msgs))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/threads/{id}/messages",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    request_body = SendMessageRequest,
+    responses(
+        (status = 201, body = SendMessageResponse),
+        (status = 409, description = "Active turn already in progress for thread")
+    )
+)]
+pub async fn send_thread_message(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    Json(req): Json<SendMessageRequest>,
+) -> ApiResult<(StatusCode, Json<SendMessageResponse>)> {
+    if req.content.trim().is_empty() {
+        return Err(ApiError::bad_request("message content is required"));
+    }
+    let thread = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
+    let bot = repos::get_bot(&state.db, &auth.workspace_id, &thread.bot_id).await?;
+
+    let (user_message, assistant_message, _join) = state
+        .turns
+        .start_chat_turn(
+            &auth.workspace_id,
+            &thread,
+            &bot,
+            Some(&auth.user_id),
+            &req.content,
+            Duration::from_secs(300),
+        )
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SendMessageResponse {
+            user_message,
+            assistant_message,
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamQuery {
+    pub last_event_id: Option<u64>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/threads/{id}/stream",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    responses((status = 200, description = "Sequence-numbered SSE stream"))
+)]
+pub async fn stream_thread(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<StreamQuery>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let _ = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
+
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or(q.last_event_id);
+
+    let hub = state.turns.get_or_create_stream(&id).await;
+    let (replay, mut rx) = hub.subscribe(last_event_id).await;
+
+    let stream = async_stream::stream! {
+        let mut last_sent = last_event_id.unwrap_or(0);
+        for ev in replay {
+            if ev.seq > last_sent {
+                last_sent = ev.seq;
+                let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                yield Ok(Event::default().id(ev.seq.to_string()).event(ev.event).data(payload));
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if ev.seq > last_sent {
+                        last_sent = ev.seq;
+                        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        yield Ok(Event::default().id(ev.seq.to_string()).event(ev.event).data(payload));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/threads/{id}/cancel",
+    tag = "threads",
+    params(("id" = String, Path, description = "Thread ID")),
+    responses((status = 200, description = "Cancellation requested"))
+)]
+pub async fn cancel_thread_turn(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _ = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
+    let cancelled = state.turns.cancel_thread_turn(&id).await;
+    Ok(Json(serde_json::json!({ "cancelled": cancelled })))
+}
+
+// ---------- Bot Memories (REST + FTS5) ----------
+
+#[derive(Debug, Deserialize)]
+pub struct MemorySearchQuery {
+    pub q: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpsertMemoryRequest {
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/bots/{id}/memories",
+    tag = "memories",
+    params(("id" = String, Path, description = "Bot ID")),
+    responses((status = 200, body = [BotMemoryRow]))
+)]
+pub async fn list_bot_memories(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(bot_id): Path<String>,
+    Query(q): Query<MemorySearchQuery>,
+) -> ApiResult<Json<Vec<BotMemoryRow>>> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let rows = match q.q.as_deref() {
+        Some(query) if !query.trim().is_empty() => {
+            repos::search_bot_memories_fts(
+                &state.db,
+                &auth.workspace_id,
+                &bot_id,
+                query,
+                q.limit.unwrap_or(50),
+            )
+            .await?
+        }
+        _ => repos::list_bot_memories(&state.db, &auth.workspace_id, &bot_id).await?,
+    };
+    Ok(Json(rows))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/bots/{id}/memories/{key}",
+    tag = "memories",
+    params(
+        ("id" = String, Path, description = "Bot ID"),
+        ("key" = String, Path, description = "Memory key")
+    ),
+    request_body = UpsertMemoryRequest,
+    responses((status = 200, body = BotMemoryRow))
+)]
+pub async fn upsert_bot_memory(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path((bot_id, key)): Path<(String, String)>,
+    Json(req): Json<UpsertMemoryRequest>,
+) -> ApiResult<Json<BotMemoryRow>> {
+    let tags_json = serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".to_string());
+    let row = repos::upsert_bot_memory(
+        &state.db,
+        &auth.workspace_id,
+        &bot_id,
+        key.trim(),
+        &req.content,
+        &tags_json,
+    )
+    .await?;
+    Ok(Json(row))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/bots/{id}/memories/{key}",
+    tag = "memories",
+    params(
+        ("id" = String, Path, description = "Bot ID"),
+        ("key" = String, Path, description = "Memory key")
+    ),
+    responses((status = 204), (status = 404))
+)]
+pub async fn delete_bot_memory(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path((bot_id, key)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    repos::delete_bot_memory(&state.db, &auth.workspace_id, &bot_id, &key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Notifications & Workspace SSE ----------
+
+#[utoipa::path(
+    get,
+    path = "/api/notifications",
+    tag = "notifications",
+    responses((status = 200, body = [NotificationRow]))
+)]
+pub async fn list_notifications(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<NotificationRow>>> {
+    let rows = repos::list_notifications(&state.db, &auth.workspace_id, 50).await?;
+    Ok(Json(rows))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/notifications/{id}/read",
+    tag = "notifications",
+    params(("id" = String, Path, description = "Notification ID")),
+    responses((status = 200, body = NotificationRow), (status = 404))
+)]
+pub async fn mark_notification_read(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<Json<NotificationRow>> {
+    let row = repos::mark_notification_read(&state.db, &auth.workspace_id, &id).await?;
+    Ok(Json(row))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/events",
+    tag = "notifications",
+    responses((status = 200, description = "Workspace notifications SSE stream"))
+)]
+pub async fn workspace_events(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = state.turns.subscribe_notifications();
+    let ws_id = auth.workspace_id;
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(notif) => {
+                    if notif.workspace_id == ws_id {
+                        let payload = serde_json::to_string(&notif).unwrap_or_else(|_| "{}".to_string());
+                        yield Ok(Event::default().id(notif.id).event("notification").data(payload));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+// ---------- System Harnesses Probe ----------
+
+#[utoipa::path(
+    get,
+    path = "/api/system/harnesses",
+    tag = "system",
+    responses((status = 200, body = [HarnessAvailability]))
+)]
+pub async fn system_harnesses(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthContext,
+) -> ApiResult<Json<Vec<HarnessAvailability>>> {
+    Ok(Json(state.turns.probe_harnesses().await))
+}
