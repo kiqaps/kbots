@@ -33,3 +33,11 @@ Guidelines for coding agents working in this repository.
 - Use standard types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`.
 - Indicate breaking changes with `!` after the type/scope (e.g., `feat!: ...`) and/or a `BREAKING CHANGE:` footer.
 - Keep commit subjects concise, imperative, and scoped to a single logical change.
+
+## Issue Tracking & Progress Reporting
+
+- Report progress on a related GitHub issue for every task or change you work on.
+- Before starting work, check whether an existing issue already covers the task (e.g., via `gh issue list`).
+- If no related issue exists, create one first (e.g., via `gh issue create`) with a clear title and scope so progress can be tracked there.
+- Post concise progress updates as comments on the issue (e.g., via `gh issue comment`) as work advances (plan/kickoff, key milestones, blockers, verification, and completion), and reference the issue in commits and pull requests when applicable.
+
