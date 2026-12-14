@@ -288,7 +288,7 @@ pub struct HealthResponse {
 #[openapi(
     info(
         title = "kbots API",
-        version = "1.0.1",
+        version = "1.1.0",
         description = "Self-hosted multi-bot AI workspace API"
     ),
     paths(
