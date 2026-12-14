@@ -1,0 +1,13 @@
+[package]
+name = "kbots-harness"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+kbots-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

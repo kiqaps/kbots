@@ -1,0 +1,17 @@
+[package]
+name = "kbots-integrations"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+hex.workspace = true
+hmac.workspace = true
+kbots-core.workspace = true
+kbots-db.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

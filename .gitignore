@@ -1,0 +1,14 @@
+/target
+Cargo.lock.bak
+*.db
+*.db-shm
+*.db-wal
+.kbots/
+web/node_modules
+web/dist
+web/playwright-report
+web/test-results
+web/e2e/screenshots
+.env
+.env.local
+.DS_Store

@@ -1,0 +1,19 @@
+[package]
+name = "kbots-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "kbots"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+kbots-core.workspace = true
+kbots-db.workspace = true
+kbots-emulators.workspace = true
+kbots-server.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

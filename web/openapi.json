@@ -1,0 +1,170 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "kbots API",
+    "description": "Self-hosted multi-bot AI workspace API",
+    "license": {
+      "name": ""
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/health": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "description": "Service is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HarnessAvailability": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "binary_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HarnessKind"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "HarnessKind": {
+        "type": "string",
+        "enum": [
+          "acp",
+          "emulator"
+        ]
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "version",
+          "emulator_mode",
+          "dev_no_auth",
+          "acp_protocol_version",
+          "mcp_protocol_version"
+        ],
+        "properties": {
+          "acp_protocol_version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "dev_no_auth": {
+            "type": "boolean"
+          },
+          "emulator_mode": {
+            "type": "boolean"
+          },
+          "mcp_protocol_version": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "IntegrationKind": {
+        "type": "string",
+        "enum": [
+          "mcp_http",
+          "mcp_stdio",
+          "slack",
+          "github"
+        ]
+      },
+      "SandboxHealth": {
+        "type": "object",
+        "required": [
+          "healthy",
+          "state"
+        ],
+        "properties": {
+          "healthy": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/SandboxState"
+          }
+        }
+      },
+      "SandboxKind": {
+        "type": "string",
+        "enum": [
+          "docker_cua",
+          "emulator_cua"
+        ]
+      },
+      "SandboxState": {
+        "type": "string",
+        "enum": [
+          "creating",
+          "running",
+          "paused",
+          "stopped",
+          "error",
+          "destroyed"
+        ]
+      }
+    }
+  }
+}

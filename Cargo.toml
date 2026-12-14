@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kbots-core",
+    "crates/kbots-db",
+    "crates/kbots-harness",
+    "crates/kbots-sandbox",
+    "crates/kbots-routines",
+    "crates/kbots-integrations",
+    "crates/kbots-emulators",
+    "crates/kbots-server",
+    "crates/kbots-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/kiqaps/kbots"
+
+[workspace.dependencies]
+anyhow = "1.0"
+argon2 = "0.5"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+base64 = "0.22"
+bollard = "0.18"
+bytes = "1.10"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+croner = "2.1"
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+mime_guess = "2.0"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rust-embed = "8.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono"] }
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+ulid = { version = "1.1", features = ["serde"] }
+utoipa = { version = "5.3", features = ["axum_extras", "chrono"] }
+uuid = { version = "1.12", features = ["v7", "serde"] }
+
+kbots-core = { path = "crates/kbots-core" }
+kbots-db = { path = "crates/kbots-db" }
+kbots-harness = { path = "crates/kbots-harness" }
+kbots-sandbox = { path = "crates/kbots-sandbox" }
+kbots-routines = { path = "crates/kbots-routines" }
+kbots-integrations = { path = "crates/kbots-integrations" }
+kbots-emulators = { path = "crates/kbots-emulators" }
+kbots-server = { path = "crates/kbots-server" }

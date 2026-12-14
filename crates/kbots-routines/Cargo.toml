@@ -1,0 +1,17 @@
+[package]
+name = "kbots-routines"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+croner.workspace = true
+kbots-core.workspace = true
+kbots-db.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
