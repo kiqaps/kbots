@@ -2,6 +2,7 @@
 name = "kbots-emulators"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "kbots-emu-acp"

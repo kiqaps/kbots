@@ -1,0 +1,130 @@
+name: Release Bump
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semantic version bump type
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      version:
+        description: Explicit version (e.g. 1.2.0) when bump=custom
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Determine target version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$BUMP" == "custom" ]]; then
+            if [[ -z "$CUSTOM_VERSION" ]]; then
+              echo "error: 'version' input is required when bump=custom" >&2
+              exit 1
+            fi
+            TARGET="$CUSTOM_VERSION"
+          else
+            TARGET="$BUMP"
+          fi
+
+          NEW_VERSION="$(./scripts/bump-version.sh --print-next "$TARGET")"
+          TAG="v${NEW_VERSION}"
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "error: tag ${TAG} already exists" >&2
+            exit 1
+          fi
+
+          echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
+          echo "version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "branch=release/${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.22.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.13.1"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - run: pnpm --dir web install --frozen-lockfile
+
+      - name: Bump workspace version and regenerate schemas
+        run: ./scripts/bump-version.sh "${{ steps.version.outputs.target }}"
+
+      - name: Push release branch and open PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          git add Cargo.toml Cargo.lock web/package.json web/openapi.json web/src/api/schema.d.ts
+          git commit -m "chore(release): bump version to ${TAG}"
+          git push --force-with-lease origin "$BRANCH"
+
+          BODY="$(cat <<EOF
+          Automated version bump to **${TAG}**.
+
+          ### Changes
+          - Updated \`Cargo.toml\` (\`[workspace.package]\`), \`Cargo.lock\`, and \`web/package.json\` to \`${VERSION}\`
+          - Regenerated \`web/openapi.json\` and \`web/src/api/schema.d.ts\`
+
+          ### Next steps
+          Once this PR is squash-merged into \`main\`, the **Release** workflow will automatically build the release artifacts, create tag \`${TAG}\`, and publish the GitHub Release.
+          EOF
+          )"
+
+          if [[ "$HAS_RELEASE_TOKEN" != "true" ]]; then
+            BODY="${BODY}
+
+          > **Note:** This PR was created with the default \`GITHUB_TOKEN\`, which does not automatically trigger \`pull_request\` CI workflows. Close and reopen this PR once (or configure a \`RELEASE_TOKEN\` repository secret) to trigger the required \`rust\` and \`web\` checks."
+          fi
+
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$EXISTING_PR" ]]; then
+            gh pr edit "$EXISTING_PR" \
+              --title "chore(release): bump version to ${TAG}" \
+              --body "$BODY"
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(release): bump version to ${TAG}" \
+              --body "$BODY"
+          fi

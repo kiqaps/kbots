@@ -1,0 +1,214 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag (e.g. v1.2.0). Defaults to v<Cargo.toml version>.
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      commit_sha: ${{ steps.check.outputs.commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether to cut a release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          CARGO_VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=/ {
+              gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+
+          WEB_VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("web/package.json", "utf8")).version)')"
+
+          if [[ "$CARGO_VERSION" != "$WEB_VERSION" ]]; then
+            echo "error: version mismatch between Cargo.toml (${CARGO_VERSION}) and web/package.json (${WEB_VERSION})" >&2
+            exit 1
+          fi
+
+          SHOULD_RELEASE="false"
+          TAG="v${CARGO_VERSION}"
+          VERSION="${CARGO_VERSION}"
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+              echo "error: tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}" >&2
+              exit 1
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; skipping."
+            else
+              SHOULD_RELEASE="true"
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ -n "$INPUT_TAG" ]]; then
+              TAG="v${INPUT_TAG#v}"
+              VERSION="${TAG#v}"
+            fi
+            if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+              echo "error: requested tag ${TAG} does not match Cargo.toml version ${CARGO_VERSION}" >&2
+              exit 1
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "error: release ${TAG} already exists" >&2
+              exit 1
+            fi
+            SHOULD_RELEASE="true"
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists; skipping automatic release."
+            elif gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; skipping automatic release."
+            elif git diff-tree --no-commit-id --name-only -r -m HEAD | grep -qx 'Cargo.toml'; then
+              echo "Detected new untagged version ${TAG} on main; starting release."
+              SHOULD_RELEASE="true"
+            else
+              echo "Cargo.toml did not change on this commit; skipping automatic release."
+            fi
+          fi
+
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+  build-web:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.22.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.13.1"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web typecheck
+      - run: pnpm --dir web build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  build-binary:
+    needs: [prepare, build-web]
+    if: needs.prepare.outputs.should_release == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - os: macos-latest
+            platform: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: Verify embedded web bundle exists
+        run: test -f web/dist/index.html
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+      - name: Build release binary
+        run: cargo build --release --locked -p kbots-cli
+      - name: Verify binary version
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+          KBOTS_NO_AUTO_UPDATE: "1"
+        run: |
+          ACTUAL="$(./target/release/kbots --version)"
+          echo "Built: ${ACTUAL}"
+          [[ "$ACTUAL" == "kbots ${EXPECTED_VERSION}" ]]
+      - name: Package release archive
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p dist
+          ARCHIVE="kbots-${TAG}-${PLATFORM}.tar.gz"
+          tar -czf "dist/${ARCHIVE}" -C target/release kbots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/kbots-*.tar.gz
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build-binary]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          LC_ALL=C sha256sum kbots-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          gh release create "$TAG" \
+            dist/kbots-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --target "$COMMIT_SHA" \
+            --title "kbots ${TAG}" \
+            --generate-notes
