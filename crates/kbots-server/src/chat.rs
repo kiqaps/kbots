@@ -126,35 +126,33 @@ pub trait HarnessResolver: Send + Sync {
     async fn probe_all(&self) -> Vec<HarnessAvailability>;
 }
 
-pub struct DefaultEmulatorResolver {
-    emulator: Arc<EmulatorAgentHarness>,
+pub struct RegistryHarnessResolver {
+    registry: kbots_harness::HarnessRegistry,
 }
 
-impl Default for DefaultEmulatorResolver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DefaultEmulatorResolver {
-    pub fn new() -> Self {
+impl RegistryHarnessResolver {
+    pub fn new(emulator_mode: bool) -> Self {
+        let emu: Option<Arc<dyn AgentHarness>> = if emulator_mode {
+            Some(Arc::new(EmulatorAgentHarness::new()))
+        } else {
+            None
+        };
         Self {
-            emulator: Arc::new(EmulatorAgentHarness::new()),
+            registry: kbots_harness::HarnessRegistry::new(emu),
         }
     }
 }
 
 #[async_trait::async_trait]
-impl HarnessResolver for DefaultEmulatorResolver {
+impl HarnessResolver for RegistryHarnessResolver {
     async fn resolve(&self, bot: &BotRow) -> Result<(String, Arc<dyn AgentHarness>)> {
-        Ok((bot.harness_type.clone(), self.emulator.clone()))
+        let cfg: serde_json::Value =
+            serde_json::from_str(&bot.harness_config_json).unwrap_or_else(|_| json!({}));
+        self.registry.resolve(&bot.harness_type, &cfg)
     }
 
     async fn probe_all(&self) -> Vec<HarnessAvailability> {
-        match self.emulator.probe().await {
-            Ok(a) => vec![a],
-            Err(_) => vec![],
-        }
+        self.registry.probe_all().await
     }
 }
 

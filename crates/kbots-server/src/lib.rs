@@ -19,7 +19,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
 
-use crate::chat::{DefaultEmulatorResolver, TurnCoordinator};
+use crate::chat::{RegistryHarnessResolver, TurnCoordinator};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -89,7 +89,7 @@ impl AppState {
         emulator_mode: bool,
         web_dir: Option<PathBuf>,
     ) -> Self {
-        let resolver = Arc::new(DefaultEmulatorResolver::new());
+        let resolver = Arc::new(RegistryHarnessResolver::new(emulator_mode));
         let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, None));
         Self {
             db,
