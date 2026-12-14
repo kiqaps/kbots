@@ -220,7 +220,7 @@ impl AppState {
             Duration::from_secs(30 * 60),
         );
         sb_mgr.register_provider(Arc::new(EmulatorCuaProvider::default()));
-        if let Ok(docker_provider) = DockerCuaProvider::connect_local() {
+        if let Ok(docker_provider) = DockerCuaProvider::new_auto() {
             sb_mgr.register_provider(Arc::new(docker_provider));
         }
         let sandboxes = Arc::new(sb_mgr);

@@ -9,13 +9,18 @@ base64.workspace = true
 bollard.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hex.workspace = true
 kbots-core.workspace = true
 kbots-db.workspace = true
 kbots-emulators.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

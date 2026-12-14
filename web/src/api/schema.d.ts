@@ -1060,6 +1060,7 @@ export interface components {
             cua_image_present: boolean;
             default_image: string;
             docker_available: boolean;
+            docker_endpoint?: string | null;
             docker_version?: string | null;
             emulator_available: boolean;
             message?: string | null;

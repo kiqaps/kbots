@@ -151,6 +151,7 @@ test("computer: live screen update via agent tool, PTY terminal & file explorer 
   await expect(page.getByTestId("file-editor-textarea")).toBeVisible({ timeout: 10_000 });
   await page.getByTestId("file-editor-textarea").fill("Hello from kbots Computer!");
   await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("button", { name: "Save" })).toBeEnabled({ timeout: 10_000 });
 
   await assertNoHorizontalOverflow(page);
   const filesShot = await captureVerificationScreenshot(page, testInfo, "computer-files");
@@ -253,4 +254,105 @@ test("routines & integrations: bot creates routine, run now, local emulator slac
   await assertNoHorizontalOverflow(page);
   const sysShot = await captureVerificationScreenshot(page, testInfo, "system-settings");
   expect(fs.statSync(sysShot).size).toBeGreaterThan(1000);
+});
+
+async function openNewBotDialog(page: Page, isMobile: boolean) {
+  const emptyBtn = page.getByTestId("empty-create-bot-btn");
+  if (await emptyBtn.isVisible().catch(() => false)) {
+    await emptyBtn.click();
+  } else if (isMobile) {
+    await page.getByTestId("mobile-menu-btn").click();
+    await page.getByTestId("drawer-new-bot-btn").click();
+  } else {
+    await page.getByTestId("new-bot-btn").click();
+  }
+  await expect(page.getByTestId("bot-form")).toBeVisible();
+}
+
+test("bot form dialog: displays Docker & Cua image readiness warnings and quick actions", async ({
+  page,
+}, testInfo) => {
+  const isMobile = testInfo.project.name.includes("mobile");
+
+  let probePayload = {
+    docker_available: false,
+    docker_version: null as string | null,
+    docker_endpoint: "unix:///var/run/docker.sock",
+    cua_image_present: false,
+    default_image: "ghcr.io/trycua/linux:24.04",
+    emulator_available: true,
+    message:
+      "Cannot connect to Docker daemon at unix:///var/run/docker.sock (default Docker socket): Permission denied (os error 13). Check socket permissions or switch to 'emulator_cua'.",
+  };
+
+  await page.route("**/api/system/sandboxes", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(probePayload),
+    });
+  });
+
+  // 1. Docker unreachable -> warning shown, quick switch to Emulator Cua works
+  await page.goto("/");
+  await openNewBotDialog(page, isMobile);
+  await page.selectOption("#bot-sandbox", "docker_cua");
+
+  const warning = page.getByTestId("sandbox-readiness-warning");
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText("Docker daemon is not reachable");
+  await expect(warning).toContainText("Permission denied");
+  await assertNoHorizontalOverflow(page);
+
+  await page.getByTestId("switch-emulator-sandbox-btn").click();
+  await expect(page.locator("#bot-sandbox")).toHaveValue("emulator_cua");
+  await expect(warning).toHaveCount(0);
+
+  // Close dialog
+  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
+
+  // 2. Docker ready, Cua image not pulled -> warning shown + System Settings link works
+  probePayload = {
+    docker_available: true,
+    docker_version: "27.4.0",
+    docker_endpoint: "unix:///var/run/docker.sock",
+    cua_image_present: false,
+    default_image: "ghcr.io/trycua/linux:24.04",
+    emulator_available: true,
+    message: "Docker daemon ready (unix:///var/run/docker.sock); pull ghcr.io/trycua/linux:24.04 to launch real sandboxes",
+  };
+
+  await page.reload();
+  await openNewBotDialog(page, isMobile);
+  await page.selectOption("#bot-sandbox", "docker_cua");
+
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText("Cua sandbox image is not pulled yet");
+  await expect(warning).toContainText("ghcr.io/trycua/linux:24.04");
+  await assertNoHorizontalOverflow(page);
+
+  await page.getByTestId("sandbox-warning-system-settings-btn").click();
+  await expect(page.getByRole("banner").getByText("System Settings")).toBeVisible();
+
+  // 3. Docker ready and Cua image present -> ready indicator shown
+  probePayload = {
+    docker_available: true,
+    docker_version: "27.4.0",
+    docker_endpoint: "unix:///var/run/docker.sock",
+    cua_image_present: true,
+    default_image: "ghcr.io/trycua/linux:24.04",
+    emulator_available: true,
+    message: "Docker daemon (unix:///var/run/docker.sock) and Cua image ready",
+  };
+
+  await page.goto("/");
+  await openNewBotDialog(page, isMobile);
+  await page.selectOption("#bot-sandbox", "docker_cua");
+
+  await expect(page.getByTestId("sandbox-readiness-warning")).toHaveCount(0);
+  await expect(page.getByTestId("sandbox-readiness-ready")).toBeVisible();
+  await expect(page.getByTestId("sandbox-readiness-ready")).toContainText(
+    "Docker v27.4.0 and Cua image ready",
+  );
+  await assertNoHorizontalOverflow(page);
 });

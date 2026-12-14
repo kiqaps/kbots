@@ -137,9 +137,10 @@ interface ChatPanelProps {
   bot: BotResponse;
   thread: ThreadRow | null;
   onCreateThread: () => Promise<ThreadRow | null>;
+  onOpenSystemSettings?: () => void;
 }
 
-export function ChatPanel({ bot, thread, onCreateThread }: ChatPanelProps) {
+export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }: ChatPanelProps) {
   const qc = useQueryClient();
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -427,20 +428,38 @@ export function ChatPanel({ bot, thread, onCreateThread }: ChatPanelProps) {
                   )}
 
                   {!isUser && msg.status !== "completed" ? (
-                    <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <div className="mt-1.5 text-[11px] text-muted-foreground">
                       {msg.status === "streaming" ? (
-                        <>
+                        <div className="flex items-center gap-1.5">
                           <Loader2 className="h-3 w-3 animate-spin" />
                           <span>Streaming...</span>
-                        </>
+                        </div>
                       ) : msg.status === "cancelled" ? (
                         <Badge variant="warning" data-testid="msg-cancelled-badge">
                           Cancelled
                         </Badge>
                       ) : (
-                        <Badge variant="destructive">
-                          Failed{msg.error_message ? `: ${msg.error_message}` : ""}
-                        </Badge>
+                        <div
+                          className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive space-y-1.5 break-words"
+                          data-testid="msg-failed-banner"
+                        >
+                          <p className="font-medium">
+                            Failed{msg.error_message ? `: ${msg.error_message}` : ""}
+                          </p>
+                          {onOpenSystemSettings &&
+                          msg.error_message &&
+                          /docker|sandbox/i.test(msg.error_message) ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-6 px-2 text-[11px]"
+                              onClick={onOpenSystemSettings}
+                            >
+                              Open System Settings
+                            </Button>
+                          ) : null}
+                        </div>
                       )}
                     </div>
                   ) : null}

@@ -3350,6 +3350,12 @@
           "docker_available": {
             "type": "boolean"
           },
+          "docker_endpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "docker_version": {
             "type": [
               "string",

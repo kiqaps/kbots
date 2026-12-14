@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error as StdError;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,6 +11,7 @@ use bollard::container::{
     Config as ContainerConfig, CreateContainerOptions, ListContainersOptions,
     RemoveContainerOptions, StartContainerOptions, StopContainerOptions,
 };
+use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{HostConfig, PortBinding};
 use bollard::volume::CreateVolumeOptions;
@@ -20,21 +24,423 @@ use kbots_core::{
 use kbots_emulators::StreamableHttpMcpClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use utoipa::ToSchema;
 
 const MAX_SANDBOX_FILE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 const CUA_IMAGE_TAG: &str = "ghcr.io/trycua/linux:24.04";
+const DEFAULT_UNIX_DOCKER_SOCKET: &str = "/var/run/docker.sock";
+const DOCKER_CLIENT_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SandboxSystemProbe {
     pub docker_available: bool,
     pub docker_version: Option<String>,
+    pub docker_endpoint: Option<String>,
     pub cua_image_present: bool,
     pub default_image: String,
     pub emulator_available: bool,
     pub message: Option<String>,
+}
+
+/// Environment inputs used to discover the Docker daemon endpoint.
+/// Separated from `std::env` so discovery can be unit-tested deterministically.
+#[derive(Debug, Clone, Default)]
+pub struct DockerDiscoveryEnv {
+    pub docker_host: Option<String>,
+    pub docker_context: Option<String>,
+    pub docker_config_dir: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
+    pub xdg_runtime_dir: Option<PathBuf>,
+    pub default_unix_socket: Option<PathBuf>,
+}
+
+impl DockerDiscoveryEnv {
+    pub fn from_process_env() -> Self {
+        Self {
+            docker_host: non_empty_env("DOCKER_HOST"),
+            docker_context: non_empty_env("DOCKER_CONTEXT"),
+            docker_config_dir: non_empty_env("DOCKER_CONFIG").map(PathBuf::from),
+            home_dir: non_empty_env("HOME").map(PathBuf::from),
+            xdg_runtime_dir: non_empty_env("XDG_RUNTIME_DIR").map(PathBuf::from),
+            default_unix_socket: Some(PathBuf::from(DEFAULT_UNIX_DOCKER_SOCKET)),
+        }
+    }
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// A resolved Docker daemon connection endpoint along with where it was discovered from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DockerEndpoint {
+    Unix { path: PathBuf, source: String },
+    Http { url: String, source: String },
+}
+
+impl DockerEndpoint {
+    pub fn parse(raw: &str, source: impl Into<String>) -> Result<Self> {
+        let source = source.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Sandbox(format!(
+                "Empty Docker endpoint configured via {source}. Set DOCKER_HOST to a unix://, tcp://, or http:// URI, or switch this bot's sandbox provider to 'emulator_cua'."
+            )));
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("unix://") {
+            if rest.is_empty() {
+                return Err(CoreError::Sandbox(format!(
+                    "Invalid Docker Unix socket URI '{trimmed}' ({source}): socket path is empty."
+                )));
+            }
+            return Ok(Self::Unix {
+                path: PathBuf::from(rest),
+                source,
+            });
+        }
+
+        if trimmed.starts_with('/') {
+            return Ok(Self::Unix {
+                path: PathBuf::from(trimmed),
+                source,
+            });
+        }
+
+        if trimmed.starts_with("tcp://") || trimmed.starts_with("http://") {
+            return Ok(Self::Http {
+                url: trimmed.to_string(),
+                source,
+            });
+        }
+
+        if trimmed.starts_with("https://") {
+            return Err(CoreError::Sandbox(format!(
+                "Unsupported Docker endpoint '{trimmed}' ({source}): HTTPS/TLS Docker endpoints are not currently supported. Use a Unix socket (unix://...) or HTTP/TCP endpoint (http://... / tcp://...), or switch this bot's sandbox provider to 'emulator_cua'."
+            )));
+        }
+
+        Err(CoreError::Sandbox(format!(
+            "Unsupported Docker endpoint '{trimmed}' ({source}): expected a unix://, tcp://, or http:// URI, or switch this bot's sandbox provider to 'emulator_cua'."
+        )))
+    }
+
+    pub fn display_uri(&self) -> String {
+        match self {
+            Self::Unix { path, .. } => format!("unix://{}", path.display()),
+            Self::Http { url, .. } => url.clone(),
+        }
+    }
+
+    pub fn source(&self) -> &str {
+        match self {
+            Self::Unix { source, .. } | Self::Http { source, .. } => source,
+        }
+    }
+}
+
+fn resolve_docker_cli_context_host(env: &DockerDiscoveryEnv) -> Option<(String, String)> {
+    let config_dir = env
+        .docker_config_dir
+        .clone()
+        .or_else(|| env.home_dir.as_ref().map(|h| h.join(".docker")))?;
+
+    let context_name = if let Some(ctx) = env
+        .docker_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if ctx == "default" {
+            return None;
+        }
+        ctx.to_string()
+    } else {
+        let cfg_bytes = std::fs::read(config_dir.join("config.json")).ok()?;
+        let cfg: Value = serde_json::from_slice(&cfg_bytes).ok()?;
+        let ctx = cfg
+            .get("currentContext")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")?;
+        ctx.to_string()
+    };
+
+    let meta_root = config_dir.join("contexts").join("meta");
+    let digest = hex::encode(Sha256::digest(context_name.as_bytes()));
+    let direct_meta = meta_root.join(&digest).join("meta.json");
+
+    if let Some(host) = read_context_meta_host(&direct_meta, None) {
+        return Some((context_name, host));
+    }
+
+    // Fallback scan in case metadata directory uses a different naming convention
+    if let Ok(entries) = std::fs::read_dir(&meta_root) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("meta.json");
+            if let Some(host) = read_context_meta_host(&candidate, Some(&context_name)) {
+                return Some((context_name, host));
+            }
+        }
+    }
+
+    None
+}
+
+fn read_context_meta_host(meta_path: &Path, expected_name: Option<&str>) -> Option<String> {
+    let bytes = std::fs::read(meta_path).ok()?;
+    let json: Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(expected) = expected_name
+        && json.get("Name").and_then(|v| v.as_str()) != Some(expected)
+    {
+        return None;
+    }
+    json.pointer("/Endpoints/docker/Host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Discovers the Docker daemon endpoint following standard Docker precedence:
+/// 1. `DOCKER_HOST` environment variable (Unix socket, `tcp://`, or `http://`)
+/// 2. Active Docker CLI context (`DOCKER_CONTEXT` or `~/.docker/config.json` `currentContext`)
+/// 3. Rootless Docker socket (`$XDG_RUNTIME_DIR/docker.sock`) when present
+/// 4. Default Unix socket (`/var/run/docker.sock`) when present
+pub fn discover_docker_endpoint(env: &DockerDiscoveryEnv) -> Result<DockerEndpoint> {
+    if let Some(host) = env
+        .docker_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return DockerEndpoint::parse(host, "DOCKER_HOST");
+    }
+
+    if let Some((ctx_name, host)) = resolve_docker_cli_context_host(env) {
+        return DockerEndpoint::parse(&host, format!("Docker CLI context '{ctx_name}'"));
+    }
+
+    let mut checked = Vec::new();
+
+    if let Some(xdg) = &env.xdg_runtime_dir {
+        let rootless = xdg.join("docker.sock");
+        checked.push(format!("unix://{}", rootless.display()));
+        if rootless.exists() {
+            return Ok(DockerEndpoint::Unix {
+                path: rootless,
+                source: "rootless Docker socket ($XDG_RUNTIME_DIR/docker.sock)".to_string(),
+            });
+        }
+    }
+
+    let default_sock = env
+        .default_unix_socket
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_UNIX_DOCKER_SOCKET));
+    checked.push(format!("unix://{}", default_sock.display()));
+    if default_sock.exists() {
+        return Ok(DockerEndpoint::Unix {
+            path: default_sock,
+            source: "default Docker socket".to_string(),
+        });
+    }
+
+    Err(CoreError::Sandbox(format!(
+        "No Docker daemon socket found (checked {}). Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), set DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required).",
+        checked.join(", ")
+    )))
+}
+
+fn connect_docker_endpoint(endpoint: &DockerEndpoint) -> Result<Docker> {
+    match endpoint {
+        DockerEndpoint::Unix { path, source } => {
+            if !path.exists() {
+                return Err(CoreError::Sandbox(format!(
+                    "Docker socket not found at unix://{} ({source}). Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), check DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required).",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                let path_str = path.to_string_lossy();
+                Docker::connect_with_unix(
+                    &path_str,
+                    DOCKER_CLIENT_TIMEOUT_SECS,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .map_err(|e| format_docker_error("connect", endpoint, &e))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(CoreError::Sandbox(format!(
+                    "Unix Docker socket unix://{} ({source}) is not supported on this platform. Configure DOCKER_HOST or switch this bot's sandbox provider to 'emulator_cua'.",
+                    path.display()
+                )))
+            }
+        }
+        DockerEndpoint::Http { url, .. } => Docker::connect_with_http(
+            url,
+            DOCKER_CLIENT_TIMEOUT_SECS,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .map_err(|e| format_docker_error("connect", endpoint, &e)),
+    }
+}
+
+pub fn is_docker_not_found(err: &BollardError) -> bool {
+    matches!(
+        err,
+        BollardError::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
+}
+
+fn is_docker_conflict(err: &BollardError) -> bool {
+    matches!(
+        err,
+        BollardError::DockerResponseServerError {
+            status_code: 409,
+            ..
+        }
+    )
+}
+
+/// Walks the `std::error::Error::source()` chain to extract the deepest root cause
+/// and any underlying `std::io::ErrorKind` (e.g. `PermissionDenied`, `ConnectionRefused`).
+fn inspect_error_chain(err: &(dyn StdError + 'static)) -> (Option<ErrorKind>, String) {
+    let mut io_kind: Option<ErrorKind> = None;
+    let mut io_msg: Option<String> = None;
+    let mut deepest_non_generic: Option<String> = None;
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+            io_kind = Some(io_err.kind());
+            io_msg = Some(io_err.to_string());
+        }
+        let msg = e.to_string();
+        if !msg.is_empty()
+            && !msg.starts_with("Error in the hyper legacy client:")
+            && msg != "client error (Connect)"
+        {
+            deepest_non_generic = Some(msg);
+        }
+        cur = e.source();
+    }
+
+    let detail = io_msg
+        .or(deepest_non_generic)
+        .unwrap_or_else(|| "connection failed".to_string());
+    (io_kind, detail)
+}
+
+/// Formats a `bollard` error into a clear, actionable user-facing message that includes
+/// the attempted endpoint, underlying OS/API cause, and remediation steps.
+pub fn format_docker_error_message(
+    operation: &str,
+    endpoint: &DockerEndpoint,
+    err: &BollardError,
+) -> String {
+    let uri = endpoint.display_uri();
+    let src = endpoint.source();
+
+    match err {
+        BollardError::SocketNotFoundError(_) => format!(
+            "Docker socket not found at {uri} ({src}). Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), set DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+        ),
+        BollardError::DockerResponseServerError {
+            status_code: 404,
+            message,
+        } if operation == "create_container"
+            || message.to_ascii_lowercase().contains("no such image") =>
+        {
+            format!(
+                "Docker image not found on {uri}: {message}. Pull the Cua image first (e.g. `docker pull {CUA_IMAGE_TAG}`) or switch this bot's sandbox provider to 'emulator_cua'."
+            )
+        }
+        BollardError::DockerResponseServerError {
+            status_code,
+            message,
+        } => format!("Docker API error during {operation} ({uri}, HTTP {status_code}): {message}"),
+        BollardError::RequestTimeoutError => format!(
+            "Timed out communicating with Docker daemon at {uri} ({src}) during {operation}. Verify the Docker daemon is responsive, check DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua'."
+        ),
+        BollardError::HyperLegacyError { err: hyper_err } => {
+            let (io_kind, detail) = inspect_error_chain(hyper_err);
+            format_transport_error(operation, &uri, src, io_kind, &detail)
+        }
+        BollardError::IOError { err: io_err } => format_transport_error(
+            operation,
+            &uri,
+            src,
+            Some(io_err.kind()),
+            &io_err.to_string(),
+        ),
+        BollardError::HyperResponseError { err: hyper_err } => {
+            let (io_kind, detail) = inspect_error_chain(hyper_err);
+            format_transport_error(operation, &uri, src, io_kind, &detail)
+        }
+        other => {
+            let (io_kind, detail) = inspect_error_chain(other);
+            if io_kind.is_some() {
+                format_transport_error(operation, &uri, src, io_kind, &detail)
+            } else {
+                format!("Docker {operation} failed at {uri} ({src}): {detail}")
+            }
+        }
+    }
+}
+
+fn format_transport_error(
+    operation: &str,
+    uri: &str,
+    source: &str,
+    io_kind: Option<ErrorKind>,
+    detail: &str,
+) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if io_kind == Some(ErrorKind::PermissionDenied) || lower.contains("permission denied") {
+        format!(
+            "Cannot connect to Docker daemon at {uri} ({source}): {detail}. Check socket permissions or add your user to the 'docker' group (then log out and back in), use rootless Docker, set DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+        )
+    } else if io_kind == Some(ErrorKind::ConnectionRefused) || lower.contains("connection refused")
+    {
+        format!(
+            "Cannot connect to Docker daemon at {uri} ({source}): {detail}. Start the Docker daemon (e.g. `sudo systemctl start docker`, Docker Desktop, or Colima), verify DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+        )
+    } else if io_kind == Some(ErrorKind::NotFound) || lower.contains("no such file or directory") {
+        format!(
+            "Docker socket not found at {uri} ({source}): {detail}. Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), configure DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+        )
+    } else {
+        format!(
+            "Cannot connect to Docker daemon at {uri} ({source}) during {operation}: {detail}. Verify the Docker daemon is running and reachable, check DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+        )
+    }
+}
+
+pub fn format_docker_error(
+    operation: &str,
+    endpoint: &DockerEndpoint,
+    err: &BollardError,
+) -> CoreError {
+    CoreError::Sandbox(format_docker_error_message(operation, endpoint, err))
+}
+
+fn unwrap_sandbox_message(err: CoreError) -> String {
+    match err {
+        CoreError::Sandbox(msg) => msg,
+        other => other.to_string(),
+    }
 }
 
 pub fn default_pinned_cua_image() -> &'static str {
@@ -125,38 +531,107 @@ pub fn validate_workspace_relative_path(path: &str) -> Result<String> {
     Ok(clean_parts.join("/"))
 }
 
+enum DockerBackend {
+    Fixed {
+        docker: Docker,
+        endpoint: DockerEndpoint,
+    },
+    Auto,
+}
+
 pub struct DockerCuaProvider {
-    docker: Docker,
+    backend: DockerBackend,
     http: reqwest::Client,
 }
 
 impl DockerCuaProvider {
-    pub fn connect_local() -> Result<Self> {
-        let docker = Docker::connect_with_local_defaults()
-            .map_err(|e| CoreError::Sandbox(format!("failed to connect to Docker daemon: {e}")))?;
-        let http = reqwest::Client::builder()
+    fn build_http_client() -> Result<reqwest::Client> {
+        reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
             .build()
-            .map_err(|e| CoreError::Sandbox(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { docker, http })
+            .map_err(|e| CoreError::Sandbox(format!("failed to build HTTP client: {e}")))
+    }
+
+    pub fn connect_local() -> Result<Self> {
+        Self::connect_with_env(&DockerDiscoveryEnv::from_process_env())
+    }
+
+    pub fn connect_with_env(env: &DockerDiscoveryEnv) -> Result<Self> {
+        let endpoint = discover_docker_endpoint(env)?;
+        Self::connect_endpoint(endpoint)
+    }
+
+    pub fn connect_endpoint(endpoint: DockerEndpoint) -> Result<Self> {
+        let docker = connect_docker_endpoint(&endpoint)?;
+        let http = Self::build_http_client()?;
+        Ok(Self {
+            backend: DockerBackend::Fixed { docker, endpoint },
+            http,
+        })
+    }
+
+    /// Creates a provider that resolves the Docker endpoint dynamically on demand.
+    /// This allows starting `kbots serve` before Docker is running and surfaces
+    /// clear endpoint discovery diagnostics if Docker is unavailable when a bot starts.
+    pub fn new_auto() -> Result<Self> {
+        let http = Self::build_http_client()?;
+        Ok(Self {
+            backend: DockerBackend::Auto,
+            http,
+        })
+    }
+
+    fn resolve_client(&self) -> Result<(Docker, DockerEndpoint)> {
+        match &self.backend {
+            DockerBackend::Fixed { docker, endpoint } => Ok((docker.clone(), endpoint.clone())),
+            DockerBackend::Auto => {
+                let endpoint = discover_docker_endpoint(&DockerDiscoveryEnv::from_process_env())?;
+                let docker = connect_docker_endpoint(&endpoint)?;
+                Ok((docker, endpoint))
+            }
+        }
     }
 
     pub async fn probe_system() -> SandboxSystemProbe {
+        Self::probe_system_with_env(&DockerDiscoveryEnv::from_process_env()).await
+    }
+
+    pub async fn probe_system_with_env(env: &DockerDiscoveryEnv) -> SandboxSystemProbe {
         let default_image = std::env::var("KBOTS_CUA_IMAGE")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| default_pinned_cua_image().to_string());
 
-        let Ok(docker) = Docker::connect_with_local_defaults() else {
-            return SandboxSystemProbe {
-                docker_available: false,
-                docker_version: None,
-                cua_image_present: false,
-                default_image,
-                emulator_available: true,
-                message: Some("Docker daemon not reachable".to_string()),
-            };
+        let endpoint = match discover_docker_endpoint(env) {
+            Ok(ep) => ep,
+            Err(e) => {
+                return SandboxSystemProbe {
+                    docker_available: false,
+                    docker_version: None,
+                    docker_endpoint: None,
+                    cua_image_present: false,
+                    default_image,
+                    emulator_available: true,
+                    message: Some(unwrap_sandbox_message(e)),
+                };
+            }
+        };
+
+        let endpoint_uri = endpoint.display_uri();
+        let docker = match connect_docker_endpoint(&endpoint) {
+            Ok(d) => d,
+            Err(e) => {
+                return SandboxSystemProbe {
+                    docker_available: false,
+                    docker_version: None,
+                    docker_endpoint: Some(endpoint_uri),
+                    cua_image_present: false,
+                    default_image,
+                    emulator_available: true,
+                    message: Some(unwrap_sandbox_message(e)),
+                };
+            }
         };
 
         let ver = match docker.version().await {
@@ -165,10 +640,11 @@ impl DockerCuaProvider {
                 return SandboxSystemProbe {
                     docker_available: false,
                     docker_version: None,
+                    docker_endpoint: Some(endpoint_uri),
                     cua_image_present: false,
                     default_image,
                     emulator_available: true,
-                    message: Some(format!("Docker daemon unavailable: {e}")),
+                    message: Some(format_docker_error_message("version", &endpoint, &e)),
                 };
             }
         };
@@ -179,44 +655,60 @@ impl DockerCuaProvider {
         SandboxSystemProbe {
             docker_available: true,
             docker_version: ver,
+            docker_endpoint: Some(endpoint_uri.clone()),
             cua_image_present: img_present,
             default_image,
             emulator_available: true,
             message: Some(if img_present {
-                "Docker daemon and Cua image ready".to_string()
+                format!("Docker daemon ({endpoint_uri}) and Cua image ready")
             } else {
-                format!("Docker daemon ready; pull {CUA_IMAGE_TAG} to launch real sandboxes")
+                format!(
+                    "Docker daemon ready ({endpoint_uri}); pull {CUA_IMAGE_TAG} to launch real sandboxes"
+                )
             }),
         }
     }
 
-    async fn resolve_image(&self, spec: &SandboxSpec) -> String {
+    async fn resolve_image(
+        &self,
+        docker: &Docker,
+        endpoint: &DockerEndpoint,
+        spec: &SandboxSpec,
+    ) -> Result<String> {
         if let Some(img) = &spec.image
             && !img.trim().is_empty()
         {
-            return img.trim().to_string();
+            return Ok(img.trim().to_string());
         }
         if let Ok(env_img) = std::env::var("KBOTS_CUA_IMAGE")
             && !env_img.trim().is_empty()
         {
-            return env_img.trim().to_string();
+            return Ok(env_img.trim().to_string());
         }
         let pinned = default_pinned_cua_image();
-        if self.docker.inspect_image(pinned).await.is_ok() {
-            return pinned.to_string();
+        match docker.inspect_image(pinned).await {
+            Ok(_) => return Ok(pinned.to_string()),
+            Err(e) if is_docker_not_found(&e) => {}
+            Err(e) => return Err(format_docker_error("inspect_image", endpoint, &e)),
         }
-        if self.docker.inspect_image(CUA_IMAGE_TAG).await.is_ok() {
-            return CUA_IMAGE_TAG.to_string();
+        match docker.inspect_image(CUA_IMAGE_TAG).await {
+            Ok(_) => return Ok(CUA_IMAGE_TAG.to_string()),
+            Err(e) if is_docker_not_found(&e) => {}
+            Err(e) => return Err(format_docker_error("inspect_image", endpoint, &e)),
         }
-        pinned.to_string()
+        Ok(pinned.to_string())
     }
 
-    async fn resolve_host_port(&self, container_id: &str) -> Result<u16> {
-        let info = self
-            .docker
+    async fn resolve_host_port(
+        &self,
+        docker: &Docker,
+        endpoint: &DockerEndpoint,
+        container_id: &str,
+    ) -> Result<u16> {
+        let info = docker
             .inspect_container(container_id, None)
             .await
-            .map_err(|e| CoreError::Sandbox(format!("inspect container failed: {e}")))?;
+            .map_err(|e| format_docker_error("inspect_container", endpoint, &e))?;
         let port_key = format!("{DEFAULT_CUA_PORT}/tcp");
         let port_str = info
             .network_settings
@@ -235,9 +727,13 @@ impl DockerCuaProvider {
             .map_err(|e| CoreError::Sandbox(format!("invalid mapped port '{port_str}': {e}")))
     }
 
-    async fn ensure_workspace_ownership(&self, container_id: &str) -> Result<()> {
-        let exec = self
-            .docker
+    async fn ensure_workspace_ownership(
+        &self,
+        docker: &Docker,
+        endpoint: &DockerEndpoint,
+        container_id: &str,
+    ) -> Result<()> {
+        let exec = docker
             .create_exec(
                 container_id,
                 CreateExecOptions {
@@ -253,13 +749,12 @@ impl DockerCuaProvider {
                 },
             )
             .await
-            .map_err(|e| CoreError::Sandbox(format!("create chown exec failed: {e}")))?;
+            .map_err(|e| format_docker_error("create_exec", endpoint, &e))?;
 
-        if let StartExecResults::Attached { mut output, .. } = self
-            .docker
+        if let StartExecResults::Attached { mut output, .. } = docker
             .start_exec(&exec.id, None::<StartExecOptions>)
             .await
-            .map_err(|e| CoreError::Sandbox(format!("start chown exec failed: {e}")))?
+            .map_err(|e| format_docker_error("start_exec", endpoint, &e))?
         {
             while output.next().await.is_some() {}
         }
@@ -312,8 +807,8 @@ impl DockerCuaProvider {
         cmd: Vec<String>,
         timeout: Duration,
     ) -> Result<ExecOutput> {
-        let exec = self
-            .docker
+        let (docker, endpoint) = self.resolve_client()?;
+        let exec = docker
             .create_exec(
                 container_id,
                 CreateExecOptions {
@@ -326,10 +821,9 @@ impl DockerCuaProvider {
                 },
             )
             .await
-            .map_err(|e| CoreError::Sandbox(format!("create_exec failed: {e}")))?;
+            .map_err(|e| format_docker_error("create_exec", &endpoint, &e))?;
 
         let exec_id = exec.id.clone();
-        let docker = self.docker.clone();
 
         let fut = async move {
             let mut stdout = String::new();
@@ -337,7 +831,7 @@ impl DockerCuaProvider {
             if let StartExecResults::Attached { mut output, .. } = docker
                 .start_exec(&exec_id, None::<StartExecOptions>)
                 .await
-                .map_err(|e| CoreError::Sandbox(format!("start_exec failed: {e}")))?
+                .map_err(|e| format_docker_error("start_exec", &endpoint, &e))?
             {
                 while let Some(chunk) = output.next().await {
                     match chunk {
@@ -352,9 +846,7 @@ impl DockerCuaProvider {
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            return Err(CoreError::Sandbox(format!(
-                                "exec output stream error: {e}"
-                            )));
+                            return Err(format_docker_error("exec_stream", &endpoint, &e));
                         }
                     }
                 }
@@ -362,7 +854,7 @@ impl DockerCuaProvider {
             let inspect = docker
                 .inspect_exec(&exec_id)
                 .await
-                .map_err(|e| CoreError::Sandbox(format!("inspect_exec failed: {e}")))?;
+                .map_err(|e| format_docker_error("inspect_exec", &endpoint, &e))?;
             let exit_code = inspect.exit_code.unwrap_or(0) as i32;
             Ok(ExecOutput {
                 exit_code,
@@ -389,17 +881,17 @@ impl DockerCuaProvider {
 
     /// Lists all `kbots.managed=true` containers (useful for orphan reconciliation on boot).
     pub async fn list_managed_containers(&self) -> Result<Vec<String>> {
+        let (docker, endpoint) = self.resolve_client()?;
         let mut filters = HashMap::new();
         filters.insert("label", vec!["kbots.managed=true"]);
-        let list = self
-            .docker
+        let list = docker
             .list_containers(Some(ListContainersOptions {
                 all: true,
                 filters,
                 ..Default::default()
             }))
             .await
-            .map_err(|e| CoreError::Sandbox(format!("list_containers failed: {e}")))?;
+            .map_err(|e| format_docker_error("list_containers", &endpoint, &e))?;
         Ok(list.into_iter().filter_map(|c| c.id).collect())
     }
 }
@@ -411,39 +903,48 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn ensure_running(&self, spec: &SandboxSpec) -> Result<SandboxHandle> {
+        let (docker, endpoint) = self.resolve_client()?;
         let container_name = format!("kbots-sandbox-{}", spec.bot_id);
 
-        // Ensure persistent named volume exists
-        let _ = self
-            .docker
+        // Verify Docker daemon reachability before mutating volumes/containers
+        docker
+            .ping()
+            .await
+            .map_err(|e| format_docker_error("ping", &endpoint, &e))?;
+
+        // Ensure persistent named volume exists without swallowing connection/API errors
+        if let Err(e) = docker
             .create_volume(CreateVolumeOptions {
                 name: spec.volume_name.as_str(),
                 ..Default::default()
             })
-            .await;
+            .await
+            && !is_docker_conflict(&e)
+        {
+            return Err(format_docker_error("create_volume", &endpoint, &e));
+        }
 
-        let container_id = match self.docker.inspect_container(&container_name, None).await {
+        let container_id = match docker.inspect_container(&container_name, None).await {
             Ok(info) => {
                 let id = info.id.unwrap_or_else(|| container_name.clone());
                 let state = info.state.unwrap_or_default();
                 if state.paused.unwrap_or(false) {
-                    self.docker
+                    docker
                         .unpause_container(&id)
                         .await
-                        .map_err(|e| CoreError::Sandbox(format!("unpause failed: {e}")))?;
+                        .map_err(|e| format_docker_error("unpause_container", &endpoint, &e))?;
                 } else if !state.running.unwrap_or(false) {
-                    self.docker
+                    docker
                         .start_container(&id, None::<StartContainerOptions<String>>)
                         .await
-                        .map_err(|e| CoreError::Sandbox(format!("start failed: {e}")))?;
+                        .map_err(|e| format_docker_error("start_container", &endpoint, &e))?;
                 }
                 id
             }
-            Err(_) => {
-                let image = self.resolve_image(spec).await;
+            Err(e) if is_docker_not_found(&e) => {
+                let image = self.resolve_image(&docker, &endpoint, spec).await?;
                 let config = build_cua_container_config(spec, &image);
-                let created = self
-                    .docker
+                let created = docker
                     .create_container(
                         Some(CreateContainerOptions {
                             name: container_name.as_str(),
@@ -452,19 +953,25 @@ impl SandboxProvider for DockerCuaProvider {
                         config,
                     )
                     .await
-                    .map_err(|e| CoreError::Sandbox(format!("create_container failed: {e}")))?;
-                self.docker
+                    .map_err(|e| format_docker_error("create_container", &endpoint, &e))?;
+                docker
                     .start_container(&created.id, None::<StartContainerOptions<String>>)
                     .await
-                    .map_err(|e| CoreError::Sandbox(format!("start_container failed: {e}")))?;
+                    .map_err(|e| format_docker_error("start_container", &endpoint, &e))?;
                 created.id
+            }
+            Err(e) => {
+                return Err(format_docker_error("inspect_container", &endpoint, &e));
             }
         };
 
         // Ensure /home/cua/workspace is writable by user `cua`
-        self.ensure_workspace_ownership(&container_id).await?;
+        self.ensure_workspace_ownership(&docker, &endpoint, &container_id)
+            .await?;
 
-        let host_port = self.resolve_host_port(&container_id).await?;
+        let host_port = self
+            .resolve_host_port(&docker, &endpoint, &container_id)
+            .await?;
         self.wait_for_cua_ready(host_port, &spec.cua_env_token)
             .await?;
 
@@ -479,34 +986,48 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn stop(&self, external_id: &str) -> Result<()> {
-        let _ = self
-            .docker
-            .stop_container(external_id, Some(StopContainerOptions { t: 5 }))
-            .await;
+        if let Ok((docker, _)) = self.resolve_client() {
+            let _ = docker
+                .stop_container(external_id, Some(StopContainerOptions { t: 5 }))
+                .await;
+        }
         Ok(())
     }
 
     async fn pause(&self, external_id: &str) -> Result<()> {
-        let _ = self.docker.pause_container(external_id).await;
+        if let Ok((docker, _)) = self.resolve_client() {
+            let _ = docker.pause_container(external_id).await;
+        }
         Ok(())
     }
 
     async fn destroy(&self, external_id: &str) -> Result<()> {
-        let _ = self
-            .docker
-            .remove_container(
-                external_id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await;
+        if let Ok((docker, _)) = self.resolve_client() {
+            let _ = docker
+                .remove_container(
+                    external_id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+        }
         Ok(())
     }
 
     async fn health(&self, external_id: &str) -> Result<SandboxHealth> {
-        match self.docker.inspect_container(external_id, None).await {
+        let (docker, endpoint) = match self.resolve_client() {
+            Ok(pair) => pair,
+            Err(e) => {
+                return Ok(SandboxHealth {
+                    healthy: false,
+                    state: SandboxState::Error,
+                    message: Some(unwrap_sandbox_message(e)),
+                });
+            }
+        };
+        match docker.inspect_container(external_id, None).await {
             Ok(info) => {
                 let st = info.state.unwrap_or_default();
                 let state = if st.paused.unwrap_or(false) {
@@ -522,10 +1043,19 @@ impl SandboxProvider for DockerCuaProvider {
                     message: None,
                 })
             }
-            Err(e) => Ok(SandboxHealth {
+            Err(e) if is_docker_not_found(&e) => Ok(SandboxHealth {
                 healthy: false,
                 state: SandboxState::Stopped,
-                message: Some(e.to_string()),
+                message: Some(format!("Container '{external_id}' does not exist")),
+            }),
+            Err(e) => Ok(SandboxHealth {
+                healthy: false,
+                state: SandboxState::Error,
+                message: Some(format_docker_error_message(
+                    "inspect_container",
+                    &endpoint,
+                    &e,
+                )),
             }),
         }
     }
@@ -802,8 +1332,8 @@ else:
     }
 
     async fn open_pty(&self, handle: &SandboxHandle, cols: u16, rows: u16) -> Result<PtyStream> {
-        let exec = self
-            .docker
+        let (docker, endpoint) = self.resolve_client()?;
+        let exec = docker
             .create_exec(
                 &handle.external_id,
                 CreateExecOptions {
@@ -818,17 +1348,15 @@ else:
                 },
             )
             .await
-            .map_err(|e| CoreError::Sandbox(format!("create PTY exec failed: {e}")))?;
+            .map_err(|e| format_docker_error("create_exec", &endpoint, &e))?;
 
         let exec_id = exec.id.clone();
-        let started = self
-            .docker
+        let started = docker
             .start_exec(&exec_id, None::<StartExecOptions>)
             .await
-            .map_err(|e| CoreError::Sandbox(format!("start PTY exec failed: {e}")))?;
+            .map_err(|e| format_docker_error("start_exec", &endpoint, &e))?;
 
-        let _ = self
-            .docker
+        let _ = docker
             .resize_exec(
                 &exec_id,
                 ResizeExecOptions {
@@ -850,7 +1378,7 @@ else:
 
         let (in_tx, mut in_rx) = mpsc::channel::<PtyInput>(64);
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
-        let docker_resize = self.docker.clone();
+        let docker_resize = docker.clone();
         let exec_id_resize = exec_id.clone();
 
         tokio::spawn(async move {
@@ -898,6 +1426,3 @@ else:
         })
     }
 }
-
-#[allow(dead_code)]
-fn _keep_value_import(_: Value) {}

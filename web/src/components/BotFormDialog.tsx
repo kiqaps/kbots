@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import { api, type BotResponse, extractErrorMessage } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,6 +20,7 @@ interface BotFormDialogProps {
   editingBot?: BotResponse | null;
   emulatorMode?: boolean;
   onSaved?: (bot: BotResponse) => void;
+  onOpenSystemSettings?: () => void;
 }
 
 export function BotFormDialog({
@@ -27,6 +29,7 @@ export function BotFormDialog({
   editingBot,
   emulatorMode,
   onSaved,
+  onOpenSystemSettings,
 }: BotFormDialogProps) {
   const qc = useQueryClient();
   const [name, setName] = useState("");
@@ -47,6 +50,15 @@ export function BotFormDialog({
     queryFn: async () => {
       const { data } = await api.GET("/api/system/harnesses");
       return data ?? [];
+    },
+  });
+
+  const sandboxesQuery = useQuery({
+    queryKey: ["system", "sandboxes"],
+    enabled: open,
+    queryFn: async () => {
+      const { data } = await api.GET("/api/system/sandboxes");
+      return data ?? null;
     },
   });
 
@@ -241,7 +253,7 @@ export function BotFormDialog({
               />
             </div>
           </div>
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-sandbox">
               Sandbox Provider
             </label>
@@ -251,8 +263,123 @@ export function BotFormDialog({
               onChange={(e) => setSandboxProvider(e.target.value)}
             >
               <option value="emulator_cua">Emulator Cua (local, no Docker)</option>
-              <option value="docker_cua">Docker Cua (ghcr.io/trycua/linux:24.04)</option>
+              <option value="docker_cua">
+                {sandboxesQuery.data
+                  ? !sandboxesQuery.data.docker_available
+                    ? "Docker Cua (Docker unavailable)"
+                    : !sandboxesQuery.data.cua_image_present
+                      ? "Docker Cua (ghcr.io/trycua/linux:24.04 — image not pulled)"
+                      : "Docker Cua (ghcr.io/trycua/linux:24.04) ✓"
+                  : "Docker Cua (ghcr.io/trycua/linux:24.04)"}
+              </option>
             </Select>
+            {sandboxProvider === "docker_cua" && sandboxesQuery.data ? (
+              !sandboxesQuery.data.docker_available ? (
+                <div
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs space-y-2"
+                  data-testid="sandbox-readiness-warning"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <p className="font-medium text-amber-900 dark:text-amber-200">
+                        Docker daemon is not reachable
+                      </p>
+                      <p className="text-muted-foreground break-words">
+                        {sandboxesQuery.data.message ??
+                          "Start Docker, check socket permissions or DOCKER_HOST, or switch to Emulator Cua."}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 text-xs"
+                      data-testid="switch-emulator-sandbox-btn"
+                      onClick={() => setSandboxProvider("emulator_cua")}
+                    >
+                      Use Emulator Cua
+                    </Button>
+                    {onOpenSystemSettings ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        data-testid="sandbox-warning-system-settings-btn"
+                        onClick={() => {
+                          onOpenChange(false);
+                          onOpenSystemSettings();
+                        }}
+                      >
+                        System Settings
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : !sandboxesQuery.data.cua_image_present ? (
+                <div
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs space-y-2"
+                  data-testid="sandbox-readiness-warning"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <p className="font-medium text-amber-900 dark:text-amber-200">
+                        Cua sandbox image is not pulled yet
+                      </p>
+                      <p className="text-muted-foreground break-words">
+                        {sandboxesQuery.data.message ??
+                          "Pull ghcr.io/trycua/linux:24.04 before chatting, or switch to Emulator Cua."}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 text-xs"
+                      data-testid="switch-emulator-sandbox-btn"
+                      onClick={() => setSandboxProvider("emulator_cua")}
+                    >
+                      Use Emulator Cua
+                    </Button>
+                    {onOpenSystemSettings ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        data-testid="sandbox-warning-system-settings-btn"
+                        onClick={() => {
+                          onOpenChange(false);
+                          onOpenSystemSettings();
+                        }}
+                      >
+                        System Settings
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+                <p
+                  className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400"
+                  data-testid="sandbox-readiness-ready"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    Docker
+                    {sandboxesQuery.data.docker_version
+                      ? ` v${sandboxesQuery.data.docker_version}`
+                      : ""}{" "}
+                    and Cua image ready
+                  </span>
+                </p>
+              )
+            ) : null}
           </div>
 
           {(integrationsQuery.data?.length ?? 0) > 0 ? (

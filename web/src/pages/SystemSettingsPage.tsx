@@ -152,9 +152,17 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
             <div className="rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-sm font-medium">
-                  Docker Cua {sandboxesQuery.data?.docker_version ? `(v${sandboxesQuery.data.docker_version})` : ""}
+                  Docker Cua{" "}
+                  {sandboxesQuery.data?.docker_version
+                    ? `(v${sandboxesQuery.data.docker_version})`
+                    : ""}
                 </p>
-                <p className="text-xs text-muted-foreground break-all">
+                {sandboxesQuery.data?.docker_endpoint ? (
+                  <p className="text-[11px] font-mono text-muted-foreground break-all">
+                    Endpoint: {sandboxesQuery.data.docker_endpoint}
+                  </p>
+                ) : null}
+                <p className="text-xs text-muted-foreground break-words">
                   {sandboxesQuery.data?.message ?? "Checking Docker daemon..."}
                 </p>
               </div>

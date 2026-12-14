@@ -415,7 +415,13 @@ function FilesView({ botId }: { botId: string }) {
   );
 }
 
-export function ComputerPanel({ botId }: { botId: string }) {
+export function ComputerPanel({
+  botId,
+  onOpenSystemSettings,
+}: {
+  botId: string;
+  onOpenSystemSettings?: () => void;
+}) {
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
 
@@ -499,6 +505,26 @@ export function ComputerPanel({ botId }: { botId: string }) {
           </Button>
         </div>
       </div>
+
+      {st?.state === "error" && st.error_message ? (
+        <div
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive space-y-1.5 break-words"
+          data-testid="sandbox-error-banner"
+        >
+          <p className="font-medium">{st.error_message}</p>
+          {onOpenSystemSettings ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-6 px-2 text-[11px]"
+              onClick={onOpenSystemSettings}
+            >
+              Open System Settings
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
       <Tabs defaultValue="screen">
         <TabsList className="w-full grid grid-cols-3">

@@ -562,6 +562,7 @@ export function WorkspaceShell({
                   bot={activeBot}
                   thread={activeThread}
                   onCreateThread={handleCreateThread}
+                  onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
                 />
               </div>
 
@@ -607,7 +608,10 @@ export function WorkspaceShell({
                   </div>
                   <div className="flex-1 min-h-0 overflow-hidden">
                     {rightTab === "computer" ? (
-                      <ComputerPanel botId={activeBot.id} />
+                      <ComputerPanel
+                        botId={activeBot.id}
+                        onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+                      />
                     ) : rightTab === "routines" ? (
                       <RoutinesPanel
                         botId={activeBot.id}
@@ -666,9 +670,13 @@ export function WorkspaceShell({
               bot={activeBot}
               thread={activeThread}
               onCreateThread={handleCreateThread}
+              onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
             />
           ) : mobileTab === "computer" ? (
-            <ComputerPanel botId={activeBot.id} />
+            <ComputerPanel
+              botId={activeBot.id}
+              onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+            />
           ) : (
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <div className="border-b px-3 py-1.5 flex items-center gap-2 shrink-0 bg-muted/20">
@@ -820,6 +828,7 @@ export function WorkspaceShell({
         onOpenChange={setBotDialogOpen}
         editingBot={editingBot}
         emulatorMode={emulatorMode}
+        onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
         onSaved={(saved) => {
           void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
           setMobileTab("chat");
