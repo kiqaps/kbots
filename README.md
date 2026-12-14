@@ -19,7 +19,7 @@ Toolchains are managed via [`mise`](https://mise.jdx.dev/) (see `mise.toml`):
 mise install
 ```
 
-- **For real Bot Computers**: Docker daemon + `docker pull ghcr.io/trycua/linux:24.04`
+- **For real Bot Computers**: Docker daemon (`ghcr.io/trycua/linux:24.04` is pulled automatically on first sandbox start, or can be pre-pulled in System Settings).
 - **For BYOS host agents**: install and authenticate any ACP-compatible CLI (`claude`, `codex`, `opencode`, `gemini`) on the host.
 - **For zero-dependency local development / CI**: no Docker or API keys needed when running with `--emulator-mode`.
 

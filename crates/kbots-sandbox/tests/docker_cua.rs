@@ -7,7 +7,8 @@ use kbots_core::{DesktopInput, PtyInput, SandboxProvider, SandboxSpec, new_id};
 use kbots_emulators::StreamableHttpMcpClient;
 use kbots_sandbox::{
     DockerCuaProvider, DockerDiscoveryEnv, DockerEndpoint, EmulatorCuaProvider,
-    build_cua_container_config, discover_docker_endpoint, validate_workspace_relative_path,
+    build_cua_container_config, default_pinned_cua_image, discover_docker_endpoint,
+    parse_image_pull_ref, validate_workspace_relative_path,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -612,8 +613,10 @@ async fn docker_cua_ensure_running_does_not_swallow_create_volume_or_inspect_err
     );
     srv_b.abort();
 
-    // Case C: inspect_container returns 404 -> proceeds to create_container -> 404 image not found returns pull guidance
+    // Case C: inspect_container returns 404 -> image missing -> auto-pull fails with stream error -> clear error
     let vol_c = volume_ok;
+    let pull_calls_c = Arc::new(AtomicUsize::new(0));
+    let pull_calls_c_ref = pull_calls_c.clone();
     let (url_c, srv_c) = spawn_mock_docker_http(move |method, path| {
         if path.ends_with("/_ping") {
             (200, "OK".to_string())
@@ -623,10 +626,14 @@ async fn docker_cua_ensure_running_does_not_swallow_create_volume_or_inspect_err
             (404, json!({ "message": "No such container" }).to_string())
         } else if method == "GET" && path.contains("/images/") {
             (404, json!({ "message": "No such image" }).to_string())
-        } else if method == "POST" && path.contains("/containers/create") {
+        } else if method == "POST" && path.contains("/images/create") {
+            pull_calls_c_ref.fetch_add(1, Ordering::SeqCst);
             (
-                404,
-                json!({ "message": "No such image: ghcr.io/trycua/linux:24.04" }).to_string(),
+                200,
+                format!(
+                    "{}\n",
+                    json!({ "error": "pull access denied for ghcr.io/trycua/linux" })
+                ),
             )
         } else {
             (404, json!({ "message": "not found" }).to_string())
@@ -644,7 +651,382 @@ async fn docker_cua_ensure_running_does_not_swallow_create_volume_or_inspect_err
         .await
         .unwrap_err()
         .to_string();
-    assert!(err_c.contains("docker pull"), "{err_c}");
-    assert!(err_c.contains("ghcr.io/trycua/linux:24.04"), "{err_c}");
+    assert_eq!(pull_calls_c.load(Ordering::SeqCst), 1);
+    assert!(err_c.contains("Failed to pull Docker image"), "{err_c}");
+    assert!(err_c.contains("pull access denied"), "{err_c}");
+    assert!(err_c.contains("emulator_cua"), "{err_c}");
     srv_c.abort();
+}
+
+#[test]
+fn parse_image_pull_ref_handles_tags_digests_ports_and_bare_names() {
+    assert_eq!(
+        parse_image_pull_ref("ghcr.io/trycua/linux:24.04"),
+        ("ghcr.io/trycua/linux".to_string(), "24.04".to_string())
+    );
+    assert_eq!(
+        parse_image_pull_ref(
+            "ghcr.io/trycua/linux:24.04@sha256:0415f7d2b6d02ae2a11faa0592d0ac5a9d67b03582e605f0b3fed1de4f809311"
+        ),
+        (
+            "ghcr.io/trycua/linux".to_string(),
+            "sha256:0415f7d2b6d02ae2a11faa0592d0ac5a9d67b03582e605f0b3fed1de4f809311".to_string()
+        )
+    );
+    assert_eq!(
+        parse_image_pull_ref("ghcr.io/trycua/linux@sha256:deadbeef"),
+        (
+            "ghcr.io/trycua/linux".to_string(),
+            "sha256:deadbeef".to_string()
+        )
+    );
+    assert_eq!(
+        parse_image_pull_ref("localhost:5000/trycua/linux"),
+        (
+            "localhost:5000/trycua/linux".to_string(),
+            "latest".to_string()
+        )
+    );
+    assert_eq!(
+        parse_image_pull_ref("localhost:5000/trycua/linux:24.04"),
+        (
+            "localhost:5000/trycua/linux".to_string(),
+            "24.04".to_string()
+        )
+    );
+    assert_eq!(
+        parse_image_pull_ref("localhost:5000/trycua/linux:24.04@sha256:abc123"),
+        (
+            "localhost:5000/trycua/linux".to_string(),
+            "sha256:abc123".to_string()
+        )
+    );
+    assert_eq!(
+        parse_image_pull_ref("ubuntu"),
+        ("ubuntu".to_string(), "latest".to_string())
+    );
+    assert_eq!(
+        parse_image_pull_ref("ubuntu:24.04"),
+        ("ubuntu".to_string(), "24.04".to_string())
+    );
+}
+
+#[tokio::test]
+async fn docker_cua_auto_pulls_missing_image_and_skips_when_already_present() {
+    let volume_ok = json!({
+        "Name": "kbots-vol-bot-err",
+        "Driver": "local",
+        "Mountpoint": "/var/lib/docker/volumes/kbots-vol-bot-err/_data",
+        "Labels": {},
+        "Scope": "local",
+        "Options": {}
+    })
+    .to_string();
+
+    // 1. Image missing locally -> pulls image via POST /images/create -> proceeds to POST /containers/create
+    let pull_calls = Arc::new(AtomicUsize::new(0));
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let pull_calls_ref = pull_calls.clone();
+    let create_calls_ref = create_calls.clone();
+    let vol_1 = volume_ok.clone();
+    let (url_1, srv_1) = spawn_mock_docker_http(move |method, path| {
+        if path.ends_with("/_ping") {
+            (200, "OK".to_string())
+        } else if method == "POST" && path.contains("/volumes/create") {
+            (201, vol_1.clone())
+        } else if method == "GET" && path.contains("/containers/") {
+            (404, json!({ "message": "No such container" }).to_string())
+        } else if method == "GET" && path.contains("/images/") {
+            (404, json!({ "message": "No such image" }).to_string())
+        } else if method == "POST" && path.contains("/images/create") {
+            pull_calls_ref.fetch_add(1, Ordering::SeqCst);
+            let stream_body = format!(
+                "{}\n{}\n{}\n",
+                json!({ "status": "Downloading", "id": "layer1", "progressDetail": { "current": 50, "total": 100 } }),
+                json!({ "status": "Pull complete", "id": "layer1" }),
+                json!({ "status": "Status: Downloaded newer image" }),
+            );
+            (200, stream_body)
+        } else if method == "POST" && path.contains("/containers/create") {
+            create_calls_ref.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                pull_calls_ref.load(Ordering::SeqCst) >= 1,
+                "image must be pulled before create_container is called"
+            );
+            (
+                500,
+                json!({ "message": "sentinel_reached_create_after_pull" }).to_string(),
+            )
+        } else {
+            (404, json!({ "message": "not found" }).to_string())
+        }
+    })
+    .await;
+
+    let provider_1 = DockerCuaProvider::connect_endpoint(DockerEndpoint::Http {
+        url: url_1,
+        source: "DOCKER_HOST".to_string(),
+    })
+    .unwrap();
+    let err_1 = provider_1
+        .ensure_running(&sample_spec())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_1.contains("sentinel_reached_create_after_pull"),
+        "{err_1}"
+    );
+    assert_eq!(pull_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+    srv_1.abort();
+
+    // 2. Image already present locally -> skips POST /images/create and goes straight to create_container
+    let pull_calls_2 = Arc::new(AtomicUsize::new(0));
+    let create_calls_2 = Arc::new(AtomicUsize::new(0));
+    let pull_calls_2_ref = pull_calls_2.clone();
+    let create_calls_2_ref = create_calls_2.clone();
+    let vol_2 = volume_ok;
+    let (url_2, srv_2) = spawn_mock_docker_http(move |method, path| {
+        if path.ends_with("/_ping") {
+            (200, "OK".to_string())
+        } else if method == "POST" && path.contains("/volumes/create") {
+            (201, vol_2.clone())
+        } else if method == "GET" && path.contains("/containers/") {
+            (404, json!({ "message": "No such container" }).to_string())
+        } else if method == "GET" && path.contains("/images/") {
+            (200, json!({ "Id": "sha256:existing" }).to_string())
+        } else if method == "POST" && path.contains("/images/create") {
+            pull_calls_2_ref.fetch_add(1, Ordering::SeqCst);
+            (500, json!({ "message": "should not pull" }).to_string())
+        } else if method == "POST" && path.contains("/containers/create") {
+            create_calls_2_ref.fetch_add(1, Ordering::SeqCst);
+            (
+                500,
+                json!({ "message": "sentinel_reached_create_without_pull" }).to_string(),
+            )
+        } else {
+            (404, json!({ "message": "not found" }).to_string())
+        }
+    })
+    .await;
+
+    let provider_2 = DockerCuaProvider::connect_endpoint(DockerEndpoint::Http {
+        url: url_2,
+        source: "DOCKER_HOST".to_string(),
+    })
+    .unwrap();
+    let err_2 = provider_2
+        .ensure_running(&sample_spec())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_2.contains("sentinel_reached_create_without_pull"),
+        "{err_2}"
+    );
+    assert_eq!(pull_calls_2.load(Ordering::SeqCst), 0);
+    assert_eq!(create_calls_2.load(Ordering::SeqCst), 1);
+    srv_2.abort();
+}
+
+#[tokio::test]
+async fn docker_cua_auto_pull_falls_back_to_tag_when_pinned_manifest_missing() {
+    let volume_ok = json!({
+        "Name": "kbots-vol-bot-err",
+        "Driver": "local",
+        "Mountpoint": "/var/lib/docker/volumes/kbots-vol-bot-err/_data",
+        "Labels": {},
+        "Scope": "local",
+        "Options": {}
+    })
+    .to_string();
+
+    let pinned_pull_calls = Arc::new(AtomicUsize::new(0));
+    let tag_pull_calls = Arc::new(AtomicUsize::new(0));
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let pinned_ref = pinned_pull_calls.clone();
+    let tag_ref = tag_pull_calls.clone();
+    let create_ref = create_calls.clone();
+
+    let (url, srv) = spawn_mock_docker_http(move |method, path| {
+        if path.ends_with("/_ping") {
+            (200, "OK".to_string())
+        } else if method == "POST" && path.contains("/volumes/create") {
+            (201, volume_ok.clone())
+        } else if method == "GET" && path.contains("/containers/") {
+            (404, json!({ "message": "No such container" }).to_string())
+        } else if method == "GET" && path.contains("/images/") {
+            (404, json!({ "message": "No such image" }).to_string())
+        } else if method == "POST" && path.contains("/images/create") {
+            if path.contains("sha256") {
+                pinned_ref.fetch_add(1, Ordering::SeqCst);
+                (404, json!({ "message": "manifest unknown" }).to_string())
+            } else {
+                tag_ref.fetch_add(1, Ordering::SeqCst);
+                assert!(path.contains("tag=24.04"), "unexpected pull query: {path}");
+                (
+                    200,
+                    format!(
+                        "{}\n",
+                        json!({ "status": "Status: Downloaded newer image for ghcr.io/trycua/linux:24.04" })
+                    ),
+                )
+            }
+        } else if method == "POST" && path.contains("/containers/create") {
+            create_ref.fetch_add(1, Ordering::SeqCst);
+            (
+                500,
+                json!({ "message": "sentinel_create_after_fallback_pull" }).to_string(),
+            )
+        } else {
+            (404, json!({ "message": "not found" }).to_string())
+        }
+    })
+    .await;
+
+    let provider = DockerCuaProvider::connect_endpoint(DockerEndpoint::Http {
+        url,
+        source: "DOCKER_HOST".to_string(),
+    })
+    .unwrap();
+    let err = provider
+        .ensure_running(&sample_spec())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("sentinel_create_after_fallback_pull"), "{err}");
+    assert_eq!(pinned_pull_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tag_pull_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn docker_cua_trigger_default_image_pull_deduplicates_and_reports_progress() {
+    use std::sync::atomic::AtomicBool;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pull_calls = Arc::new(AtomicUsize::new(0));
+    let image_ready = Arc::new(AtomicBool::new(false));
+    let pull_calls_ref = pull_calls.clone();
+    let image_ready_ref = image_ready.clone();
+
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let pull_calls = pull_calls_ref.clone();
+            let image_ready = image_ready_ref.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+
+                if method == "POST" && path.contains("/images/create") {
+                    pull_calls.fetch_add(1, Ordering::SeqCst);
+                    let chunk1 = format!(
+                        "{}\n",
+                        json!({
+                            "status": "Downloading",
+                            "id": "layer-a",
+                            "progressDetail": { "current": 50, "total": 100 }
+                        })
+                    );
+                    let chunk2 = format!(
+                        "{}\n{}\n",
+                        json!({ "status": "Pull complete", "id": "layer-a" }),
+                        json!({ "status": "Status: Downloaded newer image" }),
+                    );
+                    let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let c1 = format!("{:x}\r\n{}\r\n", chunk1.len(), chunk1);
+                    let _ = stream.write_all(c1.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    image_ready.store(true, Ordering::SeqCst);
+                    let c2 = format!("{:x}\r\n{}\r\n0\r\n\r\n", chunk2.len(), chunk2);
+                    let _ = stream.write_all(c2.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+
+                let (status, body) = if path.ends_with("/_ping") {
+                    (200, "OK".to_string())
+                } else if path.ends_with("/version") {
+                    (200, json!({ "Version": "27.4.0" }).to_string())
+                } else if method == "GET" && path.contains("/images/") {
+                    if image_ready.load(Ordering::SeqCst) {
+                        (200, json!({ "Id": default_pinned_cua_image() }).to_string())
+                    } else {
+                        (404, json!({ "message": "No such image" }).to_string())
+                    }
+                } else {
+                    (404, json!({ "message": "not found" }).to_string())
+                };
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let env = DockerDiscoveryEnv {
+        docker_host: Some(format!("http://127.0.0.1:{}", addr.port())),
+        ..Default::default()
+    };
+
+    // Initial probe: image missing, auto-pull messaging shown
+    let probe_before = DockerCuaProvider::probe_system_with_env(&env).await;
+    assert!(probe_before.docker_available);
+    assert!(!probe_before.cua_image_present);
+    assert!(!probe_before.pull_in_progress);
+    assert!(
+        probe_before
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("pulled automatically"),
+        "{:?}",
+        probe_before.message
+    );
+
+    // Trigger twice concurrently -> single-flight deduplication ensures only 1 Docker pull request
+    let (p1, p2) = tokio::join!(
+        DockerCuaProvider::trigger_default_image_pull_with_env(&env),
+        DockerCuaProvider::trigger_default_image_pull_with_env(&env)
+    );
+    let p1 = p1.unwrap();
+    let p2 = p2.unwrap();
+    assert!(p1.pull_in_progress || p1.cua_image_present);
+    assert!(p2.pull_in_progress || p2.cua_image_present);
+
+    // Wait for pull completion and verify probe flips to ready
+    let mut final_probe = p1;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        final_probe = DockerCuaProvider::probe_system_with_env(&env).await;
+        if final_probe.cua_image_present && !final_probe.pull_in_progress {
+            break;
+        }
+    }
+    assert!(final_probe.cua_image_present, "{final_probe:?}");
+    assert!(!final_probe.pull_in_progress, "{final_probe:?}");
+    assert_eq!(pull_calls.load(Ordering::SeqCst), 1);
+
+    srv.abort();
 }

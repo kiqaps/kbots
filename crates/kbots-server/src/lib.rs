@@ -365,6 +365,7 @@ pub struct HealthResponse {
         api::system_harnesses,
         api::probe_system_harness,
         api::system_sandboxes,
+        api::pull_system_sandbox_image,
         computer::get_sandbox,
         computer::start_sandbox,
         computer::stop_sandbox,
@@ -620,6 +621,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api::probe_system_harness),
         )
         .route("/api/system/sandboxes", get(api::system_sandboxes))
+        .route(
+            "/api/system/sandboxes/pull",
+            post(api::pull_system_sandbox_image),
+        )
         // Bot Computer Proxy APIs
         .route("/api/bots/{id}/sandbox", get(computer::get_sandbox))
         .route(

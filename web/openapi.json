@@ -1744,6 +1744,29 @@
         }
       }
     },
+    "/api/system/sandboxes/pull": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "pull_system_sandbox_image",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxSystemProbe"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/threads/{id}": {
       "get": {
         "tags": [
@@ -3488,6 +3511,29 @@
             "type": "boolean"
           },
           "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pull_in_progress": {
+            "type": "boolean"
+          },
+          "pull_progress_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "pull_status": {
             "type": [
               "string",
               "null"

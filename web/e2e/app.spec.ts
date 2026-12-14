@@ -283,9 +283,29 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
     emulator_available: true,
     message:
       "Cannot connect to Docker daemon at unix:///var/run/docker.sock (default Docker socket): Permission denied (os error 13). Check socket permissions or switch to 'emulator_cua'.",
+    pull_in_progress: false,
+    pull_status: null as string | null,
+    pull_progress_pct: null as number | null,
+    pull_error: null as string | null,
   };
 
   await page.route("**/api/system/sandboxes", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(probePayload),
+    });
+  });
+
+  await page.route("**/api/system/sandboxes/pull", async (route) => {
+    probePayload = {
+      ...probePayload,
+      pull_in_progress: true,
+      pull_status: "Downloading layer-1 (42%)",
+      pull_progress_pct: 42,
+      pull_error: null,
+      message: "Pulling Cua image (ghcr.io/trycua/linux:24.04): Downloading layer-1 (42%)",
+    };
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -319,7 +339,7 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
   // Close dialog
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 
-  // 2. Docker ready, Cua image not pulled -> warning shown + System Settings link works
+  // 2. Docker ready, Cua image not pulled -> auto-pull notice + Pull Image Now action + System Settings link
   probePayload = {
     docker_available: true,
     docker_version: "27.4.0",
@@ -327,7 +347,12 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
     cua_image_present: false,
     default_image: "ghcr.io/trycua/linux:24.04",
     emulator_available: true,
-    message: "Docker daemon ready (unix:///var/run/docker.sock); pull ghcr.io/trycua/linux:24.04 to launch real sandboxes",
+    message:
+      "Docker daemon ready (unix:///var/run/docker.sock); ghcr.io/trycua/linux:24.04 will be pulled automatically on first sandbox start",
+    pull_in_progress: false,
+    pull_status: null,
+    pull_progress_pct: null,
+    pull_error: null,
   };
 
   await page.reload();
@@ -335,9 +360,14 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
   await page.selectOption("#bot-sandbox", "docker_cua");
 
   await expect(warning).toBeVisible();
-  await expect(warning).toContainText("Cua sandbox image is not pulled yet");
+  await expect(warning).toContainText("Cua sandbox image will be pulled automatically");
   await expect(warning).toContainText("ghcr.io/trycua/linux:24.04");
   await assertNoHorizontalOverflow(page);
+
+  // Trigger optional Pull Image Now action -> shows live pulling progress
+  await page.getByTestId("pull-cua-image-btn").click();
+  await expect(warning).toContainText("Pulling Cua sandbox image...");
+  await expect(warning).toContainText("42% complete");
 
   await page.getByTestId("sandbox-warning-system-settings-btn").click();
   await expect(page.getByRole("banner").getByText("System Settings")).toBeVisible();
@@ -351,6 +381,10 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
     default_image: "ghcr.io/trycua/linux:24.04",
     emulator_available: true,
     message: "Docker daemon (unix:///var/run/docker.sock) and Cua image ready",
+    pull_in_progress: false,
+    pull_status: null,
+    pull_progress_pct: null,
+    pull_error: null,
   };
 
   await page.goto("/");
