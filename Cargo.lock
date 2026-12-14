@@ -1550,14 +1550,17 @@ name = "kbots-integrations"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "hex",
  "hmac",
  "kbots-core",
  "kbots-db",
+ "kbots-emulators",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tracing",
 ]

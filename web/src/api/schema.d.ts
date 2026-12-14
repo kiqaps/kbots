@@ -148,6 +148,22 @@ export interface paths {
         patch: operations["update_bot"];
         trace?: never;
     };
+    "/api/bots/{id}/integrations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_bot_integrations"];
+        put: operations["set_bot_integrations"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/bots/{id}/memories": {
         parameters: {
             query?: never;
@@ -404,6 +420,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/integrations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_integrations"];
+        put?: never;
+        post: operations["create_integration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/integrations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_integration"];
+        options?: never;
+        head?: never;
+        patch: operations["update_integration"];
+        trace?: never;
+    };
+    "/api/integrations/{id}/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_integration_subscriptions"];
+        put?: never;
+        post: operations["create_integration_subscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/integrations/{id}/subscriptions/{sub_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["delete_integration_subscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/integrations/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_integration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notifications": {
         parameters: {
             query?: never;
@@ -492,6 +588,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["list_routine_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/emulators": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["system_emulators"];
         put?: never;
         post?: never;
         delete?: never;
@@ -702,6 +814,13 @@ export interface components {
             sandbox_provider?: string | null;
             system_prompt?: string;
         };
+        CreateIntegrationRequest: {
+            config?: unknown;
+            enabled?: boolean | null;
+            kind: string;
+            name: string;
+            secrets?: unknown;
+        };
         CreateRoutineRequest: {
             cron_expr?: string | null;
             enabled?: boolean | null;
@@ -718,6 +837,12 @@ export interface components {
             routine: components["schemas"]["RoutineResponse"];
             /** @description Displayed once when creating a `webhook` routine. */
             webhook_secret?: string | null;
+        };
+        CreateSubscriptionRequest: {
+            enabled?: boolean | null;
+            event_type: string;
+            filter?: unknown;
+            routine_id: string;
         };
         CreateThreadRequest: {
             title?: string | null;
@@ -762,6 +887,17 @@ export interface components {
             /** @enum {string} */
             type: "press_key";
         };
+        EmulatorEndpointsResponse: {
+            enabled: boolean;
+            github_api_url?: string | null;
+            github_token?: string | null;
+            github_ui_url?: string | null;
+            github_webhook_secret?: string | null;
+            slack_api_url?: string | null;
+            slack_signing_secret?: string | null;
+            slack_token?: string | null;
+            slack_ui_url?: string | null;
+        };
         ErrorBody: {
             error: string;
         };
@@ -796,6 +932,22 @@ export interface components {
         };
         /** @enum {string} */
         IntegrationKind: "mcp_http" | "mcp_stdio" | "slack" | "github";
+        IntegrationResponse: {
+            config: unknown;
+            created_at: string;
+            enabled: boolean;
+            has_secrets: boolean;
+            id: string;
+            kind: string;
+            name: string;
+            updated_at: string;
+            workspace_id: string;
+        };
+        IntegrationTestResult: {
+            message?: string | null;
+            ok: boolean;
+            tools: string[];
+        };
         LoginRequest: {
             email: string;
             password: string;
@@ -835,6 +987,18 @@ export interface components {
         };
         RotateSecretResponse: {
             webhook_secret: string;
+        };
+        RoutineEventSubscriptionRow: {
+            created_at: string;
+            /** Format: int64 */
+            enabled: number;
+            event_type: string;
+            filter_json: string;
+            id: string;
+            integration_id: string;
+            routine_id: string;
+            updated_at: string;
+            workspace_id: string;
         };
         RoutineResponse: {
             bot_id: string;
@@ -915,6 +1079,9 @@ export interface components {
             seq: number;
             thread_id: string;
         };
+        SetBotIntegrationsRequest: {
+            integration_ids: string[];
+        };
         SetupRequest: {
             display_name: string;
             email: string;
@@ -944,6 +1111,12 @@ export interface components {
             sandbox_provider?: string | null;
             status?: string | null;
             system_prompt?: string | null;
+        };
+        UpdateIntegrationRequest: {
+            config?: unknown;
+            enabled?: boolean | null;
+            name?: string | null;
+            secrets?: unknown;
         };
         UpdateRoutineRequest: {
             cron_expr?: string | null;
@@ -1295,6 +1468,54 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_bot_integrations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationResponse"][];
+                };
+            };
+        };
+    };
+    set_bot_integrations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetBotIntegrationsRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationResponse"][];
+                };
             };
         };
     };
@@ -1800,6 +2021,228 @@ export interface operations {
             };
         };
     };
+    list_integrations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationResponse"][];
+                };
+            };
+        };
+    };
+    create_integration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateIntegrationRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_integration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Integration ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_integration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Integration ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateIntegrationRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_integration_subscriptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Integration ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineEventSubscriptionRow"][];
+                };
+            };
+        };
+    };
+    create_integration_subscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Integration ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSubscriptionRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineEventSubscriptionRow"];
+                };
+            };
+        };
+    };
+    delete_integration_subscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Integration ID */
+                id: string;
+                /** @description Subscription ID */
+                sub_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    test_integration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Integration ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IntegrationTestResult"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_notifications: {
         parameters: {
             query?: never;
@@ -1995,6 +2438,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RoutineRunRow"][];
+                };
+            };
+        };
+    };
+    system_emulators: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmulatorEndpointsResponse"];
                 };
             };
         };

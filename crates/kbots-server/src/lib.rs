@@ -3,6 +3,7 @@ pub mod auth;
 pub mod chat;
 pub mod computer;
 pub mod error;
+pub mod integrations;
 pub mod routines;
 
 use std::collections::BTreeMap;
@@ -21,6 +22,8 @@ use kbots_core::{
     SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, repos};
+use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
+use kbots_integrations::IntegrationRegistry;
 use kbots_routines::{
     InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token,
 };
@@ -84,7 +87,9 @@ impl ServerConfig {
 }
 
 struct SandboxTurnHook {
+    db: DbPool,
     sandboxes: Arc<SandboxManager>,
+    integrations: Arc<IntegrationRegistry>,
     cipher: SecretCipher,
     internal_base_url: Arc<RwLock<Option<String>>>,
 }
@@ -112,15 +117,21 @@ impl TurnContextHook for SandboxTurnHook {
             headers: cua_headers,
         });
 
-        // 2. Internal kbots /mcp/internal with short-lived scoped turn bearer token
-        if let Some(base_url) = self.internal_base_url.read().await.clone() {
-            let token = mint_internal_mcp_token(
+        let base_url_opt = self.internal_base_url.read().await.clone();
+        let turn_token = if base_url_opt.is_some() {
+            Some(mint_internal_mcp_token(
                 &self.cipher,
                 workspace_id,
                 &bot.id,
                 thread_id,
                 Duration::from_secs(60 * 15),
-            )?;
+            )?)
+        } else {
+            None
+        };
+
+        // 2. Internal kbots /mcp/internal
+        if let (Some(base_url), Some(token)) = (&base_url_opt, &turn_token) {
             let mut kbots_headers = BTreeMap::new();
             kbots_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
             servers.push(McpServerConfig::Http {
@@ -128,6 +139,38 @@ impl TurnContextHook for SandboxTurnHook {
                 url: format!("{base_url}/mcp/internal"),
                 headers: kbots_headers,
             });
+        }
+
+        // 3. Enabled bot-attached integrations (mcp_http, mcp_stdio, slack, github)
+        if let Ok(attached) = repos::list_bot_integrations(&self.db, workspace_id, &bot.id).await {
+            for row in attached {
+                let cfg: serde_json::Value = serde_json::from_str(&row.config_json)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let secrets = match &row.encrypted_secrets_blob {
+                    Some(blob) => self
+                        .cipher
+                        .decrypt_json(blob)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    None => serde_json::json!({}),
+                };
+                if row.kind == "slack" || row.kind == "github" {
+                    if let (Some(base_url), Some(token)) = (&base_url_opt, &turn_token) {
+                        let mut hdrs = BTreeMap::new();
+                        hdrs.insert("Authorization".to_string(), format!("Bearer {token}"));
+                        servers.push(McpServerConfig::Http {
+                            name: row.kind.clone(),
+                            url: format!("{base_url}/mcp/integrations/{}", row.id),
+                            headers: hdrs,
+                        });
+                    }
+                } else if let Ok(provider) = self.integrations.provider_for(&row.kind)
+                    && let Ok(Some(mcp_cfg)) = provider
+                        .build_mcp_config(&row.id, &row.name, &cfg, &secrets)
+                        .await
+                {
+                    servers.push(mcp_cfg);
+                }
+            }
         }
 
         Ok((servers, Some(Box::new(lease))))
@@ -139,10 +182,13 @@ pub struct AppState {
     pub db: DbPool,
     pub cipher: SecretCipher,
     pub sandboxes: Arc<SandboxManager>,
+    pub integrations: Arc<IntegrationRegistry>,
     pub turns: Arc<TurnCoordinator>,
     pub scheduler: Arc<RoutineScheduler>,
     pub internal_mcp: Arc<InternalMcpState>,
     pub internal_base_url: Arc<RwLock<Option<String>>>,
+    pub emulator_cluster_info: Arc<RwLock<Option<EmulatorClusterInfo>>>,
+    pub auto_dispatch_webhooks: bool,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
@@ -172,11 +218,15 @@ impl AppState {
             sb_mgr.register_provider(Arc::new(docker_provider));
         }
         let sandboxes = Arc::new(sb_mgr);
+        let integrations = Arc::new(IntegrationRegistry::new());
         let internal_base_url = Arc::new(RwLock::new(None));
+        let emulator_cluster_info = Arc::new(RwLock::new(None));
 
         let resolver = Arc::new(RegistryHarnessResolver::new(emulator_mode));
         let hook = Arc::new(SandboxTurnHook {
+            db: db.clone(),
             sandboxes: sandboxes.clone(),
+            integrations: integrations.clone(),
             cipher: cipher.clone(),
             internal_base_url: internal_base_url.clone(),
         });
@@ -200,10 +250,13 @@ impl AppState {
             db,
             cipher,
             sandboxes,
+            integrations,
             turns,
             scheduler,
             internal_mcp,
             internal_base_url,
+            emulator_cluster_info,
+            auto_dispatch_webhooks: true,
             dev_no_auth,
             emulator_mode,
             web_dir,
@@ -287,6 +340,17 @@ pub struct HealthResponse {
         routines::list_routine_runs,
         routines::rotate_routine_secret,
         routines::inbound_routine_webhook,
+        integrations::list_integrations,
+        integrations::create_integration,
+        integrations::update_integration,
+        integrations::delete_integration,
+        integrations::test_integration,
+        integrations::list_bot_integrations,
+        integrations::set_bot_integrations,
+        integrations::list_integration_subscriptions,
+        integrations::create_integration_subscription,
+        integrations::delete_integration_subscription,
+        integrations::system_emulators,
     ),
     components(schemas(
         HealthResponse,
@@ -322,6 +386,14 @@ pub struct HealthResponse {
         routines::CreateRoutineResponse,
         routines::UpdateRoutineRequest,
         routines::RotateSecretResponse,
+        integrations::IntegrationResponse,
+        integrations::CreateIntegrationRequest,
+        integrations::UpdateIntegrationRequest,
+        integrations::SetBotIntegrationsRequest,
+        integrations::CreateSubscriptionRequest,
+        integrations::EmulatorEndpointsResponse,
+        kbots_db::RoutineEventSubscriptionRow,
+        kbots_core::IntegrationTestResult,
         kbots_core::HarnessKind,
         kbots_core::HarnessAvailability,
         kbots_core::SandboxKind,
@@ -537,6 +609,46 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/webhooks/routines/{id}",
             post(routines::inbound_routine_webhook),
         )
+        // Integrations, Bindings, Subscriptions & Inbound Connector Webhooks
+        .route(
+            "/api/integrations",
+            get(integrations::list_integrations).post(integrations::create_integration),
+        )
+        .route(
+            "/api/integrations/{id}",
+            axum::routing::patch(integrations::update_integration)
+                .delete(integrations::delete_integration),
+        )
+        .route(
+            "/api/integrations/{id}/test",
+            post(integrations::test_integration),
+        )
+        .route(
+            "/api/bots/{id}/integrations",
+            get(integrations::list_bot_integrations).put(integrations::set_bot_integrations),
+        )
+        .route(
+            "/api/integrations/{id}/subscriptions",
+            get(integrations::list_integration_subscriptions)
+                .post(integrations::create_integration_subscription),
+        )
+        .route(
+            "/api/integrations/{id}/subscriptions/{sub_id}",
+            delete(integrations::delete_integration_subscription),
+        )
+        .route(
+            "/mcp/integrations/{id}",
+            post(integrations::handle_integration_mcp),
+        )
+        .route(
+            "/api/webhooks/integrations/slack/{id}",
+            post(integrations::inbound_slack_webhook),
+        )
+        .route(
+            "/api/webhooks/integrations/github/{id}",
+            post(integrations::inbound_github_webhook),
+        )
+        .route("/api/system/emulators", get(integrations::system_emulators))
         .fallback(spa_fallback)
         .with_state(state)
         .merge(internal_mcp_router)
@@ -573,6 +685,26 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     ));
     let _sweeper = state.sandboxes.spawn_idle_sweeper();
     let _scheduler_task = state.scheduler.spawn_daemon();
+    let _emu_cluster = if cfg.emulator_mode {
+        match EmulatorCluster::spawn().await {
+            Ok(cluster) => {
+                let info = cluster.info();
+                tracing::info!(
+                    slack = %info.slack_ui_url,
+                    github = %info.github_ui_url,
+                    "embedded local Slack & GitHub emulators started"
+                );
+                *state.emulator_cluster_info.write().await = Some(info);
+                Some(cluster)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to auto-start emulator cluster");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;

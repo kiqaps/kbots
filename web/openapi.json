@@ -364,6 +364,82 @@
         }
       }
     },
+    "/api/bots/{id}/integrations": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "list_bot_integrations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IntegrationResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "set_bot_integrations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetBotIntegrationsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IntegrationResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/bots/{id}/memories": {
       "get": {
         "tags": [
@@ -1045,6 +1121,278 @@
         }
       }
     },
+    "/api/integrations": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "list_integrations",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IntegrationResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "create_integration",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIntegrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/integrations/{id}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "delete_integration",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Integration ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "update_integration",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Integration ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateIntegrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/integrations/{id}/subscriptions": {
+      "get": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "list_integration_subscriptions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Integration ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoutineEventSubscriptionRow"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "create_integration_subscription",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Integration ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSubscriptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineEventSubscriptionRow"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/integrations/{id}/subscriptions/{sub_id}": {
+      "delete": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "delete_integration_subscription",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Integration ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sub_id",
+            "in": "path",
+            "description": "Subscription ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/integrations/{id}/test": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "operationId": "test_integration",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Integration ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationTestResult"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/notifications": {
       "get": {
         "tags": [
@@ -1292,6 +1640,26 @@
                   "items": {
                     "$ref": "#/components/schemas/RoutineRunRow"
                   }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/system/emulators": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "system_emulators",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmulatorEndpointsResponse"
                 }
               }
             }
@@ -1953,6 +2321,29 @@
           }
         }
       },
+      "CreateIntegrationRequest": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "config": {},
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secrets": {}
+        }
+      },
       "CreateRoutineRequest": {
         "type": "object",
         "required": [
@@ -2024,6 +2415,28 @@
               "null"
             ],
             "description": "Displayed once when creating a `webhook` routine."
+          }
+        }
+      },
+      "CreateSubscriptionRequest": {
+        "type": "object",
+        "required": [
+          "routine_id",
+          "event_type"
+        ],
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "filter": {},
+          "routine_id": {
+            "type": "string"
           }
         }
       },
@@ -2192,6 +2605,65 @@
           }
         ]
       },
+      "EmulatorEndpointsResponse": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "github_api_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "github_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "github_ui_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "github_webhook_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slack_api_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slack_signing_secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slack_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slack_ui_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "required": [
@@ -2327,6 +2799,71 @@
           "slack",
           "github"
         ]
+      },
+      "IntegrationResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "kind",
+          "name",
+          "config",
+          "has_secrets",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "config": {},
+          "created_at": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_secrets": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "IntegrationTestResult": {
+        "type": "object",
+        "required": [
+          "ok",
+          "tools"
+        ],
+        "properties": {
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       },
       "LoginRequest": {
         "type": "object",
@@ -2493,6 +3030,50 @@
         ],
         "properties": {
           "webhook_secret": {
+            "type": "string"
+          }
+        }
+      },
+      "RoutineEventSubscriptionRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "integration_id",
+          "routine_id",
+          "event_type",
+          "filter_json",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "filter_json": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "integration_id": {
+            "type": "string"
+          },
+          "routine_id": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "workspace_id": {
             "type": "string"
           }
         }
@@ -2839,6 +3420,20 @@
           }
         }
       },
+      "SetBotIntegrationsRequest": {
+        "type": "object",
+        "required": [
+          "integration_ids"
+        ],
+        "properties": {
+          "integration_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "SetupRequest": {
         "type": "object",
         "required": [
@@ -2968,6 +3563,25 @@
               "null"
             ]
           }
+        }
+      },
+      "UpdateIntegrationRequest": {
+        "type": "object",
+        "properties": {
+          "config": {},
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secrets": {}
         }
       },
       "UpdateRoutineRequest": {
