@@ -21,9 +21,12 @@ use kbots_core::{
     SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, repos};
-use kbots_routines::RoutineScheduler;
+use kbots_routines::{
+    InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token,
+};
 use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
@@ -82,6 +85,8 @@ impl ServerConfig {
 
 struct SandboxTurnHook {
     sandboxes: Arc<SandboxManager>,
+    cipher: SecretCipher,
+    internal_base_url: Arc<RwLock<Option<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -90,20 +95,42 @@ impl TurnContextHook for SandboxTurnHook {
         &self,
         workspace_id: &str,
         bot: &BotRow,
-        _thread_id: &str,
+        thread_id: &str,
     ) -> CoreResult<(Vec<McpServerConfig>, Option<Box<dyn Send + Sync>>)> {
         let (handle, lease) = self.sandboxes.acquire_lease(workspace_id, &bot.id).await?;
-        let mut headers = BTreeMap::new();
-        headers.insert(
+        let mut servers = Vec::new();
+
+        // 1. Cua Sandbox /mcp
+        let mut cua_headers = BTreeMap::new();
+        cua_headers.insert(
             "Authorization".to_string(),
             format!("Bearer {}", handle.cua_env_token),
         );
-        let cua_mcp = McpServerConfig::Http {
+        servers.push(McpServerConfig::Http {
             name: "cua".to_string(),
             url: handle.mcp_url,
-            headers,
-        };
-        Ok((vec![cua_mcp], Some(Box::new(lease))))
+            headers: cua_headers,
+        });
+
+        // 2. Internal kbots /mcp/internal with short-lived scoped turn bearer token
+        if let Some(base_url) = self.internal_base_url.read().await.clone() {
+            let token = mint_internal_mcp_token(
+                &self.cipher,
+                workspace_id,
+                &bot.id,
+                thread_id,
+                Duration::from_secs(60 * 15),
+            )?;
+            let mut kbots_headers = BTreeMap::new();
+            kbots_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            servers.push(McpServerConfig::Http {
+                name: "kbots".to_string(),
+                url: format!("{base_url}/mcp/internal"),
+                headers: kbots_headers,
+            });
+        }
+
+        Ok((servers, Some(Box::new(lease))))
     }
 }
 
@@ -114,6 +141,8 @@ pub struct AppState {
     pub sandboxes: Arc<SandboxManager>,
     pub turns: Arc<TurnCoordinator>,
     pub scheduler: Arc<RoutineScheduler>,
+    pub internal_mcp: Arc<InternalMcpState>,
+    pub internal_base_url: Arc<RwLock<Option<String>>>,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
@@ -143,10 +172,13 @@ impl AppState {
             sb_mgr.register_provider(Arc::new(docker_provider));
         }
         let sandboxes = Arc::new(sb_mgr);
+        let internal_base_url = Arc::new(RwLock::new(None));
 
         let resolver = Arc::new(RegistryHarnessResolver::new(emulator_mode));
         let hook = Arc::new(SandboxTurnHook {
             sandboxes: sandboxes.clone(),
+            cipher: cipher.clone(),
+            internal_base_url: internal_base_url.clone(),
         });
         let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, Some(hook)));
         let routine_exec = Arc::new(routines::ServerRoutineExecutor {
@@ -154,16 +186,32 @@ impl AppState {
             turns: turns.clone(),
         });
         let scheduler = Arc::new(RoutineScheduler::new(db.clone(), routine_exec));
+
+        let turns_for_notif = turns.clone();
+        let internal_mcp = Arc::new(InternalMcpState::new(
+            db.clone(),
+            cipher.clone(),
+            sandboxes.clone(),
+            scheduler.clone(),
+            Arc::new(move |notif| turns_for_notif.broadcast_notification(notif)),
+        ));
+
         Self {
             db,
             cipher,
             sandboxes,
             turns,
             scheduler,
+            internal_mcp,
+            internal_base_url,
             dev_no_auth,
             emulator_mode,
             web_dir,
         }
+    }
+
+    pub async fn set_internal_base_url(&self, base_url: String) {
+        *self.internal_base_url.write().await = Some(base_url);
     }
 }
 
@@ -364,6 +412,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .allow_methods(Any)
         .allow_headers(Any);
 
+    let internal_mcp_router = Router::new()
+        .route("/mcp/internal", post(handle_internal_mcp))
+        .with_state(state.internal_mcp.clone());
+
     Router::new()
         .route("/api/health", get(health))
         .route("/api/openapi.json", get(serve_openapi))
@@ -487,6 +539,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .fallback(spa_fallback)
         .with_state(state)
+        .merge(internal_mcp_router)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
 }
@@ -521,8 +574,12 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let _sweeper = state.sandboxes.spawn_idle_sweeper();
     let _scheduler_task = state.scheduler.spawn_daemon();
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    state
+        .set_internal_base_url(format!("http://127.0.0.1:{}", local_addr.port()))
+        .await;
     tracing::info!(
         %addr,
         dev_no_auth = cfg.dev_no_auth,
