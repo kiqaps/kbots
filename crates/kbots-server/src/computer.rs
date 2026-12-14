@@ -196,6 +196,10 @@ async fn handle_screen_stream(
     workspace_id: String,
     bot_id: String,
 ) {
+    let shutdown = state.shutdown.clone();
+    if shutdown.is_cancelled() {
+        return;
+    }
     let Ok((handle, _lease)) = state.sandboxes.acquire_lease(&workspace_id, &bot_id).await else {
         return;
     };
@@ -209,6 +213,11 @@ async fn handle_screen_stream(
 
     loop {
         tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
+            }
             _ = tick.tick() => {
                 if let Ok(png) = provider.screenshot(&handle).await
                     && png != last_frame
@@ -283,6 +292,10 @@ async fn handle_terminal_ws(
     cols: u16,
     rows: u16,
 ) {
+    let shutdown = state.shutdown.clone();
+    if shutdown.is_cancelled() {
+        return;
+    }
     let Ok((mut pty, _lease)) = state
         .sandboxes
         .open_pty(&workspace_id, &bot_id, cols, rows)
@@ -293,15 +306,36 @@ async fn handle_terminal_ws(
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    let out_task = tokio::spawn(async move {
-        while let Some(chunk) = pty.rx.recv().await {
-            if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
-                break;
+    let shutdown_out = shutdown.clone();
+    let mut out_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_out.cancelled() => {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                chunk = pty.rx.recv() => match chunk {
+                    Some(chunk) => {
+                        if ws_tx.send(Message::Binary(chunk.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
             }
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            incoming = ws_rx.next() => match incoming {
+                Some(Ok(msg)) => msg,
+                _ => break,
+            }
+        };
         match msg {
             Message::Text(text) => {
                 if let Ok(ctrl) = serde_json::from_str::<TerminalControlMsg>(&text) {
@@ -329,7 +363,12 @@ async fn handle_terminal_ws(
     }
 
     let _ = pty.tx.send(PtyInput::Close).await;
-    out_task.abort();
+    if tokio::time::timeout(Duration::from_millis(200), &mut out_task)
+        .await
+        .is_err()
+    {
+        out_task.abort();
+    }
 }
 
 // ---------- File Explorer ----------
