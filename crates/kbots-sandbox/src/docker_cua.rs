@@ -253,7 +253,7 @@ pub fn discover_docker_endpoint(env: &DockerDiscoveryEnv) -> Result<DockerEndpoi
     }
 
     Err(CoreError::Sandbox(format!(
-        "No Docker daemon socket found (checked {}). Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), set DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required).",
+        "No Docker daemon socket found (checked {}). Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), set DOCKER_HOST, disable Bot Computer ('none'), or switch this bot's sandbox provider to 'emulator_cua' (no Docker required).",
         checked.join(", ")
     )))
 }
@@ -410,12 +410,12 @@ fn format_transport_error(
     let lower = detail.to_ascii_lowercase();
     if io_kind == Some(ErrorKind::PermissionDenied) || lower.contains("permission denied") {
         format!(
-            "Cannot connect to Docker daemon at {uri} ({source}): {detail}. Check socket permissions or add your user to the 'docker' group (then log out and back in), use rootless Docker, set DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+            "Cannot connect to Docker daemon at {uri} ({source}): {detail}. Check socket permissions or add your user to the 'docker' group (then log out and back in), use rootless Docker, set DOCKER_HOST, disable Bot Computer ('none'), or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
         )
     } else if io_kind == Some(ErrorKind::ConnectionRefused) || lower.contains("connection refused")
     {
         format!(
-            "Cannot connect to Docker daemon at {uri} ({source}): {detail}. Start the Docker daemon (e.g. `sudo systemctl start docker`, Docker Desktop, or Colima), verify DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
+            "Cannot connect to Docker daemon at {uri} ({source}): {detail}. Start the Docker daemon (e.g. `sudo systemctl start docker`, Docker Desktop, or Colima), verify DOCKER_HOST, disable Bot Computer ('none'), or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
         )
     } else if io_kind == Some(ErrorKind::NotFound) || lower.contains("no such file or directory") {
         format!(

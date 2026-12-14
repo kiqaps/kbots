@@ -253,7 +253,7 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
 
           <div className="space-y-2">
             <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-              Sandbox Providers
+              Bot Computer Sandbox (Optional)
             </p>
             <div className="rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
@@ -270,6 +270,9 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
                 ) : null}
                 <p className="text-xs text-muted-foreground break-words">
                   {sandboxesQuery.data?.message ?? "Checking Docker daemon..."}
+                </p>
+                <p className="text-[11px] text-muted-foreground mt-1">
+                  Optional: bots still work for chat, memory, routines, and integrations without Docker.
                 </p>
               </div>
               <div className="flex items-center gap-2">

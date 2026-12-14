@@ -185,7 +185,12 @@ pub async fn screen_stream_ws(
     Path(bot_id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
-    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let bot = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    if !state.sandboxes.is_kind_enabled(&bot.sandbox_provider) {
+        return Err(ApiError::bad_request(
+            "Bot Computer is disabled for this bot. Enable a Computer provider in Bot Settings first.",
+        ));
+    }
     let ws_id = auth.workspace_id.clone();
     Ok(ws.on_upgrade(move |socket| handle_screen_stream(socket, state, ws_id, bot_id)))
 }
@@ -268,7 +273,12 @@ pub async fn terminal_ws(
     Query(q): Query<TerminalQuery>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
-    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let bot = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    if !state.sandboxes.is_kind_enabled(&bot.sandbox_provider) {
+        return Err(ApiError::bad_request(
+            "Bot Computer is disabled for this bot. Enable a Computer provider in Bot Settings first.",
+        ));
+    }
     let ws_id = auth.workspace_id.clone();
     let cols = q.cols.unwrap_or(100);
     let rows = q.rows.unwrap_or(30);

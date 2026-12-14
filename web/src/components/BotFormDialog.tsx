@@ -48,6 +48,10 @@ import {
   parseArgsString,
 } from "@/lib/acpConfig";
 
+const DEFAULT_PROMPT_WITH_COMPUTER =
+  "You are a capable autonomous assistant with a dedicated Linux Computer.";
+const DEFAULT_PROMPT_WITHOUT_COMPUTER = "You are a capable autonomous assistant.";
+
 interface BotFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -72,7 +76,7 @@ export function BotFormDialog({
   const [harnessType, setHarnessType] = useState(emulatorMode ? "emulator" : "acp");
   const [harnessModel, setHarnessModel] = useState("");
   const [sandboxProvider, setSandboxProvider] = useState(
-    emulatorMode ? "emulator_cua" : "docker_cua",
+    emulatorMode ? "emulator_cua" : "none",
   );
   const [selectedIntIds, setSelectedIntIds] = useState<string[]>([]);
 
@@ -145,6 +149,11 @@ export function BotFormDialog({
       if (!editingBot && emulatorMode && !userTouchedDefaultsRef.current) {
         setHarnessType("emulator");
         setSandboxProvider("emulator_cua");
+        setSystemPrompt((prev) =>
+          prev === DEFAULT_PROMPT_WITHOUT_COMPUTER || prev === ""
+            ? DEFAULT_PROMPT_WITH_COMPUTER
+            : prev,
+        );
       }
       return;
     }
@@ -175,10 +184,12 @@ export function BotFormDialog({
     } else {
       setName("");
       setDescription("");
-      setSystemPrompt("You are a capable autonomous assistant with a dedicated Linux Computer.");
+      setSystemPrompt(
+        emulatorMode ? DEFAULT_PROMPT_WITH_COMPUTER : DEFAULT_PROMPT_WITHOUT_COMPUTER,
+      );
       setHarnessType(emulatorMode ? "emulator" : "acp");
       setHarnessModel("");
-      setSandboxProvider(emulatorMode ? "emulator_cua" : "docker_cua");
+      setSandboxProvider(emulatorMode ? "emulator_cua" : "none");
       setSelectedIntIds([]);
       setAcpPreset("omp");
       setAcpCommand("omp");
@@ -239,6 +250,22 @@ export function BotFormDialog({
   function removeEnvRow(id: string) {
     setAcpEnvRows((prev) => prev.filter((row) => row.id !== id));
     clearProbe();
+  }
+
+  function handleSandboxProviderChange(next: string) {
+    userTouchedDefaultsRef.current = true;
+    setSandboxProvider(next);
+    if (!editingBot) {
+      setSystemPrompt((prev) => {
+        if (next === "none" && prev === DEFAULT_PROMPT_WITH_COMPUTER) {
+          return DEFAULT_PROMPT_WITHOUT_COMPUTER;
+        }
+        if (next !== "none" && prev === DEFAULT_PROMPT_WITHOUT_COMPUTER) {
+          return DEFAULT_PROMPT_WITH_COMPUTER;
+        }
+        return prev;
+      });
+    }
   }
 
   function toggleInt(id: string) {
@@ -374,7 +401,7 @@ export function BotFormDialog({
         <DialogHeader>
           <DialogTitle>{editingBot ? `Edit ${editingBot.name}` : "Create New Bot"}</DialogTitle>
           <DialogDescription>
-            Configure persona, BYOS ACP harness, sandbox Computer, and attached integrations.
+            Configure persona, BYOS ACP harness, optional sandbox Computer, and attached integrations.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3" data-testid="bot-form">
@@ -844,16 +871,14 @@ export function BotFormDialog({
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-sandbox">
-              Sandbox Provider
+              Bot Computer (Optional)
             </label>
             <Select
               id="bot-sandbox"
               value={sandboxProvider}
-              onChange={(e) => {
-                userTouchedDefaultsRef.current = true;
-                setSandboxProvider(e.target.value);
-              }}
+              onChange={(e) => handleSandboxProviderChange(e.target.value)}
             >
+              <option value="none">None (No Computer — chat, memory, routines &amp; integrations)</option>
               <option value="emulator_cua">Emulator Cua (local, no Docker)</option>
               <option value="docker_cua">
                 {sandboxesQuery.data
@@ -865,6 +890,15 @@ export function BotFormDialog({
                   : "Docker Cua (ghcr.io/trycua/linux:24.04)"}
               </option>
             </Select>
+            {sandboxProvider === "none" ? (
+              <p
+                className="text-xs text-muted-foreground"
+                data-testid="sandbox-disabled-info"
+              >
+                Computer is optional. This bot can chat, use memory, run routines, and call
+                integrations without Docker.
+              </p>
+            ) : null}
             {sandboxProvider === "docker_cua" && sandboxesQuery.data ? (
               !sandboxesQuery.data.docker_available ? (
                 <div
@@ -879,7 +913,11 @@ export function BotFormDialog({
                       </p>
                       <p className="text-muted-foreground break-words">
                         {sandboxesQuery.data.message ??
-                          "Start Docker, check socket permissions or DOCKER_HOST, or switch to Emulator Cua."}
+                          "Start Docker, check socket permissions or DOCKER_HOST, disable Bot Computer, or switch to Emulator Cua."}
+                      </p>
+                      <p className="text-muted-foreground">
+                        Chat, memory, routines, and integrations will still work even while the
+                        Computer is unavailable.
                       </p>
                     </div>
                   </div>
@@ -889,8 +927,18 @@ export function BotFormDialog({
                       size="sm"
                       variant="secondary"
                       className="h-7 text-xs"
+                      data-testid="disable-computer-sandbox-btn"
+                      onClick={() => handleSandboxProviderChange("none")}
+                    >
+                      Disable Computer
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 text-xs"
                       data-testid="switch-emulator-sandbox-btn"
-                      onClick={() => setSandboxProvider("emulator_cua")}
+                      onClick={() => handleSandboxProviderChange("emulator_cua")}
                     >
                       Use Emulator Cua
                     </Button>
@@ -924,7 +972,11 @@ export function BotFormDialog({
                       </p>
                       <p className="text-muted-foreground break-words">
                         {sandboxesQuery.data.message ??
-                          "Pull ghcr.io/trycua/linux:24.04 before chatting, or switch to Emulator Cua."}
+                          "Pull ghcr.io/trycua/linux:24.04 before using Computer, disable Bot Computer, or switch to Emulator Cua."}
+                      </p>
+                      <p className="text-muted-foreground">
+                        Chat, memory, routines, and integrations will still work even while the
+                        Computer is unavailable.
                       </p>
                     </div>
                   </div>
@@ -934,8 +986,18 @@ export function BotFormDialog({
                       size="sm"
                       variant="secondary"
                       className="h-7 text-xs"
+                      data-testid="disable-computer-sandbox-btn"
+                      onClick={() => handleSandboxProviderChange("none")}
+                    >
+                      Disable Computer
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 text-xs"
                       data-testid="switch-emulator-sandbox-btn"
-                      onClick={() => setSandboxProvider("emulator_cua")}
+                      onClick={() => handleSandboxProviderChange("emulator_cua")}
                     >
                       Use Emulator Cua
                     </Button>
