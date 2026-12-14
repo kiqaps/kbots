@@ -231,6 +231,10 @@ pub async fn delete_bot(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     state.turns.cancel_bot_turns(&id).await;
+    let _ = state
+        .sandboxes
+        .destroy_bot_sandbox(&auth.workspace_id, &id)
+        .await;
     repos::delete_bot(&state.db, &auth.workspace_id, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

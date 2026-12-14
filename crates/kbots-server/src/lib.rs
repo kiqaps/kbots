@@ -3,23 +3,29 @@ pub mod auth;
 pub mod chat;
 pub mod error;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use kbots_core::{ACP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, SecretCipher};
-use kbots_db::{DbPool, repos};
+use kbots_core::{
+    ACP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpServerConfig, Result as CoreResult, SandboxKind,
+    SecretCipher,
+};
+use kbots_db::{BotRow, DbPool, repos};
+use kbots_sandbox::{EmulatorCuaProvider, SandboxManager};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
 
-use crate::chat::{RegistryHarnessResolver, TurnCoordinator};
+use crate::chat::{RegistryHarnessResolver, TurnContextHook, TurnCoordinator};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -71,10 +77,38 @@ impl ServerConfig {
     }
 }
 
+struct SandboxTurnHook {
+    sandboxes: Arc<SandboxManager>,
+}
+
+#[async_trait::async_trait]
+impl TurnContextHook for SandboxTurnHook {
+    async fn prepare_turn(
+        &self,
+        workspace_id: &str,
+        bot: &BotRow,
+        _thread_id: &str,
+    ) -> CoreResult<(Vec<McpServerConfig>, Option<Box<dyn Send + Sync>>)> {
+        let (handle, lease) = self.sandboxes.acquire_lease(workspace_id, &bot.id).await?;
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            format!("Bearer {}", handle.cua_env_token),
+        );
+        let cua_mcp = McpServerConfig::Http {
+            name: "cua".to_string(),
+            url: handle.mcp_url,
+            headers,
+        };
+        Ok((vec![cua_mcp], Some(Box::new(lease))))
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: DbPool,
     pub cipher: SecretCipher,
+    pub sandboxes: Arc<SandboxManager>,
     pub turns: Arc<TurnCoordinator>,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
@@ -89,11 +123,29 @@ impl AppState {
         emulator_mode: bool,
         web_dir: Option<PathBuf>,
     ) -> Self {
+        let default_sb_kind = if emulator_mode {
+            SandboxKind::EmulatorCua
+        } else {
+            SandboxKind::DockerCua
+        };
+        let mut sb_mgr = SandboxManager::new(
+            db.clone(),
+            cipher.clone(),
+            default_sb_kind,
+            Duration::from_secs(30 * 60),
+        );
+        sb_mgr.register_provider(Arc::new(EmulatorCuaProvider::default()));
+        let sandboxes = Arc::new(sb_mgr);
+
         let resolver = Arc::new(RegistryHarnessResolver::new(emulator_mode));
-        let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, None));
+        let hook = Arc::new(SandboxTurnHook {
+            sandboxes: sandboxes.clone(),
+        });
+        let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, Some(hook)));
         Self {
             db,
             cipher,
+            sandboxes,
             turns,
             dev_no_auth,
             emulator_mode,
