@@ -15,6 +15,7 @@ import {
   Users,
 } from "lucide-react";
 import { api, type AuthStatusResponse, extractErrorMessage } from "@/api/client";
+import { SystemLogsPanel } from "@/components/SystemLogsPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -365,6 +366,9 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
           </div>
         </CardContent>
       </Card>
+
+      {/* Owner-Only Live Logs & Observability */}
+      {isOwner ? <SystemLogsPanel /> : null}
 
       {/* Owner-Only Workspace Users */}
       {isOwner ? (

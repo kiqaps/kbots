@@ -1724,6 +1724,306 @@
         }
       }
     },
+    "/api/system/logs": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "get_system_logs",
+        "parameters": [
+          {
+            "name": "level",
+            "in": "query",
+            "description": "Minimum severity level (`trace`, `debug`, `info`, `warn`, `error`)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "description": "Case-insensitive substring filter on tracing target (e.g. `kbots_harness`)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive search across message, target, fields, and spans",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "description": "Filter entries correlated to a specific HTTP `request_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "bot_id",
+            "in": "query",
+            "description": "Filter entries correlated to a specific `bot_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "description": "Filter entries correlated to a specific `thread_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "since_id",
+            "in": "query",
+            "description": "Only return entries with monotonic ID strictly greater than `since_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of entries to return (default 200, max 2000)",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent structured log entries and runtime stats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemLogsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required"
+          }
+        }
+      }
+    },
+    "/api/system/logs/config": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "get_system_logs_config",
+        "responses": {
+          "200": {
+            "description": "Current logging configuration and diagnostics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogStats"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Owner role required"
+          }
+        }
+      }
+    },
+    "/api/system/logs/filter": {
+      "put": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "update_system_logs_filter",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLogFilterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated live tracing EnvFilter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogStats"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid EnvFilter syntax"
+          },
+          "403": {
+            "description": "Owner role required"
+          }
+        }
+      }
+    },
+    "/api/system/logs/stream": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "stream_system_logs",
+        "parameters": [
+          {
+            "name": "level",
+            "in": "query",
+            "description": "Minimum severity level (`trace`, `debug`, `info`, `warn`, `error`)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "description": "Case-insensitive substring filter on tracing target (e.g. `kbots_harness`)",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive search across message, target, fields, and spans",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "request_id",
+            "in": "query",
+            "description": "Filter entries correlated to a specific HTTP `request_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "bot_id",
+            "in": "query",
+            "description": "Filter entries correlated to a specific `bot_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "description": "Filter entries correlated to a specific `thread_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "since_id",
+            "in": "query",
+            "description": "Only return entries with monotonic ID strictly greater than `since_id`",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of entries to return (default 200, max 2000)",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Real-time SSE stream of structured log entries"
+          },
+          "403": {
+            "description": "Owner role required"
+          }
+        }
+      }
+    },
     "/api/system/sandboxes": {
       "get": {
         "tags": [
@@ -2973,6 +3273,178 @@
           }
         }
       },
+      "LogEntry": {
+        "type": "object",
+        "description": "Structured log record stored in the in-memory ring buffer, streamed via SSE, and persisted to JSONL.",
+        "required": [
+          "id",
+          "timestamp",
+          "level",
+          "target",
+          "message"
+        ],
+        "properties": {
+          "fields": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "level": {
+            "type": "string"
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogSpanSummary"
+            }
+          },
+          "target": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "string"
+          }
+        }
+      },
+      "LogLevelCounts": {
+        "type": "object",
+        "description": "Counts of emitted log entries grouped by severity level.",
+        "required": [
+          "trace",
+          "debug",
+          "info",
+          "warn",
+          "error"
+        ],
+        "properties": {
+          "debug": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "error": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "info": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "trace": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "warn": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "LogSpanSummary": {
+        "type": "object",
+        "description": "Active tracing span context captured alongside a structured log entry.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "fields": {
+            "type": "object",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "LogStats": {
+        "type": "object",
+        "description": "Runtime observability and logging diagnostics snapshot.",
+        "required": [
+          "filter",
+          "format",
+          "total_events",
+          "buffered_events",
+          "buffer_capacity",
+          "dropped_file_events",
+          "levels",
+          "started_at",
+          "pid"
+        ],
+        "properties": {
+          "buffer_capacity": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "buffered_events": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dropped_file_events": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "filter": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "levels": {
+            "$ref": "#/components/schemas/LogLevelCounts"
+          },
+          "log_file_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "total_events": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "LoginRequest": {
         "type": "object",
         "required": [
@@ -3631,6 +4103,24 @@
           }
         }
       },
+      "SystemLogsResponse": {
+        "type": "object",
+        "required": [
+          "entries",
+          "stats"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogEntry"
+            }
+          },
+          "stats": {
+            "$ref": "#/components/schemas/LogStats"
+          }
+        }
+      },
       "ThreadRow": {
         "type": "object",
         "required": [
@@ -3756,6 +4246,18 @@
             ]
           },
           "secrets": {}
+        }
+      },
+      "UpdateLogFilterRequest": {
+        "type": "object",
+        "required": [
+          "filter"
+        ],
+        "properties": {
+          "filter": {
+            "type": "string",
+            "description": "Tracing `EnvFilter` directive string (e.g. `info,kbots_harness=trace`)"
+          }
         }
       },
       "UpdateRoutineRequest": {
