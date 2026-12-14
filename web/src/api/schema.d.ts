@@ -628,6 +628,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/harnesses/probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["probe_system_harness"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/sandboxes": {
         parameters: {
             query?: never;
@@ -910,14 +926,22 @@ export interface components {
             size: number;
         };
         HarnessAvailability: {
+            agent_name?: string | null;
             available: boolean;
             binary_path?: string | null;
+            default_args?: string[] | null;
+            default_command?: string | null;
+            display_name?: string | null;
+            docs_url?: string | null;
             kind: components["schemas"]["HarnessKind"];
             message?: string | null;
+            min_version?: string | null;
             name: string;
+            preset?: string | null;
             /** Format: int32 */
             protocol_version?: number | null;
             version?: string | null;
+            version_warning?: string | null;
         };
         /** @enum {string} */
         HarnessKind: "acp" | "emulator";
@@ -976,6 +1000,14 @@ export interface components {
             thread_id?: string | null;
             title: string;
             workspace_id: string;
+        };
+        ProbeHarnessRequest: {
+            args?: string[] | null;
+            command?: string | null;
+            env?: {
+                [key: string]: string;
+            };
+            preset?: string | null;
         };
         PublicUser: {
             created_at: string;
@@ -2478,6 +2510,35 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HarnessAvailability"][];
                 };
+            };
+        };
+    };
+    probe_system_harness: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeHarnessRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HarnessAvailability"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

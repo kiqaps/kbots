@@ -12,7 +12,7 @@ pub use error::{CoreError, Result};
 pub use harness::{
     AgentHarness, AgentStreamEvent, AgentTurnRequest, AgentTurnResult, ConversationHistoryItem,
     HarnessAvailability, HarnessKind, HarnessSessionRef, HostSecurityPolicy, McpServerConfig,
-    TokenUsage,
+    ProbeHarnessRequest, TokenUsage,
 };
 pub use id::{format_rfc3339, new_id, now_rfc3339, parse_rfc3339};
 pub use integration::{

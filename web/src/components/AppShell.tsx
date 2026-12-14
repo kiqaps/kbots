@@ -36,6 +36,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import { useTheme } from "@/hooks/useTheme";
+import { formatBotHarnessLabel } from "@/lib/acpConfig";
 import { IntegrationsPage } from "@/pages/IntegrationsPage";
 import { SystemSettingsPage } from "@/pages/SystemSettingsPage";
 
@@ -494,7 +495,7 @@ export function WorkspaceShell({
                   {activeBot.name}
                 </span>
                 <Badge variant="outline" className="hidden sm:inline-flex text-[10px]">
-                  {activeBot.harness_type}
+                  {formatBotHarnessLabel(activeBot)}
                 </Badge>
               </div>
             ) : (

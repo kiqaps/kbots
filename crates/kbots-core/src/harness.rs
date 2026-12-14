@@ -37,11 +37,39 @@ impl HarnessKind {
 pub struct HarnessAvailability {
     pub kind: HarnessKind,
     pub name: String,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub default_command: Option<String>,
+    #[serde(default)]
+    pub default_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub docs_url: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub version_warning: Option<String>,
     pub available: bool,
     pub binary_path: Option<String>,
     pub version: Option<String>,
     pub protocol_version: Option<u32>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ProbeHarnessRequest {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

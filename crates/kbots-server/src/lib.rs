@@ -288,7 +288,7 @@ pub struct HealthResponse {
 #[openapi(
     info(
         title = "kbots API",
-        version = "0.1.0",
+        version = "1.0.1",
         description = "Self-hosted multi-bot AI workspace API"
     ),
     paths(
@@ -324,6 +324,7 @@ pub struct HealthResponse {
         api::mark_notification_read,
         api::workspace_events,
         api::system_harnesses,
+        api::probe_system_harness,
         api::system_sandboxes,
         computer::get_sandbox,
         computer::start_sandbox,
@@ -402,6 +403,7 @@ pub struct HealthResponse {
         kbots_core::IntegrationTestResult,
         kbots_core::HarnessKind,
         kbots_core::HarnessAvailability,
+        kbots_core::ProbeHarnessRequest,
         kbots_core::SandboxKind,
         kbots_core::SandboxState,
         kbots_core::SandboxHealth,
@@ -574,6 +576,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(api::workspace_events))
         // System Probes
         .route("/api/system/harnesses", get(api::system_harnesses))
+        .route(
+            "/api/system/harnesses/probe",
+            post(api::probe_system_harness),
+        )
         .route("/api/system/sandboxes", get(api::system_sandboxes))
         // Bot Computer Proxy APIs
         .route("/api/bots/{id}/sandbox", get(computer::get_sandbox))

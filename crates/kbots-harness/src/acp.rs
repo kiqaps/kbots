@@ -9,10 +9,13 @@ use kbots_core::{
     new_id,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::presets::{
+    AcpPresetDescriptor, check_min_version, parse_semver_triple, resolve_acp_config,
+};
 use crate::sandbox_env::{
     default_scratch_root, find_binary_on_path, prepare_bot_scratch_dir, spawn_sandboxed_process,
     terminate_process_group,
@@ -21,6 +24,10 @@ use crate::sandbox_env::{
 #[derive(Debug, Clone)]
 pub struct AcpDriverConfig {
     pub name: String,
+    pub preset: Option<String>,
+    pub display_name: Option<String>,
+    pub docs_url: Option<String>,
+    pub min_version: Option<String>,
     pub command: String,
     pub args: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
@@ -31,8 +38,26 @@ impl AcpDriverConfig {
     pub fn new(name: impl Into<String>, command: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             name: name.into(),
+            preset: None,
+            display_name: None,
+            docs_url: None,
+            min_version: None,
             command: command.into(),
             args,
+            extra_env: BTreeMap::new(),
+            scratch_root: default_scratch_root(),
+        }
+    }
+
+    pub fn from_preset(desc: &AcpPresetDescriptor) -> Self {
+        Self {
+            name: desc.id.to_string(),
+            preset: Some(desc.id.to_string()),
+            display_name: Some(desc.display_name.to_string()),
+            docs_url: Some(desc.docs_url.to_string()),
+            min_version: desc.min_version.map(String::from),
+            command: desc.default_command.to_string(),
+            args: desc.default_args.iter().map(|s| (*s).to_string()).collect(),
             extra_env: BTreeMap::new(),
             scratch_root: default_scratch_root(),
         }
@@ -268,6 +293,74 @@ async fn forward_session_update(
     }
 }
 
+fn find_model_config_option_id(session_res: &Value) -> Option<String> {
+    let options = session_res.get("configOptions")?.as_array()?;
+    for opt in options {
+        let is_model_cat = opt.get("category").and_then(|v| v.as_str()) == Some("model");
+        let is_model_id = opt.get("id").and_then(|v| v.as_str()) == Some("model");
+        if (is_model_cat || is_model_id)
+            && let Some(id) = opt.get("id").and_then(|v| v.as_str())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+async fn probe_cli_version(
+    binary: &str,
+    scratch_dir: &std::path::Path,
+    extra_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let args = vec!["--version".to_string()];
+    let mut child = spawn_sandboxed_process(
+        binary,
+        &args,
+        scratch_dir,
+        extra_env,
+        &kbots_core::HostSecurityPolicy::SandboxOnly,
+    )
+    .ok()?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let output = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut out_buf = Vec::new();
+        if let Some(ref mut s) = stdout {
+            let _ = s.take(1024).read_to_end(&mut out_buf).await;
+        }
+        let mut err_buf = Vec::new();
+        if let Some(ref mut s) = stderr {
+            let _ = s.take(1024).read_to_end(&mut err_buf).await;
+        }
+        let _ = child.wait().await;
+        (out_buf, err_buf)
+    })
+    .await;
+
+    if output.is_err() {
+        terminate_process_group(&mut child).await;
+        return None;
+    }
+
+    let (out_buf, err_buf) = output.ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_buf),
+        String::from_utf8_lossy(&err_buf)
+    );
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((maj, min, patch)) = parse_semver_triple(trimmed) {
+            return Some(format!("{maj}.{min}.{patch}"));
+        }
+    }
+    None
+}
+
 #[async_trait]
 impl AgentHarness for AcpHarness {
     fn kind(&self) -> HarnessKind {
@@ -275,27 +368,74 @@ impl AgentHarness for AcpHarness {
     }
 
     async fn probe(&self) -> Result<HarnessAvailability> {
+        let display_label = self
+            .cfg
+            .display_name
+            .as_deref()
+            .unwrap_or(&self.cfg.name)
+            .to_string();
+        let default_command = Some(self.cfg.command.clone());
+        let default_args = Some(self.cfg.args.clone());
+
         let found = find_binary_on_path(&self.cfg.command);
         let Some(path) = found else {
+            let install_hint = self
+                .cfg
+                .docs_url
+                .as_deref()
+                .map(|url| format!(" — install from {url}"))
+                .unwrap_or_default();
             return Ok(HarnessAvailability {
                 kind: HarnessKind::Acp,
                 name: self.cfg.name.clone(),
+                preset: self.cfg.preset.clone(),
+                display_name: self.cfg.display_name.clone(),
+                default_command,
+                default_args,
+                docs_url: self.cfg.docs_url.clone(),
+                min_version: self.cfg.min_version.clone(),
+                version_warning: None,
                 available: false,
                 binary_path: None,
                 version: None,
                 protocol_version: None,
-                message: Some(format!("binary '{}' not found on PATH", self.cfg.command)),
+                agent_name: None,
+                message: Some(format!(
+                    "binary '{}' not found on PATH{install_hint}",
+                    self.cfg.command
+                )),
             });
         };
 
         let scratch_dir = prepare_bot_scratch_dir(&self.cfg.scratch_root, "_probe")?;
-        let mut child = spawn_sandboxed_process(
+        let mut child = match spawn_sandboxed_process(
             &path.to_string_lossy(),
             &self.cfg.args,
             &scratch_dir,
             &self.cfg.extra_env,
             &kbots_core::HostSecurityPolicy::SandboxOnly,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(HarnessAvailability {
+                    kind: HarnessKind::Acp,
+                    name: self.cfg.name.clone(),
+                    preset: self.cfg.preset.clone(),
+                    display_name: self.cfg.display_name.clone(),
+                    default_command,
+                    default_args,
+                    docs_url: self.cfg.docs_url.clone(),
+                    min_version: self.cfg.min_version.clone(),
+                    version_warning: None,
+                    available: false,
+                    binary_path: Some(path.display().to_string()),
+                    version: None,
+                    protocol_version: None,
+                    agent_name: None,
+                    message: Some(e.to_string()),
+                });
+            }
+        };
         let stdin = child
             .stdin
             .take()
@@ -304,6 +444,15 @@ impl AgentHarness for AcpHarness {
             .stdout
             .take()
             .ok_or_else(|| CoreError::Harness("missing stdout".to_string()))?;
+        let stderr = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(s) = stderr {
+                let _ = s.take(1024).read_to_end(&mut buf).await;
+            }
+            String::from_utf8_lossy(&buf).trim().to_string()
+        });
+
         let mut writer = BufWriter::new(stdin);
         let mut lines = BufReader::new(stdout).lines();
 
@@ -329,41 +478,140 @@ impl AgentHarness for AcpHarness {
         .await;
 
         terminate_process_group(&mut child).await;
+        let stderr_snippet = tokio::time::timeout(Duration::from_millis(200), stderr_task)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .filter(|s| !s.is_empty());
 
         match probe_res {
-            Ok(Ok(result)) => Ok(HarnessAvailability {
-                kind: HarnessKind::Acp,
-                name: self.cfg.name.clone(),
-                available: true,
-                binary_path: Some(path.display().to_string()),
-                version: result
+            Ok(Ok(result)) => {
+                let agent_name = result
+                    .pointer("/agentInfo/name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let mut version = result
                     .pointer("/agentInfo/version")
                     .and_then(|v| v.as_str())
-                    .map(String::from),
-                protocol_version: result
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
+                if version.is_none() && self.cfg.min_version.is_some() {
+                    version = probe_cli_version(
+                        &path.to_string_lossy(),
+                        &scratch_dir,
+                        &self.cfg.extra_env,
+                    )
+                    .await;
+                }
+                let protocol_version = result
                     .get("protocolVersion")
                     .and_then(|v| v.as_u64())
-                    .map(|v| v as u32),
-                message: Some("ACP v1 handshake succeeded".to_string()),
-            }),
-            Ok(Err(e)) => Ok(HarnessAvailability {
-                kind: HarnessKind::Acp,
-                name: self.cfg.name.clone(),
-                available: false,
-                binary_path: Some(path.display().to_string()),
-                version: None,
-                protocol_version: None,
-                message: Some(format!("ACP handshake failed: {e}")),
-            }),
-            Err(_) => Ok(HarnessAvailability {
-                kind: HarnessKind::Acp,
-                name: self.cfg.name.clone(),
-                available: false,
-                binary_path: Some(path.display().to_string()),
-                version: None,
-                protocol_version: None,
-                message: Some("ACP initialize handshake timed out".to_string()),
-            }),
+                    .map(|v| v as u32);
+                let version_warning = check_min_version(
+                    version.as_deref(),
+                    self.cfg.min_version.as_deref(),
+                    &display_label,
+                    self.cfg.docs_url.as_deref(),
+                );
+                let available = version_warning.is_none();
+                let message = if let Some(ref warn) = version_warning {
+                    Some(warn.clone())
+                } else {
+                    Some("ACP v1 handshake succeeded".to_string())
+                };
+                Ok(HarnessAvailability {
+                    kind: HarnessKind::Acp,
+                    name: self.cfg.name.clone(),
+                    preset: self.cfg.preset.clone(),
+                    display_name: self.cfg.display_name.clone(),
+                    default_command,
+                    default_args,
+                    docs_url: self.cfg.docs_url.clone(),
+                    min_version: self.cfg.min_version.clone(),
+                    version_warning,
+                    available,
+                    binary_path: Some(path.display().to_string()),
+                    version,
+                    protocol_version,
+                    agent_name,
+                    message,
+                })
+            }
+            Ok(Err(e)) => {
+                let cli_version = if self.cfg.min_version.is_some() {
+                    probe_cli_version(&path.to_string_lossy(), &scratch_dir, &self.cfg.extra_env)
+                        .await
+                } else {
+                    None
+                };
+                let version_warning = check_min_version(
+                    cli_version.as_deref(),
+                    self.cfg.min_version.as_deref(),
+                    &display_label,
+                    self.cfg.docs_url.as_deref(),
+                );
+                let mut detail = format!("ACP handshake failed: {e}");
+                if let Some(ref err_out) = stderr_snippet {
+                    let first_line = err_out.lines().next().unwrap_or(err_out);
+                    detail.push_str(&format!(" ({first_line})"));
+                }
+                let message = match &version_warning {
+                    Some(warn) => Some(format!("{warn} ({detail})")),
+                    None => Some(detail),
+                };
+                Ok(HarnessAvailability {
+                    kind: HarnessKind::Acp,
+                    name: self.cfg.name.clone(),
+                    preset: self.cfg.preset.clone(),
+                    display_name: self.cfg.display_name.clone(),
+                    default_command,
+                    default_args,
+                    docs_url: self.cfg.docs_url.clone(),
+                    min_version: self.cfg.min_version.clone(),
+                    version_warning,
+                    available: false,
+                    binary_path: Some(path.display().to_string()),
+                    version: cli_version,
+                    protocol_version: None,
+                    agent_name: None,
+                    message,
+                })
+            }
+            Err(_) => {
+                let cli_version = if self.cfg.min_version.is_some() {
+                    probe_cli_version(&path.to_string_lossy(), &scratch_dir, &self.cfg.extra_env)
+                        .await
+                } else {
+                    None
+                };
+                let version_warning = check_min_version(
+                    cli_version.as_deref(),
+                    self.cfg.min_version.as_deref(),
+                    &display_label,
+                    self.cfg.docs_url.as_deref(),
+                );
+                let message = match &version_warning {
+                    Some(warn) => Some(format!("{warn} (ACP initialize handshake timed out)")),
+                    None => Some("ACP initialize handshake timed out".to_string()),
+                };
+                Ok(HarnessAvailability {
+                    kind: HarnessKind::Acp,
+                    name: self.cfg.name.clone(),
+                    preset: self.cfg.preset.clone(),
+                    display_name: self.cfg.display_name.clone(),
+                    default_command,
+                    default_args,
+                    docs_url: self.cfg.docs_url.clone(),
+                    min_version: self.cfg.min_version.clone(),
+                    version_warning,
+                    available: false,
+                    binary_path: Some(path.display().to_string()),
+                    version: cli_version,
+                    protocol_version: None,
+                    agent_name: None,
+                    message,
+                })
+            }
         }
     }
 
@@ -373,39 +621,15 @@ impl AgentHarness for AcpHarness {
         tx: mpsc::Sender<AgentStreamEvent>,
         cancel: CancellationToken,
     ) -> Result<AgentTurnResult> {
-        // Resolve effective command/args/env (bot harness_config may override command/args/extra_env)
-        let cmd_str = req
-            .harness_config
-            .get("command")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.cfg.command)
-            .to_string();
-        let args: Vec<String> = req
-            .harness_config
-            .get("args")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| self.cfg.args.clone());
-        let mut extra_env = self.cfg.extra_env.clone();
-        if let Some(env_obj) = req.harness_config.get("env").and_then(|v| v.as_object()) {
-            for (k, v) in env_obj {
-                if let Some(vs) = v.as_str() {
-                    extra_env.insert(k.clone(), vs.to_string());
-                }
-            }
-        }
+        // Resolve effective command/args/env (supporting presets and per-bot overrides)
+        let resolved = resolve_acp_config(&self.cfg, &req.harness_config);
 
         let scratch_dir = prepare_bot_scratch_dir(&self.cfg.scratch_root, &req.bot_id)?;
         let mut child = spawn_sandboxed_process(
-            &cmd_str,
-            &args,
+            &resolved.command,
+            &resolved.args,
             &scratch_dir,
-            &extra_env,
+            &resolved.extra_env,
             &req.security_policy,
         )?;
 
@@ -482,6 +706,7 @@ impl AgentHarness for AcpHarness {
         // 2. Driver-scoped session/load OR fallback to session/new
         let mut resumed = false;
         let mut session_id: Option<String> = None;
+        let mut session_response = Value::Null;
 
         if supports_load
             && let Some(existing) = &req.existing_session
@@ -498,11 +723,11 @@ impl AgentHarness for AcpHarness {
                 }
             });
             if write_rpc(&mut writer, &load_req).await.is_ok()
-                && read_rpc_response(&mut lines, 2, None, &mut accumulated_text)
-                    .await
-                    .is_ok()
+                && let Ok(load_res) =
+                    read_rpc_response(&mut lines, 2, None, &mut accumulated_text).await
             {
                 session_id = Some(existing.session_id.clone());
+                session_response = load_res;
                 resumed = true;
             }
         }
@@ -531,6 +756,7 @@ impl AgentHarness for AcpHarness {
                         return Err(e);
                     }
                 };
+                session_response = new_res.clone();
                 new_res
                     .get("sessionId")
                     .and_then(|v| v.as_str())
@@ -540,6 +766,67 @@ impl AgentHarness for AcpHarness {
                     })?
             }
         };
+
+        // Forward optional model selection when the ACP agent advertises session model config/models
+        if let Some(model) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(config_id) = find_model_config_option_id(&session_response) {
+                let set_cfg_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": config_id,
+                        "value": model
+                    }
+                });
+                if let Err(e) = async {
+                    write_rpc(&mut writer, &set_cfg_req).await?;
+                    read_rpc_response(&mut lines, 4, None, &mut accumulated_text).await
+                }
+                .await
+                {
+                    tracing::warn!(
+                        model = %model,
+                        config_id = %config_id,
+                        error = %e,
+                        "ACP session/set_config_option failed; continuing with CLI default model"
+                    );
+                }
+            } else if session_response.get("models").is_some() {
+                let set_model_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": session_id,
+                        "modelId": model
+                    }
+                });
+                if let Err(e) = async {
+                    write_rpc(&mut writer, &set_model_req).await?;
+                    read_rpc_response(&mut lines, 4, None, &mut accumulated_text).await
+                }
+                .await
+                {
+                    tracing::warn!(
+                        model = %model,
+                        error = %e,
+                        "ACP session/set_model failed; continuing with CLI default model"
+                    );
+                }
+            } else {
+                tracing::debug!(
+                    model = %model,
+                    "ACP agent does not advertise session model selection; model is managed by CLI config"
+                );
+            }
+        }
 
         let _ = tx
             .send(AgentStreamEvent::SessionEstablished {
@@ -552,7 +839,7 @@ impl AgentHarness for AcpHarness {
         let prompt_text = build_prompt_text(&req, resumed);
         let prompt_req = json!({
             "jsonrpc": "2.0",
-            "id": 4,
+            "id": 5,
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
@@ -574,13 +861,13 @@ impl AgentHarness for AcpHarness {
                 let _ = write_rpc(&mut writer, &cancel_notif).await;
                 let _ = tokio::time::timeout(
                     Duration::from_millis(200),
-                    read_rpc_response(&mut lines, 4, Some(&tx), &mut accumulated_text),
+                    read_rpc_response(&mut lines, 5, Some(&tx), &mut accumulated_text),
                 )
                 .await;
                 terminate_process_group(&mut child).await;
                 return Err(CoreError::Cancelled("ACP turn cancelled".to_string()));
             }
-            res = read_rpc_response(&mut lines, 4, Some(&tx), &mut accumulated_text) => res,
+            res = read_rpc_response(&mut lines, 5, Some(&tx), &mut accumulated_text) => res,
         };
 
         terminate_process_group(&mut child).await;

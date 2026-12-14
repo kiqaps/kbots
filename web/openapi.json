@@ -6,7 +6,7 @@
     "license": {
       "name": ""
     },
-    "version": "0.1.0"
+    "version": "1.0.1"
   },
   "paths": {
     "/api/auth/change-password": {
@@ -1690,6 +1690,39 @@
         }
       }
     },
+    "/api/system/harnesses/probe": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "operationId": "probe_system_harness",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProbeHarnessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HarnessAvailability"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/system/sandboxes": {
       "get": {
         "tags": [
@@ -2714,10 +2747,43 @@
           "available"
         ],
         "properties": {
+          "agent_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "available": {
             "type": "boolean"
           },
           "binary_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_args": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "default_command": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "docs_url": {
             "type": [
               "string",
               "null"
@@ -2732,8 +2798,20 @@
               "null"
             ]
           },
+          "min_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "preset": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "protocol_version": {
             "type": [
@@ -2744,6 +2822,12 @@
             "minimum": 0
           },
           "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version_warning": {
             "type": [
               "string",
               "null"
@@ -2989,6 +3073,41 @@
           },
           "workspace_id": {
             "type": "string"
+          }
+        }
+      },
+      "ProbeHarnessRequest": {
+        "type": "object",
+        "properties": {
+          "args": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "command": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "preset": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

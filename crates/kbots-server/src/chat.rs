@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use kbots_core::{
     AgentHarness, AgentStreamEvent, AgentTurnRequest, ConversationHistoryItem, CoreError,
-    HarnessAvailability, HarnessSessionRef, HostSecurityPolicy, McpServerConfig, Result,
+    HarnessAvailability, HarnessSessionRef, HostSecurityPolicy, McpServerConfig,
+    ProbeHarnessRequest, Result,
 };
 use kbots_db::{BotRow, DbPool, MessageRow, NotificationRow, ThreadRow, repos};
 use kbots_emulators::EmulatorAgentHarness;
@@ -124,6 +125,7 @@ pub trait TurnContextHook: Send + Sync {
 pub trait HarnessResolver: Send + Sync {
     async fn resolve(&self, bot: &BotRow) -> Result<(String, Arc<dyn AgentHarness>)>;
     async fn probe_all(&self) -> Vec<HarnessAvailability>;
+    async fn probe_acp(&self, req: &ProbeHarnessRequest) -> Result<HarnessAvailability>;
 }
 
 pub struct RegistryHarnessResolver {
@@ -153,6 +155,10 @@ impl HarnessResolver for RegistryHarnessResolver {
 
     async fn probe_all(&self) -> Vec<HarnessAvailability> {
         self.registry.probe_all().await
+    }
+
+    async fn probe_acp(&self, req: &ProbeHarnessRequest) -> Result<HarnessAvailability> {
+        self.registry.probe_acp(req).await
     }
 }
 
@@ -198,6 +204,13 @@ impl TurnCoordinator {
 
     pub async fn probe_harnesses(&self) -> Vec<HarnessAvailability> {
         self.harness_resolver.probe_all().await
+    }
+
+    pub async fn probe_acp_harness(
+        &self,
+        req: &ProbeHarnessRequest,
+    ) -> Result<HarnessAvailability> {
+        self.harness_resolver.probe_acp(req).await
     }
 
     pub async fn get_or_create_stream(&self, thread_id: &str) -> Arc<ThreadStreamHub> {

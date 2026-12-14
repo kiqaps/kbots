@@ -356,3 +356,231 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
   );
   await assertNoHorizontalOverflow(page);
 });
+
+const MOCK_HARNESS_PROBES = [
+  {
+    kind: "emulator",
+    name: "kbots-emu-acp",
+    preset: null,
+    display_name: "Emulator ACP",
+    default_command: null,
+    default_args: null,
+    docs_url: null,
+    min_version: null,
+    version_warning: null,
+    available: true,
+    binary_path: "/usr/local/bin/kbots",
+    version: "1.0.1",
+    protocol_version: 1,
+    agent_name: "kbots-emu-acp",
+    message: "Deterministic local ACP v1 emulator",
+  },
+  {
+    kind: "acp",
+    name: "omp",
+    preset: "omp",
+    display_name: "Oh My Pi (omp.sh)",
+    default_command: "omp",
+    default_args: ["acp"],
+    docs_url: "https://omp.sh",
+    min_version: null,
+    version_warning: null,
+    available: true,
+    binary_path: "/usr/local/bin/omp",
+    version: "0.9.1",
+    protocol_version: 1,
+    agent_name: "omp",
+    message: "ACP v1 handshake succeeded",
+  },
+  {
+    kind: "acp",
+    name: "opencode",
+    preset: "opencode",
+    display_name: "OpenCode (v2+)",
+    default_command: "opencode",
+    default_args: ["acp"],
+    docs_url: "https://opencode.ai",
+    min_version: "2.0.0",
+    version_warning:
+      "Detected OpenCode (v2+) version 1.4.2, which is below minimum supported version 2.0.0. Upgrade at https://opencode.ai.",
+    available: false,
+    binary_path: "/usr/local/bin/opencode",
+    version: "1.4.2",
+    protocol_version: null,
+    agent_name: null,
+    message:
+      "Detected OpenCode (v2+) version 1.4.2, which is below minimum supported version 2.0.0. Upgrade at https://opencode.ai.",
+  },
+  {
+    kind: "acp",
+    name: "acp",
+    preset: null,
+    display_name: "Server Default ACP",
+    default_command: "omp",
+    default_args: ["acp"],
+    docs_url: "https://omp.sh",
+    min_version: null,
+    version_warning: null,
+    available: true,
+    binary_path: "/usr/local/bin/omp",
+    version: "0.9.1",
+    protocol_version: 1,
+    agent_name: "omp",
+    message: "ACP v1 handshake succeeded",
+  },
+];
+
+async function openEditBotDialog(page: Page, isMobile: boolean, botName: string) {
+  if (isMobile) {
+    await page.getByTestId("mobile-menu-btn").click();
+  }
+  await page.getByRole("button", { name: `Edit ${botName}` }).first().click();
+  await expect(page.getByTestId("bot-form")).toBeVisible();
+}
+
+test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, test connection & edit hydration", async ({
+  page,
+}, testInfo) => {
+  const isMobile = testInfo.project.name.includes("mobile");
+  const tag = isMobile ? "Mobile" : "Desktop";
+  const botName = `AcpPresetBot ${tag}`;
+
+  const probePayloads: unknown[] = [];
+
+  await page.route("**/api/system/harnesses", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(MOCK_HARNESS_PROBES),
+    });
+  });
+
+  await page.route("**/api/system/harnesses/probe", async (route) => {
+    const reqJson = route.request().postDataJSON();
+    probePayloads.push(reqJson);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        kind: "acp",
+        name: reqJson.preset ?? "acp",
+        preset: reqJson.preset ?? null,
+        display_name: "Oh My Pi (omp.sh)",
+        default_command: reqJson.command,
+        default_args: reqJson.args,
+        docs_url: "https://omp.sh",
+        min_version: null,
+        version_warning: null,
+        available: true,
+        binary_path: "/usr/local/bin/omp",
+        version: "0.9.1",
+        protocol_version: 1,
+        agent_name: "omp",
+        message: "ACP v1 handshake succeeded",
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await openNewBotDialog(page, isMobile);
+
+  await page.fill("#bot-name", botName);
+  await page.selectOption("#bot-harness", "acp");
+  await page.selectOption("#bot-sandbox", "emulator_cua");
+
+  await expect(page.getByTestId("acp-config-section")).toBeVisible();
+  await expect(page.getByTestId("acp-preset-omp")).toContainText("Ready");
+  await expect(page.getByTestId("acp-preset-opencode")).toContainText("Upgrade");
+
+  // Selecting opencode shows the < 2.0.0 upgrade warning
+  await page.getByTestId("acp-preset-opencode").click();
+  await expect(page.getByTestId("acp-preset-warning")).toBeVisible();
+  await expect(page.getByTestId("acp-preset-warning")).toContainText("2.0.0");
+
+  // Select omp, customize args & env var, run Test Connection
+  await page.getByTestId("acp-preset-omp").click();
+  await expect(page.getByTestId("acp-preset-ready")).toBeVisible();
+  await page.getByTestId("acp-advanced-toggle").click();
+  await expect(page.getByTestId("acp-command-input")).toHaveValue("omp");
+  await expect(page.getByTestId("acp-args-input")).toHaveValue("acp");
+
+  await page.getByTestId("acp-args-input").fill("acp --verbose");
+  await page.getByTestId("acp-add-env-btn").click();
+  const envRow = page.getByTestId("acp-env-row").first();
+  await envRow.getByLabel("Environment variable key").fill("OMP_API_KEY");
+  await envRow.getByLabel("Environment variable value").fill("sk-test-secret");
+
+  await page.getByTestId("acp-test-connection-btn").click();
+  await expect(page.getByTestId("acp-probe-result")).toContainText("Connected to omp v0.9.1");
+  await expect(page.getByTestId("acp-probe-result")).toContainText("ACP v1");
+  expect(probePayloads[0]).toEqual({
+    preset: "omp",
+    command: "omp",
+    args: ["acp", "--verbose"],
+    env: { OMP_API_KEY: "sk-test-secret" },
+  });
+
+  await assertNoHorizontalOverflow(page);
+
+  // Save bot
+  await page.getByTestId("bot-form").locator('button[type="submit"]').click();
+  await expect(page.getByTestId("active-bot-name")).toHaveText(botName);
+
+  // Re-open Edit dialog and verify saved preset, args, and masked env var hydrate accurately
+  await openEditBotDialog(page, isMobile, botName);
+  await expect(page.getByTestId("acp-preset-omp")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("acp-command-input")).toHaveValue("omp");
+  await expect(page.getByTestId("acp-args-input")).toHaveValue("acp --verbose");
+  const hydratedEnvRow = page.getByTestId("acp-env-row").first();
+  await expect(hydratedEnvRow.getByLabel("Environment variable key")).toHaveValue("OMP_API_KEY");
+  await expect(hydratedEnvRow.getByLabel("Environment variable value")).toHaveAttribute(
+    "type",
+    "password",
+  );
+
+  // Switch to Custom preset, save via PATCH, and verify hydration
+  await page.getByTestId("acp-preset-custom").click();
+  await page.getByTestId("acp-command-input").fill("/usr/local/bin/my-acp");
+  await page.getByTestId("acp-args-input").fill("--stdio --fast");
+  await page.getByTestId("bot-form").locator('button[type="submit"]').click();
+  await expect(page.getByTestId("bot-form")).toHaveCount(0);
+
+  await openEditBotDialog(page, isMobile, botName);
+  await expect(page.getByTestId("acp-preset-custom")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("acp-command-input")).toHaveValue("/usr/local/bin/my-acp");
+  await expect(page.getByTestId("acp-args-input")).toHaveValue("--stdio --fast");
+  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
+
+  // Verify legacy bot with empty harness_config `{}` hydrates as Server Default
+  const legacyName = `LegacyAcpBot ${tag}`;
+  const createResp = await page.request.post("/api/bots", {
+    data: {
+      name: legacyName,
+      harness_type: "acp",
+      harness_config: {},
+      sandbox_provider: "emulator_cua",
+    },
+  });
+  expect(createResp.ok()).toBe(true);
+  await page.reload();
+  await openEditBotDialog(page, isMobile, legacyName);
+  await expect(page.getByTestId("acp-preset-default")).toHaveAttribute("aria-checked", "true");
+  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
+
+  // Verify System Settings probe cards render omp, opencode (<2.0 warning), server default & emulator
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-settings").click();
+    await page.getByTestId("mobile-settings-system").click();
+  } else {
+    await page.getByTestId("nav-system").click();
+  }
+  await expect(page.getByTestId("harness-probe-card-omp")).toContainText("Oh My Pi (omp.sh)");
+  await expect(page.getByTestId("harness-probe-card-omp")).toContainText("v0.9.1");
+  await expect(page.getByTestId("harness-probe-card-omp")).toContainText("/usr/local/bin/omp");
+  await expect(page.getByTestId("harness-probe-card-opencode")).toContainText("Upgrade Required");
+  await expect(page.getByTestId("harness-probe-card-opencode")).toContainText("1.4.2");
+  await expect(page.getByTestId("harness-probe-card-opencode")).toContainText("https://opencode.ai");
+  await expect(page.getByTestId("harness-probe-card-acp")).toContainText("Server Default ACP");
+  await expect(page.getByTestId("harness-probe-card-emulator")).toContainText("Emulator ACP");
+  await assertNoHorizontalOverflow(page);
+});

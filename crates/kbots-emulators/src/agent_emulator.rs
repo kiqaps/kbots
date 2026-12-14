@@ -189,6 +189,8 @@ pub struct SessionRecord {
     pub cwd: String,
     pub turn_count: u64,
     pub history: Vec<String>,
+    #[serde(default)]
+    pub selected_model: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -598,12 +600,20 @@ impl AgentHarness for EmulatorAgentHarness {
         Ok(HarnessAvailability {
             kind: HarnessKind::Emulator,
             name: "kbots-emu-acp".to_string(),
+            preset: None,
+            display_name: Some("Emulator ACP".to_string()),
+            default_command: None,
+            default_args: None,
+            docs_url: None,
+            min_version: None,
+            version_warning: None,
             available: true,
             binary_path: std::env::current_exe()
                 .ok()
                 .map(|p| p.display().to_string()),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             protocol_version: Some(ACP_PROTOCOL_VERSION),
+            agent_name: Some("kbots-emu-acp".to_string()),
             message: Some("Deterministic local ACP v1 emulator".to_string()),
         })
     }
@@ -629,6 +639,7 @@ impl AgentHarness for EmulatorAgentHarness {
                             cwd: format!("/tmp/kbots-emu-{}", req.bot_id),
                             turn_count: 0,
                             history: Vec::new(),
+                            selected_model: req.model.clone(),
                         },
                     );
                     id
@@ -805,6 +816,7 @@ pub async fn run_acp_stdio_server() -> anyhow::Result<()> {
                             cwd,
                             turn_count: 0,
                             history: Vec::new(),
+                            selected_model: None,
                         },
                     );
                     if let Some(p) = &state_path {
@@ -823,7 +835,13 @@ pub async fn run_acp_stdio_server() -> anyhow::Result<()> {
                         json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": { "sessionId": sid }
+                            "result": {
+                                "sessionId": sid,
+                                "models": {
+                                    "currentModelId": "default",
+                                    "availableModels": []
+                                }
+                            }
                         }),
                     )
                     .await?;
@@ -851,17 +869,66 @@ pub async fn run_acp_stdio_server() -> anyhow::Result<()> {
                     }
                 } else {
                     session_mcps.lock().await.insert(sid.clone(), mcps);
+                    let cur_model = sessions
+                        .lock()
+                        .await
+                        .get(&sid)
+                        .and_then(|r| r.selected_model.clone())
+                        .unwrap_or_else(|| "default".to_string());
                     if let Some(req_id) = id {
                         send_json(
                             &stdout,
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": { "sessionId": sid }
+                                "result": {
+                                    "sessionId": sid,
+                                    "models": {
+                                        "currentModelId": cur_model,
+                                        "availableModels": []
+                                    }
+                                }
                             }),
                         )
                         .await?;
                     }
+                }
+            }
+            "session/set_model" | "session/set_config_option" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let model_val = params
+                    .get("modelId")
+                    .or_else(|| params.get("value"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                {
+                    let mut guard = sessions.lock().await;
+                    if let Some(rec) = guard.get_mut(&sid) {
+                        rec.selected_model = model_val.clone();
+                        if let Some(p) = &state_path {
+                            let _ = save_state_file(
+                                p,
+                                &StateFile {
+                                    sessions: guard.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(req_id) = id {
+                    send_json(
+                        &stdout,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "modelId": model_val }
+                        }),
+                    )
+                    .await?;
                 }
             }
             "session/cancel" => {

@@ -16,6 +16,7 @@ export type MessageRow = components["schemas"]["MessageRow"];
 export type BotMemoryRow = components["schemas"]["BotMemoryRow"];
 export type NotificationRow = components["schemas"]["NotificationRow"];
 export type HarnessAvailability = components["schemas"]["HarnessAvailability"];
+export type ProbeHarnessRequest = components["schemas"]["ProbeHarnessRequest"];
 export type SandboxSystemProbe = components["schemas"]["SandboxSystemProbe"];
 export type SandboxStatusSummary = components["schemas"]["SandboxStatusSummary"];
 export type FileEntry = components["schemas"]["FileEntry"];

@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
-use kbots_core::HarnessAvailability;
+use kbots_core::{HarnessAvailability, ProbeHarnessRequest};
 use kbots_db::repos::{CreateBotParams, UpdateBotParams};
 use kbots_db::{BotMemoryRow, BotRow, MessageRow, NotificationRow, ThreadRow, repos};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,13 @@ pub async fn create_bot(
     } else {
         "docker_cua"
     };
+    if let Some(ref hc) = req.harness_config
+        && !hc.is_object()
+    {
+        return Err(ApiError::bad_request(
+            "harness_config must be a JSON object",
+        ));
+    }
     let harness_cfg_str =
         serde_json::to_string(&req.harness_config.unwrap_or_else(|| serde_json::json!({})))
             .unwrap_or_else(|_| "{}".to_string());
@@ -194,6 +201,13 @@ pub async fn update_bot(
     Path(id): Path<String>,
     Json(req): Json<UpdateBotRequest>,
 ) -> ApiResult<Json<BotResponse>> {
+    if let Some(ref hc) = req.harness_config
+        && !hc.is_object()
+    {
+        return Err(ApiError::bad_request(
+            "harness_config must be a JSON object",
+        ));
+    }
     let bot = repos::update_bot(
         &state.db,
         &auth.workspace_id,
@@ -666,6 +680,22 @@ pub async fn system_harnesses(
     _auth: AuthContext,
 ) -> ApiResult<Json<Vec<HarnessAvailability>>> {
     Ok(Json(state.turns.probe_harnesses().await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/system/harnesses/probe",
+    tag = "system",
+    request_body = ProbeHarnessRequest,
+    responses((status = 200, body = HarnessAvailability), (status = 400))
+)]
+pub async fn probe_system_harness(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthContext,
+    Json(req): Json<ProbeHarnessRequest>,
+) -> ApiResult<Json<HarnessAvailability>> {
+    let avail = state.turns.probe_acp_harness(&req).await?;
+    Ok(Json(avail))
 }
 
 #[utoipa::path(

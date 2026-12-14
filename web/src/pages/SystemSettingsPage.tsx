@@ -1,6 +1,17 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Cpu, KeyRound, Plus, Shield, Trash2, UserPlus, Users } from "lucide-react";
+import {
+  AlertTriangle,
+  Cpu,
+  ExternalLink,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+  UserPlus,
+  Users,
+} from "lucide-react";
 import { api, type AuthStatusResponse, extractErrorMessage } from "@/api/client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -116,32 +127,127 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
 
       {/* Runtime Probes */}
       <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <Cpu className="h-4 w-4" />
-            Host Runtime Probes
-          </CardTitle>
-          <CardDescription>Live BYOS ACP agent harnesses and Docker Cua sandbox status</CardDescription>
+        <CardHeader className="flex flex-row items-start justify-between gap-2 space-y-0">
+          <div className="space-y-1">
+            <CardTitle className="flex items-center gap-2">
+              <Cpu className="h-4 w-4" />
+              Host Runtime Probes
+            </CardTitle>
+            <CardDescription>Live BYOS ACP agent harnesses and Docker Cua sandbox status</CardDescription>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs shrink-0"
+            disabled={harnessesQuery.isFetching || sandboxesQuery.isFetching}
+            onClick={() => {
+              void harnessesQuery.refetch();
+              void sandboxesQuery.refetch();
+            }}
+            data-testid="refresh-probes-btn"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 mr-1 ${
+                harnessesQuery.isFetching || sandboxesQuery.isFetching ? "animate-spin" : ""
+              }`}
+            />
+            Re-probe
+          </Button>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2">
             <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-              Agent Harnesses
+              Agent Harnesses &amp; ACP Presets
             </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {(harnessesQuery.data ?? []).map((h) => (
-                <div key={h.kind} className="rounded-lg border p-3 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium truncate">{h.name}</p>
-                    <p className="text-xs text-muted-foreground truncate">
-                      {h.message ?? h.kind}
-                    </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" data-testid="harness-probes-grid">
+              {(harnessesQuery.data ?? []).map((h) => {
+                const cardKey = `${h.kind}:${h.preset ?? "default"}`;
+                const testIdKey = h.preset ?? h.kind;
+                const cmdPreview = h.default_command
+                  ? `${h.default_command}${h.default_args?.length ? ` ${h.default_args.join(" ")}` : ""}`
+                  : null;
+                return (
+                  <div
+                    key={cardKey}
+                    data-testid={`harness-probe-card-${testIdKey}`}
+                    className={`rounded-lg border p-3 flex flex-col justify-between gap-2 ${
+                      h.version_warning ? "border-amber-500/40 bg-amber-500/5" : ""
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-sm font-medium truncate">
+                            {h.display_name ?? h.name}
+                          </p>
+                          {h.preset ? (
+                            <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-mono">
+                              {h.preset}
+                            </Badge>
+                          ) : (
+                            <Badge variant="outline" className="text-[10px] px-1.5 py-0">
+                              {h.kind}
+                            </Badge>
+                          )}
+                        </div>
+                        {cmdPreview ? (
+                          <p className="text-[11px] font-mono text-muted-foreground truncate mt-0.5">
+                            $ {cmdPreview}
+                          </p>
+                        ) : null}
+                      </div>
+                      {h.version_warning ? (
+                        <Badge variant="warning" className="shrink-0">
+                          Upgrade Required
+                        </Badge>
+                      ) : h.available ? (
+                        <Badge variant="success" className="shrink-0">
+                          Available
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary" className="shrink-0">
+                          Missing
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div className="space-y-1 text-xs">
+                      {h.version || h.protocol_version ? (
+                        <p className="text-muted-foreground">
+                          {h.version ? `v${h.version}` : "version unknown"}
+                          {h.min_version ? ` (min v${h.min_version})` : ""}
+                          {h.protocol_version ? ` · ACP v${h.protocol_version}` : ""}
+                        </p>
+                      ) : null}
+                      {h.binary_path ? (
+                        <p className="text-[11px] font-mono text-muted-foreground break-all">
+                          {h.binary_path}
+                        </p>
+                      ) : null}
+                      {h.version_warning ? (
+                        <p className="flex items-start gap-1.5 text-amber-800 dark:text-amber-300 break-words">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                          <span>{h.version_warning}</span>
+                        </p>
+                      ) : h.message ? (
+                        <p className="text-muted-foreground break-words">{h.message}</p>
+                      ) : null}
+                      {(!h.available || h.version_warning) && h.docs_url ? (
+                        <a
+                          href={h.docs_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline pt-0.5"
+                        >
+                          {h.version_warning ? "Upgrade" : "Install"} ({h.docs_url})
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : null}
+                    </div>
                   </div>
-                  <Badge variant={h.available ? "success" : "secondary"}>
-                    {h.available ? "Available" : "Missing"}
-                  </Badge>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
