@@ -467,10 +467,14 @@ pub async fn stream_thread(
 
     let hub = state.turns.get_or_create_stream(&id).await;
     let (replay, mut rx) = hub.subscribe(last_event_id).await;
+    let shutdown = state.shutdown.clone();
 
     let stream = async_stream::stream! {
         let mut last_sent = last_event_id.unwrap_or(0);
         for ev in replay {
+            if shutdown.is_cancelled() {
+                return;
+            }
             if ev.seq > last_sent {
                 last_sent = ev.seq;
                 let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
@@ -478,16 +482,22 @@ pub async fn stream_thread(
             }
         }
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq > last_sent {
-                        last_sent = ev.seq;
-                        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                        yield Ok(Event::default().id(ev.seq.to_string()).event(ev.event).data(payload));
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            if ev.seq > last_sent {
+                                last_sent = ev.seq;
+                                let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                                yield Ok(Event::default().id(ev.seq.to_string()).event(ev.event).data(payload));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     };
@@ -649,18 +659,25 @@ pub async fn workspace_events(
     auth: AuthContext,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut rx = state.turns.subscribe_notifications();
+    let shutdown = state.shutdown.clone();
     let ws_id = auth.workspace_id;
     let stream = async_stream::stream! {
         loop {
-            match rx.recv().await {
-                Ok(notif) => {
-                    if notif.workspace_id == ws_id {
-                        let payload = serde_json::to_string(&notif).unwrap_or_else(|_| "{}".to_string());
-                        yield Ok(Event::default().id(notif.id).event("notification").data(payload));
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(notif) => {
+                            if notif.workspace_id == ws_id {
+                                let payload = serde_json::to_string(&notif).unwrap_or_else(|_| "{}".to_string());
+                                yield Ok(Event::default().id(notif.id).event("notification").data(payload));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     };

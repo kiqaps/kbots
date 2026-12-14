@@ -261,6 +261,16 @@ impl TurnCoordinator {
         cancelled
     }
 
+    pub async fn cancel_all_turns(&self) -> usize {
+        let guard = self.active_threads.lock().await;
+        let mut cancelled = 0;
+        for active in guard.values() {
+            active.cancel.cancel();
+            cancelled += 1;
+        }
+        cancelled
+    }
+
     /// Starts a user chat turn on `thread_id`.
     /// Enforces single-active-turn-per-thread (`409 Conflict` if busy) and spawns execution
     /// serialized on the per-bot Computer execution queue.

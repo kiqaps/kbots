@@ -31,6 +31,7 @@ use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
@@ -194,6 +195,7 @@ pub struct AppState {
     pub internal_mcp: Arc<InternalMcpState>,
     pub internal_base_url: Arc<RwLock<Option<String>>>,
     pub emulator_cluster_info: Arc<RwLock<Option<EmulatorClusterInfo>>>,
+    pub shutdown: CancellationToken,
     pub auto_dispatch_webhooks: bool,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
@@ -262,6 +264,7 @@ impl AppState {
             internal_mcp,
             internal_base_url,
             emulator_cluster_info,
+            shutdown: CancellationToken::new(),
             auto_dispatch_webhooks: true,
             dev_no_auth,
             emulator_mode,
@@ -271,6 +274,11 @@ impl AppState {
 
     pub async fn set_internal_base_url(&self, base_url: String) {
         *self.internal_base_url.write().await = Some(base_url);
+    }
+
+    pub fn trigger_shutdown(&self) {
+        self.shutdown.cancel();
+        self.scheduler.shutdown();
     }
 }
 
@@ -700,8 +708,32 @@ pub async fn reconcile_on_startup(db: &DbPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let addr = cfg.validate()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_with_shutdown(
+        cfg,
+        listener,
+        wait_for_shutdown_signal(),
+        wait_for_shutdown_signal(),
+        DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
+    )
+    .await
+}
+
+pub async fn serve_with_shutdown<F, G>(
+    cfg: ServerConfig,
+    listener: tokio::net::TcpListener,
+    shutdown_signal: F,
+    force_shutdown_signal: G,
+    graceful_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+    G: std::future::Future<Output = ()> + Send,
+{
     let cipher = SecretCipher::load_or_create(&cfg.data_dir())
         .map_err(|e| anyhow::anyhow!("master key initialization failed: {e}"))?;
     let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(&cfg.db_path)).await?;
@@ -714,9 +746,9 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         cfg.emulator_mode,
         cfg.web_dir,
     ));
-    let _sweeper = state.sandboxes.spawn_idle_sweeper();
-    let _scheduler_task = state.scheduler.spawn_daemon();
-    let _emu_cluster = if cfg.emulator_mode {
+    let sweeper = state.sandboxes.spawn_idle_sweeper();
+    let mut scheduler_task = state.scheduler.spawn_daemon();
+    let emu_cluster = if cfg.emulator_mode {
         match EmulatorCluster::spawn().await {
             Ok(cluster) => {
                 let info = cluster.info();
@@ -737,27 +769,114 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         None
     };
 
-    let app = build_router(state.clone());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     state
         .set_internal_base_url(format!("http://127.0.0.1:{}", local_addr.port()))
         .await;
     tracing::info!(
-        %addr,
+        addr = %local_addr,
         dev_no_auth = cfg.dev_no_auth,
         emulator_mode = cfg.emulator_mode,
         "kbots server listening"
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
-    Ok(())
+
+    let serve_res = serve_state(
+        listener,
+        state.clone(),
+        shutdown_signal,
+        force_shutdown_signal,
+        graceful_timeout,
+    )
+    .await;
+
+    state.trigger_shutdown();
+    sweeper.abort();
+    if tokio::time::timeout(Duration::from_secs(2), &mut scheduler_task)
+        .await
+        .is_err()
+    {
+        scheduler_task.abort();
+        tracing::warn!("routine scheduler did not stop within shutdown window; aborted");
+    }
+    if let Some(cluster) = emu_cluster {
+        cluster.shutdown();
+    }
+
+    tracing::info!("kbots server stopped");
+    serve_res
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutdown signal received");
+pub async fn serve_state<F, G>(
+    listener: tokio::net::TcpListener,
+    state: Arc<AppState>,
+    shutdown_signal: F,
+    force_shutdown_signal: G,
+    graceful_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+    G: std::future::Future<Output = ()> + Send,
+{
+    let app = build_router(state.clone());
+    let shutdown_state = state.clone();
+    let shutdown_triggered = CancellationToken::new();
+    let shutdown_triggered_inner = shutdown_triggered.clone();
+
+    let serve_res = tokio::select! {
+        res = axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown_signal.await;
+            tracing::info!("shutdown signal received, draining active connections");
+            shutdown_state.trigger_shutdown();
+            shutdown_state.turns.cancel_all_turns().await;
+            shutdown_triggered_inner.cancel();
+        }) => res,
+        _ = async {
+            shutdown_triggered.cancelled().await;
+            tokio::select! {
+                _ = tokio::time::sleep(graceful_timeout) => {
+                    tracing::warn!(
+                        timeout_secs = graceful_timeout.as_secs(),
+                        "graceful shutdown timed out; forcing exit"
+                    );
+                }
+                _ = force_shutdown_signal => {
+                    tracing::warn!("second shutdown signal received; forcing immediate exit");
+                }
+            }
+        } => Ok(()),
+    };
+
+    serve_res.map_err(Into::into)
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "failed to install Ctrl+C handler");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[cfg(test)]
