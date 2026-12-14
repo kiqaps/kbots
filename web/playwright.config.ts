@@ -50,7 +50,7 @@ function serverCmd(port: number, dbName: string, extraFlags: string): string {
   // omit --web-dir so Playwright verifies the embedded rust-embed PWA directly.
   const webFlag =
     !process.env.KBOTS_BIN && fs.existsSync(webDistDir) ? `--web-dir "${webDistDir}"` : "";
-  return `"${kbotsBin}" serve --host 127.0.0.1 --port ${port} --db-path "${dbPath}" --emulator-mode ${extraFlags} ${webFlag}`;
+  return `"${kbotsBin}" --no-auto-update serve --host 127.0.0.1 --port ${port} --db-path "${dbPath}" --emulator-mode ${extraFlags} ${webFlag}`;
 }
 
 export default defineConfig({
