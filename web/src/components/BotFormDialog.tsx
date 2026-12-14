@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -92,6 +93,10 @@ export function BotFormDialog({
   const [probeResult, setProbeResult] = useState<HarnessAvailability | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
 
+  // On-demand Cua image pull trigger state
+  const [triggeringPull, setTriggeringPull] = useState(false);
+  const [pullTriggerError, setPullTriggerError] = useState<string | null>(null);
+
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -110,6 +115,7 @@ export function BotFormDialog({
   const sandboxesQuery = useQuery({
     queryKey: ["system", "sandboxes"],
     enabled: open,
+    refetchInterval: (query) => (query.state.data?.pull_in_progress ? 1500 : false),
     queryFn: async () => {
       const { data } = await api.GET("/api/system/sandboxes");
       return data ?? null;
@@ -199,8 +205,24 @@ export function BotFormDialog({
     }
     setProbeResult(null);
     setProbeError(null);
+    setPullTriggerError(null);
     setError(null);
   }, [open, editingBot, emulatorMode]);
+
+  async function handlePullCuaImage() {
+    setTriggeringPull(true);
+    setPullTriggerError(null);
+    try {
+      const { data, error: apiErr } = await api.POST("/api/system/sandboxes/pull");
+      if (apiErr || !data) {
+        setPullTriggerError(await extractErrorMessage(apiErr, "Failed to start Cua image pull"));
+      } else {
+        qc.setQueryData(["system", "sandboxes"], data);
+      }
+    } finally {
+      setTriggeringPull(false);
+    }
+  }
 
   useEffect(() => {
     if (editingBot && botIntegrationsQuery.data) {
@@ -884,9 +906,11 @@ export function BotFormDialog({
                 {sandboxesQuery.data
                   ? !sandboxesQuery.data.docker_available
                     ? "Docker Cua (Docker unavailable)"
-                    : !sandboxesQuery.data.cua_image_present
-                      ? "Docker Cua (ghcr.io/trycua/linux:24.04 — image not pulled)"
-                      : "Docker Cua (ghcr.io/trycua/linux:24.04) ✓"
+                    : sandboxesQuery.data.pull_in_progress
+                      ? "Docker Cua (pulling image...)"
+                      : !sandboxesQuery.data.cua_image_present
+                        ? "Docker Cua (ghcr.io/trycua/linux:24.04 — auto-pulls on first start)"
+                        : "Docker Cua (ghcr.io/trycua/linux:24.04) ✓"
                   : "Docker Cua (ghcr.io/trycua/linux:24.04)"}
               </option>
             </Select>
@@ -961,30 +985,84 @@ export function BotFormDialog({
                 </div>
               ) : !sandboxesQuery.data.cua_image_present ? (
                 <div
-                  className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs space-y-2"
+                  className={`rounded-md border p-2.5 text-xs space-y-2 ${
+                    sandboxesQuery.data.pull_error || pullTriggerError
+                      ? "border-amber-500/40 bg-amber-500/10"
+                      : "border-sky-500/40 bg-sky-500/10"
+                  }`}
                   data-testid="sandbox-readiness-warning"
                 >
                   <div className="flex items-start gap-2">
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
-                    <div className="space-y-1 min-w-0">
-                      <p className="font-medium text-amber-900 dark:text-amber-200">
-                        Cua sandbox image is not pulled yet
+                    {sandboxesQuery.data.pull_in_progress ? (
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400 mt-0.5" />
+                    ) : sandboxesQuery.data.pull_error || pullTriggerError ? (
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+                    ) : (
+                      <Download className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400 mt-0.5" />
+                    )}
+                    <div className="space-y-1 min-w-0 flex-1">
+                      <p
+                        className={`font-medium ${
+                          sandboxesQuery.data.pull_error || pullTriggerError
+                            ? "text-amber-900 dark:text-amber-200"
+                            : "text-sky-900 dark:text-sky-200"
+                        }`}
+                      >
+                        {sandboxesQuery.data.pull_in_progress
+                          ? "Pulling Cua sandbox image..."
+                          : sandboxesQuery.data.pull_error || pullTriggerError
+                            ? "Cua sandbox image pull failed"
+                            : "Cua sandbox image will be pulled automatically"}
                       </p>
                       <p className="text-muted-foreground break-words">
-                        {sandboxesQuery.data.message ??
-                          "Pull ghcr.io/trycua/linux:24.04 before using Computer, disable Bot Computer, or switch to Emulator Cua."}
+                        {pullTriggerError ??
+                          sandboxesQuery.data.pull_status ??
+                          sandboxesQuery.data.message ??
+                          "ghcr.io/trycua/linux:24.04 will be downloaded automatically on first sandbox start."}
                       </p>
                       <p className="text-muted-foreground">
                         Chat, memory, routines, and integrations will still work even while the
                         Computer is unavailable.
                       </p>
+                      {sandboxesQuery.data.pull_in_progress &&
+                      typeof sandboxesQuery.data.pull_progress_pct === "number" ? (
+                        <div className="space-y-1 pt-0.5">
+                          <div className="h-1.5 w-full rounded-full bg-sky-950/15 dark:bg-sky-200/15 overflow-hidden">
+                            <div
+                              className="h-full bg-sky-600 dark:bg-sky-400 transition-all duration-300"
+                              style={{ width: `${sandboxesQuery.data.pull_progress_pct}%` }}
+                            />
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            {sandboxesQuery.data.pull_progress_pct}% complete
+                          </p>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    {!sandboxesQuery.data.pull_in_progress ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 text-xs"
+                        data-testid="pull-cua-image-btn"
+                        disabled={triggeringPull}
+                        onClick={() => void handlePullCuaImage()}
+                      >
+                        {triggeringPull ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        {triggeringPull ? "Starting Pull..." : "Pull Image Now"}
+                      </Button>
+                    ) : null}
                     <Button
                       type="button"
                       size="sm"
-                      variant="secondary"
+                      variant="outline"
                       className="h-7 text-xs"
                       data-testid="disable-computer-sandbox-btn"
                       onClick={() => handleSandboxProviderChange("none")}
@@ -994,7 +1072,7 @@ export function BotFormDialog({
                     <Button
                       type="button"
                       size="sm"
-                      variant="secondary"
+                      variant="outline"
                       className="h-7 text-xs"
                       data-testid="switch-emulator-sandbox-btn"
                       onClick={() => handleSandboxProviderChange("emulator_cua")}

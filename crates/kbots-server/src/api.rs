@@ -752,3 +752,16 @@ pub async fn system_sandboxes(
 ) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
     Ok(Json(kbots_sandbox::DockerCuaProvider::probe_system().await))
 }
+
+#[utoipa::path(
+    post,
+    path = "/api/system/sandboxes/pull",
+    tag = "system",
+    responses((status = 200, body = kbots_sandbox::SandboxSystemProbe), (status = 502))
+)]
+pub async fn pull_system_sandbox_image(
+    _auth: AuthContext,
+) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
+    let probe = kbots_sandbox::DockerCuaProvider::trigger_default_image_pull().await?;
+    Ok(Json(probe))
+}

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error as StdError;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use bollard::container::{
 };
 use bollard::errors::Error as BollardError;
 use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, StartExecResults};
+use bollard::image::CreateImageOptions;
 use bollard::models::{HostConfig, PortBinding};
 use bollard::volume::CreateVolumeOptions;
 use futures::StreamExt;
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use utoipa::ToSchema;
 
 const MAX_SANDBOX_FILE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -43,6 +45,364 @@ pub struct SandboxSystemProbe {
     pub default_image: String,
     pub emulator_available: bool,
     pub message: Option<String>,
+    #[serde(default)]
+    pub pull_in_progress: bool,
+    #[serde(default)]
+    pub pull_status: Option<String>,
+    #[serde(default)]
+    pub pull_progress_pct: Option<u8>,
+    #[serde(default)]
+    pub pull_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ImagePullSnapshot {
+    in_progress: bool,
+    status: Option<String>,
+    progress_pct: Option<u8>,
+    error: Option<String>,
+}
+
+type PullOutcome = std::result::Result<(), String>;
+type PullKey = (String, String);
+
+struct InFlightPull {
+    done_rx: watch::Receiver<Option<PullOutcome>>,
+}
+
+#[derive(Default)]
+struct PullTrackerInner {
+    snapshots: HashMap<PullKey, ImagePullSnapshot>,
+    in_flight: HashMap<PullKey, InFlightPull>,
+}
+
+/// Deduplicates concurrent Docker image pulls per `(endpoint_uri, image)` and
+/// tracks live progress so `/api/system/sandboxes` can report pull status.
+#[derive(Default)]
+struct ImagePullTracker {
+    inner: StdMutex<PullTrackerInner>,
+}
+
+fn global_pull_tracker() -> Arc<ImagePullTracker> {
+    static TRACKER: OnceLock<Arc<ImagePullTracker>> = OnceLock::new();
+    TRACKER
+        .get_or_init(|| Arc::new(ImagePullTracker::default()))
+        .clone()
+}
+
+impl ImagePullTracker {
+    fn snapshot_for(&self, endpoint_uri: &str, candidates: &[&str]) -> Option<ImagePullSnapshot> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Prefer any actively running pull among candidates
+        for img in candidates {
+            if let Some(snap) = guard
+                .snapshots
+                .get(&(endpoint_uri.to_string(), (*img).to_string()))
+                && snap.in_progress
+            {
+                return Some(snap.clone());
+            }
+        }
+        // Otherwise return the first recorded snapshot
+        for img in candidates {
+            if let Some(snap) = guard
+                .snapshots
+                .get(&(endpoint_uri.to_string(), (*img).to_string()))
+            {
+                return Some(snap.clone());
+            }
+        }
+        None
+    }
+
+    fn clear_snapshot(&self, endpoint_uri: &str, image: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .snapshots
+            .remove(&(endpoint_uri.to_string(), image.to_string()));
+    }
+
+    fn update_progress(&self, key: &PullKey, status: Option<String>, progress_pct: Option<u8>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.snapshots.entry(key.clone()).or_default();
+        entry.in_progress = true;
+        if let Some(s) = status {
+            entry.status = Some(s);
+        }
+        if let Some(p) = progress_pct {
+            entry.progress_pct = Some(p);
+        }
+        entry.error = None;
+    }
+
+    /// Starts pulling `image` on `endpoint` if not already in flight, returning a
+    /// `watch::Receiver` that resolves when the pull finishes.
+    fn start_or_join_pull(
+        self: &Arc<Self>,
+        docker: Docker,
+        endpoint: DockerEndpoint,
+        image: String,
+    ) -> watch::Receiver<Option<PullOutcome>> {
+        let key = (endpoint.display_uri(), image.clone());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(in_flight) = guard.in_flight.get(&key) {
+            return in_flight.done_rx.clone();
+        }
+
+        let (done_tx, done_rx) = watch::channel(None);
+        guard.in_flight.insert(
+            key.clone(),
+            InFlightPull {
+                done_rx: done_rx.clone(),
+            },
+        );
+        guard.snapshots.insert(
+            key.clone(),
+            ImagePullSnapshot {
+                in_progress: true,
+                status: Some(format!("Starting pull for {image}...")),
+                progress_pct: Some(0),
+                error: None,
+            },
+        );
+        drop(guard);
+
+        let tracker = self.clone();
+        tokio::spawn(async move {
+            let result = run_docker_image_pull(&docker, &endpoint, &image, &tracker, &key).await;
+            let outcome: PullOutcome = match &result {
+                Ok(()) => Ok(()),
+                Err(e) => Err(unwrap_sandbox_message_ref(e)),
+            };
+            {
+                let mut g = tracker.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.in_flight.remove(&key);
+                let snap = match &outcome {
+                    Ok(()) => ImagePullSnapshot {
+                        in_progress: false,
+                        status: Some(format!("Pulled {image}")),
+                        progress_pct: Some(100),
+                        error: None,
+                    },
+                    Err(msg) => ImagePullSnapshot {
+                        in_progress: false,
+                        status: Some("Pull failed".to_string()),
+                        progress_pct: None,
+                        error: Some(msg.clone()),
+                    },
+                };
+                g.snapshots.insert(key, snap);
+            }
+            let _ = done_tx.send(Some(outcome));
+        });
+
+        done_rx
+    }
+
+    async fn pull_and_wait(
+        self: &Arc<Self>,
+        docker: Docker,
+        endpoint: DockerEndpoint,
+        image: String,
+    ) -> Result<()> {
+        let mut rx = self.start_or_join_pull(docker, endpoint, image);
+        loop {
+            if let Some(outcome) = rx.borrow().clone() {
+                return match outcome {
+                    Ok(()) => Ok(()),
+                    Err(msg) => Err(CoreError::Sandbox(msg)),
+                };
+            }
+            if rx.changed().await.is_err() {
+                return Err(CoreError::Sandbox(
+                    "Docker image pull task terminated unexpectedly".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// Splits a Docker/OCI image reference into `(from_image, tag)` query parameters
+/// for Docker Engine's `POST /images/create` API.
+///
+/// Always returns a non-empty `tag` (explicit digest, explicit tag, or `"latest"`)
+/// so Docker never defaults to pulling all tags of a repository.
+pub fn parse_image_pull_ref(image: &str) -> (String, String) {
+    let trimmed = image.trim();
+    if let Some((before_digest, digest)) = trimmed.split_once('@') {
+        let repo = strip_image_tag(before_digest);
+        return (repo.to_string(), digest.to_string());
+    }
+    let last_slash = trimmed.rfind('/');
+    let last_colon = trimmed.rfind(':');
+    match (last_slash, last_colon) {
+        (Some(s), Some(c)) if c > s => (trimmed[..c].to_string(), trimmed[c + 1..].to_string()),
+        (None, Some(c)) => (trimmed[..c].to_string(), trimmed[c + 1..].to_string()),
+        _ => (trimmed.to_string(), "latest".to_string()),
+    }
+}
+
+fn strip_image_tag(name: &str) -> &str {
+    let last_slash = name.rfind('/');
+    let last_colon = name.rfind(':');
+    match (last_slash, last_colon) {
+        (Some(s), Some(c)) if c > s => &name[..c],
+        (None, Some(c)) => &name[..c],
+        _ => name,
+    }
+}
+
+fn compute_pull_progress_pct(layers: &HashMap<String, (u64, u64)>) -> Option<u8> {
+    if layers.is_empty() {
+        return None;
+    }
+    let mut current_sum: u128 = 0;
+    let mut total_sum: u128 = 0;
+    for &(cur, tot) in layers.values() {
+        current_sum += cur as u128;
+        total_sum += tot as u128;
+    }
+    if total_sum == 0 {
+        return None;
+    }
+    let pct = ((current_sum * 100) / total_sum).min(99) as u8;
+    Some(pct)
+}
+
+fn is_manifest_not_found_error(err: &CoreError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("manifest unknown") || lower.contains("not found") || lower.contains("http 404")
+}
+
+async fn run_docker_image_pull(
+    docker: &Docker,
+    endpoint: &DockerEndpoint,
+    image: &str,
+    tracker: &ImagePullTracker,
+    key: &PullKey,
+) -> Result<()> {
+    let (from_image, tag) = parse_image_pull_ref(image);
+    tracing::info!(
+        image = %image,
+        from_image = %from_image,
+        tag = %tag,
+        endpoint = %endpoint.display_uri(),
+        "pulling Docker Cua sandbox image"
+    );
+
+    let mut stream = docker.create_image(
+        Some(CreateImageOptions {
+            from_image,
+            tag,
+            ..Default::default()
+        }),
+        None,
+        None,
+    );
+
+    // Track per-layer progress across download (first half) and extract (second half).
+    let mut layers: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut last_logged_pct: Option<u8> = None;
+
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(info) => {
+                if let Some(err_msg) = info
+                    .error
+                    .or_else(|| info.error_detail.and_then(|d| d.message))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    return Err(format_docker_error(
+                        "pull_image",
+                        endpoint,
+                        &BollardError::DockerStreamError { error: err_msg },
+                    ));
+                }
+
+                let status_str = info.status.as_deref().unwrap_or("");
+                if let Some(layer_id) = info.id.as_deref() {
+                    if let Some(detail) = info.progress_detail {
+                        let current = detail.current.unwrap_or(0).max(0) as u64;
+                        let total = detail.total.unwrap_or(0).max(0) as u64;
+                        if total > 0 {
+                            let scaled_total = total.saturating_mul(2);
+                            let entry = layers
+                                .entry(layer_id.to_string())
+                                .or_insert((0, scaled_total));
+                            entry.1 = scaled_total;
+                            let scaled_cur = if status_str.eq_ignore_ascii_case("Extracting") {
+                                total.saturating_add(current.min(total))
+                            } else {
+                                current.min(total)
+                            };
+                            entry.0 = entry.0.max(scaled_cur).min(scaled_total);
+                        }
+                    } else if status_str.eq_ignore_ascii_case("Download complete") {
+                        if let Some(entry) = layers.get_mut(layer_id) {
+                            entry.0 = entry.0.max(entry.1 / 2);
+                        }
+                    } else if status_str.eq_ignore_ascii_case("Pull complete")
+                        || status_str.eq_ignore_ascii_case("Already exists")
+                    {
+                        let entry = layers.entry(layer_id.to_string()).or_insert((1, 1));
+                        entry.0 = entry.1.max(1);
+                        entry.1 = entry.1.max(1);
+                    }
+                }
+
+                let pct = compute_pull_progress_pct(&layers);
+                let display_status = if !status_str.is_empty() {
+                    if let Some(ref prog) = info.progress
+                        && !prog.trim().is_empty()
+                    {
+                        format!("{status_str} {}", prog.trim())
+                    } else if let Some(ref id) = info.id
+                        && !id.trim().is_empty()
+                    {
+                        format!("{status_str} ({id})")
+                    } else {
+                        status_str.to_string()
+                    }
+                } else {
+                    String::new()
+                };
+
+                if let Some(p) = pct
+                    && last_logged_pct.is_none_or(|prev| p >= prev.saturating_add(10))
+                {
+                    last_logged_pct = Some(p);
+                    tracing::info!(
+                        image = %image,
+                        progress_pct = p,
+                        status = %status_str,
+                        "Docker Cua image pull progress"
+                    );
+                }
+
+                if !display_status.is_empty() || pct.is_some() {
+                    tracker.update_progress(
+                        key,
+                        if display_status.is_empty() {
+                            None
+                        } else {
+                            Some(display_status)
+                        },
+                        pct,
+                    );
+                }
+            }
+            Err(e) => {
+                return Err(format_docker_error("pull_image", endpoint, &e));
+            }
+        }
+    }
+
+    tracing::info!(
+        image = %image,
+        endpoint = %endpoint.display_uri(),
+        "Docker Cua sandbox image pull complete"
+    );
+    Ok(())
 }
 
 /// Environment inputs used to discover the Docker daemon endpoint.
@@ -357,6 +717,23 @@ pub fn format_docker_error_message(
         BollardError::SocketNotFoundError(_) => format!(
             "Docker socket not found at {uri} ({src}). Start the Docker daemon (or Docker Desktop / Colima / rootless Docker), set DOCKER_HOST, or switch this bot's sandbox provider to 'emulator_cua' (no Docker required)."
         ),
+        BollardError::DockerStreamError { error } => {
+            if operation == "pull_image" {
+                format!(
+                    "Failed to pull Docker image on {uri}: {error}. Check internet/registry access (or run `docker pull {CUA_IMAGE_TAG}` manually), or switch this bot's sandbox provider to 'emulator_cua'."
+                )
+            } else {
+                format!("Docker stream error during {operation} ({uri}): {error}")
+            }
+        }
+        BollardError::DockerResponseServerError {
+            status_code,
+            message,
+        } if operation == "pull_image" => {
+            format!(
+                "Failed to pull Docker image on {uri} (HTTP {status_code}): {message}. Check the image name and registry access (or run `docker pull {CUA_IMAGE_TAG}` manually), or switch this bot's sandbox provider to 'emulator_cua'."
+            )
+        }
         BollardError::DockerResponseServerError {
             status_code: 404,
             message,
@@ -364,7 +741,7 @@ pub fn format_docker_error_message(
             || message.to_ascii_lowercase().contains("no such image") =>
         {
             format!(
-                "Docker image not found on {uri}: {message}. Pull the Cua image first (e.g. `docker pull {CUA_IMAGE_TAG}`) or switch this bot's sandbox provider to 'emulator_cua'."
+                "Docker image not found on {uri}: {message}. Verify the image name and registry access (or run `docker pull {CUA_IMAGE_TAG}` manually), or switch this bot's sandbox provider to 'emulator_cua'."
             )
         }
         BollardError::DockerResponseServerError {
@@ -441,6 +818,23 @@ fn unwrap_sandbox_message(err: CoreError) -> String {
         CoreError::Sandbox(msg) => msg,
         other => other.to_string(),
     }
+}
+
+fn unwrap_sandbox_message_ref(err: &CoreError) -> String {
+    match err {
+        CoreError::Sandbox(msg) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn is_no_such_image_error(err: &BollardError) -> bool {
+    matches!(
+        err,
+        BollardError::DockerResponseServerError {
+            status_code: 404,
+            message,
+        } if message.to_ascii_lowercase().contains("no such image")
+    )
 }
 
 pub fn default_pinned_cua_image() -> &'static str {
@@ -542,6 +936,7 @@ enum DockerBackend {
 pub struct DockerCuaProvider {
     backend: DockerBackend,
     http: reqwest::Client,
+    pull_tracker: Arc<ImagePullTracker>,
 }
 
 impl DockerCuaProvider {
@@ -559,7 +954,13 @@ impl DockerCuaProvider {
 
     pub fn connect_with_env(env: &DockerDiscoveryEnv) -> Result<Self> {
         let endpoint = discover_docker_endpoint(env)?;
-        Self::connect_endpoint(endpoint)
+        let docker = connect_docker_endpoint(&endpoint)?;
+        let http = Self::build_http_client()?;
+        Ok(Self {
+            backend: DockerBackend::Fixed { docker, endpoint },
+            http,
+            pull_tracker: global_pull_tracker(),
+        })
     }
 
     pub fn connect_endpoint(endpoint: DockerEndpoint) -> Result<Self> {
@@ -568,6 +969,7 @@ impl DockerCuaProvider {
         Ok(Self {
             backend: DockerBackend::Fixed { docker, endpoint },
             http,
+            pull_tracker: Arc::new(ImagePullTracker::default()),
         })
     }
 
@@ -579,6 +981,7 @@ impl DockerCuaProvider {
         Ok(Self {
             backend: DockerBackend::Auto,
             http,
+            pull_tracker: global_pull_tracker(),
         })
     }
 
@@ -598,9 +1001,16 @@ impl DockerCuaProvider {
     }
 
     pub async fn probe_system_with_env(env: &DockerDiscoveryEnv) -> SandboxSystemProbe {
-        let default_image = std::env::var("KBOTS_CUA_IMAGE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        Self::probe_system_with_env_and_tracker(env, &global_pull_tracker()).await
+    }
+
+    async fn probe_system_with_env_and_tracker(
+        env: &DockerDiscoveryEnv,
+        tracker: &ImagePullTracker,
+    ) -> SandboxSystemProbe {
+        let custom_env_image = non_empty_env("KBOTS_CUA_IMAGE");
+        let default_image = custom_env_image
+            .clone()
             .unwrap_or_else(|| default_pinned_cua_image().to_string());
 
         let endpoint = match discover_docker_endpoint(env) {
@@ -614,6 +1024,10 @@ impl DockerCuaProvider {
                     default_image,
                     emulator_available: true,
                     message: Some(unwrap_sandbox_message(e)),
+                    pull_in_progress: false,
+                    pull_status: None,
+                    pull_progress_pct: None,
+                    pull_error: None,
                 };
             }
         };
@@ -630,6 +1044,10 @@ impl DockerCuaProvider {
                     default_image,
                     emulator_available: true,
                     message: Some(unwrap_sandbox_message(e)),
+                    pull_in_progress: false,
+                    pull_status: None,
+                    pull_progress_pct: None,
+                    pull_error: None,
                 };
             }
         };
@@ -645,46 +1063,172 @@ impl DockerCuaProvider {
                     default_image,
                     emulator_available: true,
                     message: Some(format_docker_error_message("version", &endpoint, &e)),
+                    pull_in_progress: false,
+                    pull_status: None,
+                    pull_progress_pct: None,
+                    pull_error: None,
                 };
             }
         };
 
-        let img_present = docker.inspect_image(&default_image).await.is_ok()
-            || docker.inspect_image(CUA_IMAGE_TAG).await.is_ok();
+        let img_present = if custom_env_image.is_some() {
+            docker.inspect_image(&default_image).await.is_ok()
+        } else {
+            docker.inspect_image(&default_image).await.is_ok()
+                || docker.inspect_image(CUA_IMAGE_TAG).await.is_ok()
+        };
+
+        let candidates: Vec<&str> = if custom_env_image.is_some() {
+            vec![default_image.as_str()]
+        } else {
+            vec![default_image.as_str(), CUA_IMAGE_TAG]
+        };
+        let pull_snap = tracker.snapshot_for(&endpoint_uri, &candidates);
+
+        let pull_in_progress = pull_snap.as_ref().is_some_and(|s| s.in_progress);
+        let pull_status = pull_snap.as_ref().and_then(|s| {
+            if s.in_progress {
+                s.status.clone()
+            } else {
+                None
+            }
+        });
+        let pull_progress_pct = pull_snap
+            .as_ref()
+            .and_then(|s| if s.in_progress { s.progress_pct } else { None });
+        let pull_error = if img_present || pull_in_progress {
+            None
+        } else {
+            pull_snap.as_ref().and_then(|s| s.error.clone())
+        };
+
+        let message = if pull_in_progress {
+            let status_detail = pull_status.as_deref().unwrap_or("Downloading layers...");
+            format!("Pulling Cua image ({CUA_IMAGE_TAG}): {status_detail}")
+        } else if img_present {
+            format!("Docker daemon ({endpoint_uri}) and Cua image ready")
+        } else if let Some(ref err) = pull_error {
+            format!("Last Cua image pull failed: {err}")
+        } else {
+            format!(
+                "Docker daemon ready ({endpoint_uri}); {CUA_IMAGE_TAG} will be pulled automatically on first sandbox start"
+            )
+        };
 
         SandboxSystemProbe {
             docker_available: true,
             docker_version: ver,
-            docker_endpoint: Some(endpoint_uri.clone()),
+            docker_endpoint: Some(endpoint_uri),
             cua_image_present: img_present,
             default_image,
             emulator_available: true,
-            message: Some(if img_present {
-                format!("Docker daemon ({endpoint_uri}) and Cua image ready")
-            } else {
-                format!(
-                    "Docker daemon ready ({endpoint_uri}); pull {CUA_IMAGE_TAG} to launch real sandboxes"
-                )
-            }),
+            message: Some(message),
+            pull_in_progress,
+            pull_status,
+            pull_progress_pct,
+            pull_error,
         }
     }
 
-    async fn resolve_image(
+    /// Triggers an idempotent background pull of the default Cua image (if not already present
+    /// or currently pulling) and returns the updated [`SandboxSystemProbe`].
+    pub async fn trigger_default_image_pull() -> Result<SandboxSystemProbe> {
+        Self::trigger_default_image_pull_with_env(&DockerDiscoveryEnv::from_process_env()).await
+    }
+
+    pub async fn trigger_default_image_pull_with_env(
+        env: &DockerDiscoveryEnv,
+    ) -> Result<SandboxSystemProbe> {
+        let tracker = global_pull_tracker();
+        let custom_env_image = non_empty_env("KBOTS_CUA_IMAGE");
+        let target_image = custom_env_image
+            .clone()
+            .unwrap_or_else(|| default_pinned_cua_image().to_string());
+
+        let endpoint = discover_docker_endpoint(env)?;
+        let docker = connect_docker_endpoint(&endpoint)?;
+        docker
+            .ping()
+            .await
+            .map_err(|e| format_docker_error("ping", &endpoint, &e))?;
+
+        let already_present = if custom_env_image.is_some() {
+            docker.inspect_image(&target_image).await.is_ok()
+        } else {
+            docker.inspect_image(&target_image).await.is_ok()
+                || docker.inspect_image(CUA_IMAGE_TAG).await.is_ok()
+        };
+
+        if !already_present {
+            let rx =
+                tracker.start_or_join_pull(docker.clone(), endpoint.clone(), target_image.clone());
+            // If using the pinned default digest and its manifest is unavailable on the
+            // registry, automatically fall back to pulling `CUA_IMAGE_TAG`.
+            if custom_env_image.is_none() && target_image != CUA_IMAGE_TAG {
+                let tracker_fb = tracker.clone();
+                let docker_fb = docker.clone();
+                let endpoint_fb = endpoint.clone();
+                tokio::spawn(async move {
+                    let mut rx = rx;
+                    loop {
+                        if let Some(outcome) = rx.borrow().clone() {
+                            if let Err(msg) = outcome
+                                && is_manifest_not_found_error(&CoreError::Sandbox(msg.clone()))
+                            {
+                                tracing::warn!(
+                                    pinned = %target_image,
+                                    fallback = %CUA_IMAGE_TAG,
+                                    error = %msg,
+                                    "pinned Cua image manifest unavailable during background pull; falling back to tag pull"
+                                );
+                                tracker_fb
+                                    .clear_snapshot(&endpoint_fb.display_uri(), &target_image);
+                                let _ = tracker_fb.start_or_join_pull(
+                                    docker_fb,
+                                    endpoint_fb,
+                                    CUA_IMAGE_TAG.to_string(),
+                                );
+                            }
+                            break;
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+
+        Ok(Self::probe_system_with_env_and_tracker(env, &tracker).await)
+    }
+
+    async fn resolve_and_ensure_image(
         &self,
         docker: &Docker,
         endpoint: &DockerEndpoint,
         spec: &SandboxSpec,
     ) -> Result<String> {
-        if let Some(img) = &spec.image
-            && !img.trim().is_empty()
-        {
-            return Ok(img.trim().to_string());
+        let explicit = spec
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| non_empty_env("KBOTS_CUA_IMAGE"));
+
+        if let Some(target) = explicit {
+            match docker.inspect_image(&target).await {
+                Ok(_) => return Ok(target),
+                Err(e) if is_docker_not_found(&e) => {
+                    self.pull_tracker
+                        .pull_and_wait(docker.clone(), endpoint.clone(), target.clone())
+                        .await?;
+                    return Ok(target);
+                }
+                Err(e) => return Err(format_docker_error("inspect_image", endpoint, &e)),
+            }
         }
-        if let Ok(env_img) = std::env::var("KBOTS_CUA_IMAGE")
-            && !env_img.trim().is_empty()
-        {
-            return Ok(env_img.trim().to_string());
-        }
+
         let pinned = default_pinned_cua_image();
         match docker.inspect_image(pinned).await {
             Ok(_) => return Ok(pinned.to_string()),
@@ -696,7 +1240,29 @@ impl DockerCuaProvider {
             Err(e) if is_docker_not_found(&e) => {}
             Err(e) => return Err(format_docker_error("inspect_image", endpoint, &e)),
         }
-        Ok(pinned.to_string())
+
+        match self
+            .pull_tracker
+            .pull_and_wait(docker.clone(), endpoint.clone(), pinned.to_string())
+            .await
+        {
+            Ok(()) => Ok(pinned.to_string()),
+            Err(e) if is_manifest_not_found_error(&e) => {
+                tracing::warn!(
+                    pinned = %pinned,
+                    fallback = %CUA_IMAGE_TAG,
+                    error = %e,
+                    "pinned Cua image manifest unavailable; falling back to tag pull"
+                );
+                self.pull_tracker
+                    .clear_snapshot(&endpoint.display_uri(), pinned);
+                self.pull_tracker
+                    .pull_and_wait(docker.clone(), endpoint.clone(), CUA_IMAGE_TAG.to_string())
+                    .await?;
+                Ok(CUA_IMAGE_TAG.to_string())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn resolve_host_port(
@@ -942,18 +1508,41 @@ impl SandboxProvider for DockerCuaProvider {
                 id
             }
             Err(e) if is_docker_not_found(&e) => {
-                let image = self.resolve_image(&docker, &endpoint, spec).await?;
+                let image = self
+                    .resolve_and_ensure_image(&docker, &endpoint, spec)
+                    .await?;
                 let config = build_cua_container_config(spec, &image);
-                let created = docker
+                let created = match docker
                     .create_container(
                         Some(CreateContainerOptions {
                             name: container_name.as_str(),
                             platform: None,
                         }),
-                        config,
+                        config.clone(),
                     )
                     .await
-                    .map_err(|e| format_docker_error("create_container", &endpoint, &e))?;
+                {
+                    Ok(c) => c,
+                    Err(e) if is_no_such_image_error(&e) => {
+                        // Image may have been pruned between inspect and create; pull and retry once.
+                        self.pull_tracker
+                            .pull_and_wait(docker.clone(), endpoint.clone(), image.clone())
+                            .await?;
+                        docker
+                            .create_container(
+                                Some(CreateContainerOptions {
+                                    name: container_name.as_str(),
+                                    platform: None,
+                                }),
+                                config,
+                            )
+                            .await
+                            .map_err(|e| format_docker_error("create_container", &endpoint, &e))?
+                    }
+                    Err(e) => {
+                        return Err(format_docker_error("create_container", &endpoint, &e));
+                    }
+                };
                 docker
                     .start_container(&created.id, None::<StartContainerOptions<String>>)
                     .await

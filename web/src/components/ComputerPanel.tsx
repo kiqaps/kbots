@@ -7,6 +7,7 @@ import {
   Download,
   FileText,
   Folder,
+  Loader2,
   Monitor,
   MonitorOff,
   Play,
@@ -468,6 +469,13 @@ export function ComputerPanel({
         ? "Docker Cua"
         : "Emulator Cua";
 
+  const sandboxProbeQuery = useQuery({
+    queryKey: ["system", "sandboxes"],
+    enabled: st?.provider === "docker_cua" && st?.state === "creating",
+    refetchInterval: 2000,
+    queryFn: async () => (await api.GET("/api/system/sandboxes")).data ?? null,
+  });
+
   return (
     <div className="p-3 space-y-3 h-full overflow-y-auto">
       {/* Sandbox Status Bar */}
@@ -518,6 +526,37 @@ export function ComputerPanel({
           </div>
         ) : null}
       </div>
+
+      {!isDisabled && st?.state === "creating" ? (
+        <div
+          className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-2.5 text-xs space-y-1.5"
+          data-testid="sandbox-creating-banner"
+        >
+          <div className="flex items-center gap-2 font-medium text-sky-900 dark:text-sky-200">
+            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+            <span>
+              {sandboxProbeQuery.data?.pull_in_progress
+                ? "Pulling Cua sandbox image..."
+                : "Starting Bot Computer sandbox..."}
+            </span>
+          </div>
+          <p className="text-muted-foreground break-words">
+            {sandboxProbeQuery.data?.pull_in_progress
+              ? (sandboxProbeQuery.data.pull_status ??
+                "Downloading image layers. This only happens once.")
+              : "First start automatically pulls the Cua image if it is not present locally."}
+          </p>
+          {sandboxProbeQuery.data?.pull_in_progress &&
+          typeof sandboxProbeQuery.data.pull_progress_pct === "number" ? (
+            <div className="h-1.5 w-full rounded-full bg-sky-950/15 dark:bg-sky-200/15 overflow-hidden">
+              <div
+                className="h-full bg-sky-600 dark:bg-sky-400 transition-all duration-300"
+                style={{ width: `${sandboxProbeQuery.data.pull_progress_pct}%` }}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {isDisabled ? (
         <div

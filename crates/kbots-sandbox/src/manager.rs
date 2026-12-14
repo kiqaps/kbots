@@ -190,12 +190,16 @@ impl SandboxManager {
             cpu_cores: sb_cfg.get("cpu_cores").and_then(|v| v.as_f64()),
         };
 
-        // Record creating state if not yet running
+        // Record creating state whenever sandbox is not already running so UI reflects
+        // image pull / container startup progress instead of stale stopped/error state.
         let creating_ext = spec
             .existing_external_id
             .clone()
             .unwrap_or_else(|| format!("kbots-sandbox-{bot_id}"));
-        if existing_row.is_none() {
+        let already_running = existing_row.as_ref().is_some_and(|r| {
+            r.provider_type == effective_kind.as_str() && r.state == SandboxState::Running.as_str()
+        });
+        if !already_running {
             let _ = repos::upsert_sandbox(
                 &self.db,
                 workspace_id,

@@ -3,8 +3,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Cpu,
+  Download,
   ExternalLink,
   KeyRound,
+  Loader2,
   Plus,
   RefreshCw,
   Shield,
@@ -35,8 +37,26 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
   });
   const sandboxesQuery = useQuery({
     queryKey: ["system", "sandboxes"],
+    refetchInterval: (query) => (query.state.data?.pull_in_progress ? 1500 : false),
     queryFn: async () => (await api.GET("/api/system/sandboxes")).data,
   });
+  const [pullingImage, setPullingImage] = useState(false);
+  const [pullErr, setPullErr] = useState<string | null>(null);
+
+  async function handlePullCuaImage() {
+    setPullingImage(true);
+    setPullErr(null);
+    try {
+      const { data, error } = await api.POST("/api/system/sandboxes/pull");
+      if (error || !data) {
+        setPullErr(await extractErrorMessage(error, "Failed to start Cua image pull"));
+      } else {
+        qc.setQueryData(["system", "sandboxes"], data);
+      }
+    } finally {
+      setPullingImage(false);
+    }
+  }
 
   // Personal API Tokens
   const tokensQuery = useQuery({
@@ -255,34 +275,92 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
             <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
               Bot Computer Sandbox (Optional)
             </p>
-            <div className="rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-sm font-medium">
-                  Docker Cua{" "}
-                  {sandboxesQuery.data?.docker_version
-                    ? `(v${sandboxesQuery.data.docker_version})`
-                    : ""}
-                </p>
-                {sandboxesQuery.data?.docker_endpoint ? (
-                  <p className="text-[11px] font-mono text-muted-foreground break-all">
-                    Endpoint: {sandboxesQuery.data.docker_endpoint}
+            <div className="rounded-lg border p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">
+                    Docker Cua{" "}
+                    {sandboxesQuery.data?.docker_version
+                      ? `(v${sandboxesQuery.data.docker_version})`
+                      : ""}
                   </p>
-                ) : null}
-                <p className="text-xs text-muted-foreground break-words">
-                  {sandboxesQuery.data?.message ?? "Checking Docker daemon..."}
-                </p>
-                <p className="text-[11px] text-muted-foreground mt-1">
-                  Optional: bots still work for chat, memory, routines, and integrations without Docker.
-                </p>
+                  {sandboxesQuery.data?.docker_endpoint ? (
+                    <p className="text-[11px] font-mono text-muted-foreground break-all">
+                      Endpoint: {sandboxesQuery.data.docker_endpoint}
+                    </p>
+                  ) : null}
+                  <p className="text-xs text-muted-foreground break-words">
+                    {sandboxesQuery.data?.message ?? "Checking Docker daemon..."}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground mt-1">
+                    Optional: bots still work for chat, memory, routines, and integrations without Docker.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant={sandboxesQuery.data?.docker_available ? "success" : "secondary"}>
+                    {sandboxesQuery.data?.docker_available ? "Docker Ready" : "No Docker"}
+                  </Badge>
+                  <Badge
+                    variant={
+                      sandboxesQuery.data?.cua_image_present
+                        ? "success"
+                        : sandboxesQuery.data?.pull_in_progress
+                          ? "secondary"
+                          : sandboxesQuery.data?.pull_error
+                            ? "warning"
+                            : "outline"
+                    }
+                  >
+                    {sandboxesQuery.data?.cua_image_present
+                      ? "Cua Image Present"
+                      : sandboxesQuery.data?.pull_in_progress
+                        ? typeof sandboxesQuery.data.pull_progress_pct === "number"
+                          ? `Pulling (${sandboxesQuery.data.pull_progress_pct}%)`
+                          : "Pulling..."
+                        : sandboxesQuery.data?.pull_error
+                          ? "Pull Failed"
+                          : "Auto-Pull Ready"}
+                  </Badge>
+                  {sandboxesQuery.data?.docker_available &&
+                  !sandboxesQuery.data?.cua_image_present &&
+                  !sandboxesQuery.data?.pull_in_progress ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      data-testid="system-pull-cua-image-btn"
+                      disabled={pullingImage}
+                      onClick={() => void handlePullCuaImage()}
+                    >
+                      {pullingImage ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {pullingImage ? "Starting..." : "Pull Image"}
+                    </Button>
+                  ) : null}
+                </div>
               </div>
-              <div className="flex items-center gap-2">
-                <Badge variant={sandboxesQuery.data?.docker_available ? "success" : "secondary"}>
-                  {sandboxesQuery.data?.docker_available ? "Docker Ready" : "No Docker"}
-                </Badge>
-                <Badge variant={sandboxesQuery.data?.cua_image_present ? "success" : "warning"}>
-                  {sandboxesQuery.data?.cua_image_present ? "Cua Image Present" : "Image Not Pulled"}
-                </Badge>
-              </div>
+              {sandboxesQuery.data?.pull_in_progress ? (
+                <div className="space-y-1">
+                  {typeof sandboxesQuery.data.pull_progress_pct === "number" ? (
+                    <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                      <div
+                        className="h-full bg-primary transition-all duration-300"
+                        style={{ width: `${sandboxesQuery.data.pull_progress_pct}%` }}
+                      />
+                    </div>
+                  ) : null}
+                  {sandboxesQuery.data.pull_status ? (
+                    <p className="text-[11px] font-mono text-muted-foreground truncate">
+                      {sandboxesQuery.data.pull_status}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+              {pullErr ? <p className="text-xs text-destructive">{pullErr}</p> : null}
             </div>
           </div>
         </CardContent>

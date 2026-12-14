@@ -660,6 +660,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/sandboxes/pull": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["pull_system_sandbox_image"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/threads/{id}": {
         parameters: {
             query?: never;
@@ -1096,6 +1112,11 @@ export interface components {
             docker_version?: string | null;
             emulator_available: boolean;
             message?: string | null;
+            pull_error?: string | null;
+            pull_in_progress?: boolean;
+            /** Format: int32 */
+            pull_progress_pct?: number | null;
+            pull_status?: string | null;
         };
         SendMessageRequest: {
             content: string;
@@ -2558,6 +2579,31 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["SandboxSystemProbe"];
                 };
+            };
+        };
+    };
+    pull_system_sandbox_image: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxSystemProbe"];
+                };
+            };
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
