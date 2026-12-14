@@ -902,6 +902,9 @@
         "responses": {
           "101": {
             "description": "WebSocket live PNG desktop stream"
+          },
+          "409": {
+            "description": "Bot Computer is not currently running"
           }
         }
       }
@@ -3457,6 +3460,20 @@
               "null"
             ]
           },
+          "idle_shutdown_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
           "last_active_at": {
             "type": [
               "string",
@@ -3488,6 +3505,11 @@
         "properties": {
           "cua_image_present": {
             "type": "boolean"
+          },
+          "default_idle_timeout_secs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "default_image": {
             "type": "string"

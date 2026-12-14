@@ -36,6 +36,8 @@ pub struct InternalMcpTokenClaims {
     pub exp_unix: i64,
     #[serde(default = "default_sandbox_available")]
     pub sandbox_available: bool,
+    #[serde(default)]
+    pub turn_id: Option<String>,
 }
 
 pub fn mint_internal_mcp_token(
@@ -45,7 +47,7 @@ pub fn mint_internal_mcp_token(
     thread_id: &str,
     ttl: Duration,
 ) -> Result<String> {
-    mint_internal_mcp_token_with_capabilities(cipher, workspace_id, bot_id, thread_id, ttl, true)
+    mint_internal_mcp_token_for_turn(cipher, workspace_id, bot_id, thread_id, None, ttl, true)
 }
 
 pub fn mint_internal_mcp_token_with_capabilities(
@@ -56,12 +58,33 @@ pub fn mint_internal_mcp_token_with_capabilities(
     ttl: Duration,
     sandbox_available: bool,
 ) -> Result<String> {
+    mint_internal_mcp_token_for_turn(
+        cipher,
+        workspace_id,
+        bot_id,
+        thread_id,
+        None,
+        ttl,
+        sandbox_available,
+    )
+}
+
+pub fn mint_internal_mcp_token_for_turn(
+    cipher: &SecretCipher,
+    workspace_id: &str,
+    bot_id: &str,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    ttl: Duration,
+    sandbox_available: bool,
+) -> Result<String> {
     let claims = InternalMcpTokenClaims {
         workspace_id: workspace_id.to_string(),
         bot_id: bot_id.to_string(),
         thread_id: thread_id.to_string(),
         exp_unix: Utc::now().timestamp() + (ttl.as_secs() as i64).max(1),
         sandbox_available,
+        turn_id: turn_id.map(String::from),
     };
     let val = serde_json::to_value(&claims).map_err(|e| CoreError::Crypto(e.to_string()))?;
     let blob = cipher.encrypt_json(&val)?;
@@ -94,12 +117,17 @@ pub fn verify_internal_mcp_token(
 
 pub type NotificationBroadcaster = Arc<dyn Fn(NotificationRow) + Send + Sync>;
 
+/// Callback invoked when an on-demand Computer wake fails during a tool call:
+/// `(thread_id, message_id, reason)`.
+pub type ComputerUnavailableNotifier = Arc<dyn Fn(String, String, String) + Send + Sync>;
+
 pub struct InternalMcpState {
     pub db: DbPool,
     pub cipher: SecretCipher,
     pub sandboxes: Arc<SandboxManager>,
     pub scheduler: Arc<RoutineScheduler>,
     pub broadcast_notification: NotificationBroadcaster,
+    pub on_computer_unavailable: Option<ComputerUnavailableNotifier>,
     sessions: Mutex<BTreeSet<String>>,
 }
 
@@ -117,8 +145,17 @@ impl InternalMcpState {
             sandboxes,
             scheduler,
             broadcast_notification,
+            on_computer_unavailable: None,
             sessions: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn with_computer_unavailable_notifier(
+        mut self,
+        notifier: ComputerUnavailableNotifier,
+    ) -> Self {
+        self.on_computer_unavailable = Some(notifier);
+        self
     }
 }
 
@@ -242,10 +279,19 @@ pub async fn handle_internal_mcp(
                 .unwrap_or_else(|| json!({}));
 
             match dispatch_internal_tool(&state, &claims, tool, &args).await {
-                Ok(text) => Json(json!({
+                Ok(ToolOutcome::Text(text)) => Json(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
+                        "content": [{ "type": "text", "text": text }]
+                    }
+                }))
+                .into_response(),
+                Ok(ToolOutcome::SoftError(text)) => Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "isError": true,
                         "content": [{ "type": "text", "text": text }]
                     }
                 }))
@@ -276,31 +322,58 @@ pub async fn handle_internal_mcp(
     }
 }
 
+enum ToolOutcome {
+    Text(String),
+    SoftError(String),
+}
+
 async fn dispatch_internal_tool(
     state: &InternalMcpState,
     claims: &InternalMcpTokenClaims,
     tool: &str,
     args: &Value,
-) -> Result<String> {
+) -> Result<ToolOutcome> {
     let ws = &claims.workspace_id;
     let bot = &claims.bot_id;
 
-    if matches!(
+    let is_sandbox_tool = matches!(
         tool,
         "sandbox_exec"
             | "sandbox_file_list"
             | "sandbox_file_read"
             | "sandbox_file_write"
             | "sandbox_file_delete"
-    ) && !claims.sandbox_available
-    {
-        return Err(CoreError::Sandbox(
-            "Bot Computer is not available for this turn (disabled or sandbox backend unavailable)."
-                .to_string(),
-        ));
+    );
+    if is_sandbox_tool {
+        if !claims.sandbox_available {
+            return Err(CoreError::Sandbox(
+                "Bot Computer is not available for this turn (disabled or sandbox backend unavailable)."
+                    .to_string(),
+            ));
+        }
+        // Lazily wake the Computer and attach a turn-scoped lease if running inside a turn.
+        if let Some(ref turn_id) = claims.turn_id
+            && let Err(e) = state.sandboxes.acquire_turn_lease(ws, bot, turn_id).await
+        {
+            let reason = e.to_string();
+            tracing::warn!(
+                workspace_id = %ws,
+                bot_id = %bot,
+                thread_id = %claims.thread_id,
+                tool = %tool,
+                error = %reason,
+                "bot computer unavailable during internal MCP tool call"
+            );
+            if let Some(ref notifier) = state.on_computer_unavailable {
+                notifier(claims.thread_id.clone(), turn_id.clone(), reason.clone());
+            }
+            return Ok(ToolOutcome::SoftError(format!(
+                "Bot Computer is currently unavailable ({reason}). Chat, memory, routines, and integrations remain available."
+            )));
+        }
     }
 
-    match tool {
+    let text = match tool {
         // ---------- Sandbox Tools ----------
         "sandbox_exec" => {
             let cmd = args
@@ -593,5 +666,6 @@ async fn dispatch_internal_tool(
         other => Err(CoreError::NotFound(format!(
             "unknown internal kbots MCP tool '{other}'"
         ))),
-    }
+    }?;
+    Ok(ToolOutcome::Text(text))
 }

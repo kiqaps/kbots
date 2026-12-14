@@ -116,6 +116,23 @@ pub async fn list_bots(
     Ok(Json(out))
 }
 
+fn validate_sandbox_config(cfg: &serde_json::Value) -> ApiResult<()> {
+    let Some(obj) = cfg.as_object() else {
+        return Err(ApiError::bad_request(
+            "sandbox_config must be a JSON object",
+        ));
+    };
+    if let Some(idle_val) = obj.get("idle_timeout_secs")
+        && !idle_val.is_null()
+        && idle_val.as_u64().is_none()
+    {
+        return Err(ApiError::bad_request(
+            "sandbox_config.idle_timeout_secs must be a non-negative integer (seconds, or 0 to disable auto-shutdown)",
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/api/bots",
@@ -148,12 +165,18 @@ pub async fn create_bot(
             "invalid sandbox_provider: expected 'none', 'docker_cua', or 'emulator_cua'",
         ));
     }
+    if let Some(ref sc) = req.sandbox_config {
+        validate_sandbox_config(sc)?;
+    }
     if let Some(ref hc) = req.harness_config
         && !hc.is_object()
     {
         return Err(ApiError::bad_request(
             "harness_config must be a JSON object",
         ));
+    }
+    if let Some(ref sc) = req.sandbox_config {
+        validate_sandbox_config(sc)?;
     }
     let harness_cfg_str =
         serde_json::to_string(&req.harness_config.unwrap_or_else(|| serde_json::json!({})))
@@ -220,12 +243,18 @@ pub async fn update_bot(
             "harness_config must be a JSON object",
         ));
     }
+    if let Some(ref sc) = req.sandbox_config {
+        validate_sandbox_config(sc)?;
+    }
     if let Some(ref sp) = req.sandbox_provider
         && SandboxKind::parse(sp).is_none()
     {
         return Err(ApiError::bad_request(
             "invalid sandbox_provider: expected 'none', 'docker_cua', or 'emulator_cua'",
         ));
+    }
+    if let Some(ref sc) = req.sandbox_config {
+        validate_sandbox_config(sc)?;
     }
     let disabling_sandbox = req.sandbox_provider.as_deref() == Some(SandboxKind::None.as_str());
     let bot = repos::update_bot(
@@ -748,9 +777,12 @@ pub async fn probe_system_harness(
     responses((status = 200, body = kbots_sandbox::SandboxSystemProbe))
 )]
 pub async fn system_sandboxes(
+    State(state): State<Arc<AppState>>,
     _auth: AuthContext,
 ) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
-    Ok(Json(kbots_sandbox::DockerCuaProvider::probe_system().await))
+    let mut probe = kbots_sandbox::DockerCuaProvider::probe_system().await;
+    probe.default_idle_timeout_secs = state.sandboxes.default_idle_timeout_secs();
+    Ok(Json(probe))
 }
 
 #[utoipa::path(
@@ -760,8 +792,10 @@ pub async fn system_sandboxes(
     responses((status = 200, body = kbots_sandbox::SandboxSystemProbe), (status = 502))
 )]
 pub async fn pull_system_sandbox_image(
+    State(state): State<Arc<AppState>>,
     _auth: AuthContext,
 ) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
-    let probe = kbots_sandbox::DockerCuaProvider::trigger_default_image_pull().await?;
+    let mut probe = kbots_sandbox::DockerCuaProvider::trigger_default_image_pull().await?;
+    probe.default_idle_timeout_secs = state.sandboxes.default_idle_timeout_secs();
     Ok(Json(probe))
 }

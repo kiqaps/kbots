@@ -124,6 +124,7 @@ pub trait TurnContextHook: Send + Sync {
         workspace_id: &str,
         bot: &BotRow,
         thread_id: &str,
+        turn_id: &str,
     ) -> Result<PreparedTurnContext>;
 }
 
@@ -227,6 +228,22 @@ impl TurnCoordinator {
             .entry(thread_id.to_string())
             .or_insert_with(|| Arc::new(ThreadStreamHub::new()))
             .clone()
+    }
+
+    pub async fn publish_computer_unavailable(
+        &self,
+        thread_id: &str,
+        message_id: &str,
+        reason: &str,
+    ) {
+        let hub = self.get_or_create_stream(thread_id).await;
+        hub.publish(
+            "computer_unavailable",
+            thread_id,
+            message_id,
+            json!({ "reason": reason }),
+        )
+        .await;
     }
 
     async fn bot_queue_lock(&self, bot_id: &str) -> Arc<Mutex<()>> {
@@ -462,7 +479,10 @@ impl TurnCoordinator {
     ) -> Result<MessageRow> {
         // Prepare optional sandbox lease + MCP servers via TurnContextHook
         let turn_ctx = match &self.turn_hook {
-            Some(hook) => match hook.prepare_turn(workspace_id, bot, &thread.id).await {
+            Some(hook) => match hook
+                .prepare_turn(workspace_id, bot, &thread.id, assistant_msg_id)
+                .await
+            {
                 Ok(ctx) => ctx,
                 Err(e) => {
                     let msg = format!("failed to prepare MCP context: {e}");

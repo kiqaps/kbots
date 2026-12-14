@@ -22,7 +22,7 @@ impl StreamableHttpMcpClient {
     pub fn new(url: String, extra_headers: BTreeMap<String, String>) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| CoreError::Integration(format!("failed to build MCP HTTP client: {e}")))?;
         Ok(Self {

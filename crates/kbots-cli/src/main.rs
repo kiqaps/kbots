@@ -37,6 +37,13 @@ enum Commands {
         emulator_mode: bool,
         #[arg(long, env = "KBOTS_WEB_DIR")]
         web_dir: Option<PathBuf>,
+        /// Idle timeout in seconds before automatically stopping unused Bot Computers (0 disables default auto-stop)
+        #[arg(
+            long,
+            default_value_t = kbots_server::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
+            env = "KBOTS_SANDBOX_IDLE_TIMEOUT_SECS"
+        )]
+        sandbox_idle_timeout_secs: u64,
     },
     /// Run the local stateful emulator cluster (ACP, Cua, Slack, GitHub)
     Emulators {
@@ -143,6 +150,7 @@ async fn run_command(command: Commands) -> anyhow::Result<()> {
             dev_no_auth,
             emulator_mode,
             web_dir,
+            sandbox_idle_timeout_secs,
         } => {
             kbots_server::serve(ServerConfig {
                 host,
@@ -151,6 +159,7 @@ async fn run_command(command: Commands) -> anyhow::Result<()> {
                 dev_no_auth,
                 emulator_mode,
                 web_dir,
+                sandbox_idle_timeout_secs,
             })
             .await?;
         }

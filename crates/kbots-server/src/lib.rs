@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod chat;
 pub mod computer;
+pub mod cua_mcp;
 pub mod error;
 pub mod integrations;
 pub mod routines;
@@ -25,9 +26,9 @@ use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
 use kbots_integrations::IntegrationRegistry;
 use kbots_routines::{
-    InternalMcpState, RoutineScheduler, handle_internal_mcp,
-    mint_internal_mcp_token_with_capabilities,
+    InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token_for_turn,
 };
+pub use kbots_sandbox::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS;
 use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,7 @@ pub struct ServerConfig {
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
+    pub sandbox_idle_timeout_secs: u64,
 }
 
 #[derive(RustEmbed)]
@@ -63,6 +65,7 @@ impl Default for ServerConfig {
             dev_no_auth: false,
             emulator_mode: false,
             web_dir: None,
+            sandbox_idle_timeout_secs: DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
         }
     }
 }
@@ -94,6 +97,19 @@ impl ServerConfig {
     }
 }
 
+/// RAII guard that synchronously releases any lazy Computer leases acquired during a turn
+/// (without ever acquiring a lease or booting the sandbox if no Computer tool was called).
+struct LazyTurnLeaseGuard {
+    sandboxes: Arc<SandboxManager>,
+    turn_id: String,
+}
+
+impl Drop for LazyTurnLeaseGuard {
+    fn drop(&mut self) {
+        self.sandboxes.release_turn_leases(&self.turn_id);
+    }
+}
+
 struct SandboxTurnHook {
     db: DbPool,
     sandboxes: Arc<SandboxManager>,
@@ -109,6 +125,7 @@ impl TurnContextHook for SandboxTurnHook {
         workspace_id: &str,
         bot: &BotRow,
         thread_id: &str,
+        turn_id: &str,
     ) -> CoreResult<PreparedTurnContext> {
         let mut servers = Vec::new();
         let mut lease_guard: Option<Box<dyn Send + Sync>> = None;
@@ -116,53 +133,79 @@ impl TurnContextHook for SandboxTurnHook {
         let mut system_context_note = None;
         let mut computer_unavailable_reason = None;
 
-        // 1. Optional Cua Sandbox /mcp (non-blocking: disabled or unavailable sandboxes never block turns)
-        if self.sandboxes.is_kind_enabled(&bot.sandbox_provider) {
-            match self.sandboxes.acquire_lease(workspace_id, &bot.id).await {
-                Ok((handle, lease)) => {
-                    let mut cua_headers = BTreeMap::new();
-                    cua_headers.insert(
-                        "Authorization".to_string(),
-                        format!("Bearer {}", handle.cua_env_token),
-                    );
-                    servers.push(McpServerConfig::Http {
-                        name: "cua".to_string(),
-                        url: handle.mcp_url,
-                        headers: cua_headers,
-                    });
-                    lease_guard = Some(Box::new(lease));
-                    sandbox_available = true;
-                }
-                Err(e) => {
-                    let reason = e.to_string();
-                    tracing::warn!(
-                        workspace_id,
-                        bot_id = %bot.id,
-                        provider = %bot.sandbox_provider,
-                        error = %reason,
-                        "bot computer unavailable; continuing turn without computer tools"
-                    );
-                    system_context_note = Some(format!(
-                        "Note: Your optional Linux Computer sandbox is currently unavailable ({reason}). Computer desktop, terminal, and workspace file tools are disabled for this turn, while chat, memory, routines, notifications, and attached integrations remain available. Only mention this if the user asks for something that requires the Computer."
-                    ));
-                    computer_unavailable_reason = Some(reason);
+        let computer_enabled = self.sandboxes.is_kind_enabled(&bot.sandbox_provider);
+        let base_url_opt = self.internal_base_url.read().await.clone();
+
+        // 1. Optional Cua Sandbox /mcp
+        // When an internal HTTP base URL is available (all normal server runs), wire the lazy
+        // `/mcp/cua` proxy so the Bot Computer stays powered off until a tool actually uses it.
+        // Only fall back to eager `acquire_lease` for in-process unit tests without an HTTP server.
+        let mut use_lazy_cua_proxy = false;
+        if computer_enabled {
+            if base_url_opt.is_some() {
+                sandbox_available = true;
+                use_lazy_cua_proxy = true;
+                lease_guard = Some(Box::new(LazyTurnLeaseGuard {
+                    sandboxes: self.sandboxes.clone(),
+                    turn_id: turn_id.to_string(),
+                }));
+            } else {
+                match self.sandboxes.acquire_lease(workspace_id, &bot.id).await {
+                    Ok((handle, lease)) => {
+                        let mut cua_headers = BTreeMap::new();
+                        cua_headers.insert(
+                            "Authorization".to_string(),
+                            format!("Bearer {}", handle.cua_env_token),
+                        );
+                        servers.push(McpServerConfig::Http {
+                            name: "cua".to_string(),
+                            url: handle.mcp_url,
+                            headers: cua_headers,
+                        });
+                        lease_guard = Some(Box::new(lease));
+                        sandbox_available = true;
+                    }
+                    Err(e) => {
+                        let reason = e.to_string();
+                        tracing::warn!(
+                            workspace_id,
+                            bot_id = %bot.id,
+                            provider = %bot.sandbox_provider,
+                            error = %reason,
+                            "bot computer unavailable; continuing turn without computer tools"
+                        );
+                        system_context_note = Some(format!(
+                            "Note: Your optional Linux Computer sandbox is currently unavailable ({reason}). Computer desktop, terminal, and workspace file tools are disabled for this turn, while chat, memory, routines, notifications, and attached integrations remain available. Only mention this if the user asks for something that requires the Computer."
+                        ));
+                        computer_unavailable_reason = Some(reason);
+                    }
                 }
             }
         }
 
-        let base_url_opt = self.internal_base_url.read().await.clone();
         let turn_token = if base_url_opt.is_some() {
-            Some(mint_internal_mcp_token_with_capabilities(
+            Some(mint_internal_mcp_token_for_turn(
                 &self.cipher,
                 workspace_id,
                 &bot.id,
                 thread_id,
+                Some(turn_id),
                 Duration::from_secs(60 * 15),
                 sandbox_available,
             )?)
         } else {
             None
         };
+
+        if use_lazy_cua_proxy && let (Some(base_url), Some(token)) = (&base_url_opt, &turn_token) {
+            let mut cua_headers = BTreeMap::new();
+            cua_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            servers.push(McpServerConfig::Http {
+                name: "cua".to_string(),
+                url: format!("{base_url}/mcp/cua"),
+                headers: cua_headers,
+            });
+        }
 
         // 2. Internal kbots /mcp/internal
         if let (Some(base_url), Some(token)) = (&base_url_opt, &turn_token) {
@@ -225,6 +268,7 @@ pub struct AppState {
     pub turns: Arc<TurnCoordinator>,
     pub scheduler: Arc<RoutineScheduler>,
     pub internal_mcp: Arc<InternalMcpState>,
+    pub cua_mcp: Arc<cua_mcp::CuaMcpProxy>,
     pub internal_base_url: Arc<RwLock<Option<String>>>,
     pub emulator_cluster_info: Arc<RwLock<Option<EmulatorClusterInfo>>>,
     pub shutdown: CancellationToken,
@@ -242,6 +286,24 @@ impl AppState {
         emulator_mode: bool,
         web_dir: Option<PathBuf>,
     ) -> Self {
+        Self::new_with_idle_timeout(
+            db,
+            cipher,
+            dev_no_auth,
+            emulator_mode,
+            web_dir,
+            Duration::from_secs(DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS),
+        )
+    }
+
+    pub fn new_with_idle_timeout(
+        db: DbPool,
+        cipher: SecretCipher,
+        dev_no_auth: bool,
+        emulator_mode: bool,
+        web_dir: Option<PathBuf>,
+        sandbox_idle_ttl: Duration,
+    ) -> Self {
         let default_sb_kind = if emulator_mode {
             SandboxKind::EmulatorCua
         } else {
@@ -251,7 +313,7 @@ impl AppState {
             db.clone(),
             cipher.clone(),
             default_sb_kind,
-            Duration::from_secs(30 * 60),
+            sandbox_idle_ttl,
         );
         sb_mgr.register_provider(Arc::new(EmulatorCuaProvider::default()));
         if let Ok(docker_provider) = DockerCuaProvider::new_auto() {
@@ -278,13 +340,29 @@ impl AppState {
         let scheduler = Arc::new(RoutineScheduler::new(db.clone(), routine_exec));
 
         let turns_for_notif = turns.clone();
-        let internal_mcp = Arc::new(InternalMcpState::new(
-            db.clone(),
-            cipher.clone(),
-            sandboxes.clone(),
-            scheduler.clone(),
-            Arc::new(move |notif| turns_for_notif.broadcast_notification(notif)),
-        ));
+        let turns_for_unavail = turns.clone();
+        let internal_mcp = Arc::new(
+            InternalMcpState::new(
+                db.clone(),
+                cipher.clone(),
+                sandboxes.clone(),
+                scheduler.clone(),
+                Arc::new(move |notif| turns_for_notif.broadcast_notification(notif)),
+            )
+            .with_computer_unavailable_notifier(Arc::new(
+                move |thread_id, message_id, reason| {
+                    let turns = turns_for_unavail.clone();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            turns
+                                .publish_computer_unavailable(&thread_id, &message_id, &reason)
+                                .await;
+                        });
+                    }
+                },
+            )),
+        );
+        let cua_mcp = Arc::new(cua_mcp::CuaMcpProxy::new());
 
         Self {
             db,
@@ -294,6 +372,7 @@ impl AppState {
             turns,
             scheduler,
             internal_mcp,
+            cua_mcp,
             internal_base_url,
             emulator_cluster_info,
             shutdown: CancellationToken::new(),
@@ -715,6 +794,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/mcp/integrations/{id}",
             post(integrations::handle_integration_mcp),
         )
+        .route("/mcp/cua", post(cua_mcp::handle_cua_mcp))
         .route(
             "/api/webhooks/integrations/slack/{id}",
             post(integrations::inbound_slack_webhook),
@@ -734,10 +814,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 pub async fn reconcile_on_startup(db: &DbPool) -> anyhow::Result<()> {
     let msgs = repos::reconcile_orphaned_streaming_messages(db).await?;
     let runs = repos::reconcile_orphaned_running_routine_runs(db).await?;
-    if msgs > 0 || runs > 0 {
+    let sandboxes = repos::reconcile_orphaned_creating_sandboxes(db).await?;
+    if msgs > 0 || runs > 0 || sandboxes > 0 {
         tracing::warn!(
             orphaned_messages = msgs,
             orphaned_routine_runs = runs,
+            orphaned_creating_sandboxes = sandboxes,
             "reconciled orphaned in-flight records on startup"
         );
     }
@@ -775,12 +857,13 @@ where
     let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(&cfg.db_path)).await?;
     reconcile_on_startup(&db).await?;
 
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(AppState::new_with_idle_timeout(
         db,
         cipher,
         cfg.dev_no_auth,
         cfg.emulator_mode,
         cfg.web_dir,
+        Duration::from_secs(cfg.sandbox_idle_timeout_secs),
     ));
     let sweeper = state.sandboxes.spawn_idle_sweeper();
     let mut scheduler_task = state.scheduler.spawn_daemon();

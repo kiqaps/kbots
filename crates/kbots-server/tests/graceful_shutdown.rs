@@ -27,6 +27,7 @@ async fn graceful_shutdown_closes_active_sse_and_ws_connections_promptly() {
         dev_no_auth: true,
         emulator_mode: true,
         web_dir: None,
+        ..Default::default()
     };
 
     let server_task = tokio::spawn(async move {
@@ -93,6 +94,14 @@ async fn graceful_shutdown_closes_active_sse_and_ws_connections_promptly() {
         .unwrap();
     assert_eq!(thread_sse_resp.status().as_u16(), 200);
     let mut thread_stream = thread_sse_resp.bytes_stream();
+
+    // Start the bot's Computer before attaching passive screen stream + PTY terminal
+    let start_resp = http
+        .post(format!("{base}/api/bots/{bot_id}/sandbox/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status().as_u16(), 200);
 
     // Open both WebSocket endpoints (screen stream + PTY terminal)
     let (mut screen_ws, _) = tokio_tungstenite::connect_async(format!(

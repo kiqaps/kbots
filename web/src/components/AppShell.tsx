@@ -60,7 +60,9 @@ function SandboxDot({ status, provider }: { status?: string; provider?: string }
       ? "Computer running"
       : status === "error"
         ? "Computer unavailable (chat still works)"
-        : `Computer ${status ?? "stopped"}`;
+        : status === "creating" || status === "starting"
+          ? "Computer starting..."
+          : "Computer powered off (wakes on demand)";
   return (
     <span
       title={title}

@@ -295,6 +295,21 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
                   <p className="text-[11px] text-muted-foreground mt-1">
                     Optional: bots still work for chat, memory, routines, and integrations without Docker.
                   </p>
+                  <p
+                    className="text-[11px] text-muted-foreground mt-0.5"
+                    data-testid="system-idle-timeout-info"
+                  >
+                    Default idle auto-shutdown:{" "}
+                    {typeof sandboxesQuery.data?.default_idle_timeout_secs === "number"
+                      ? sandboxesQuery.data.default_idle_timeout_secs === 0
+                        ? "Disabled"
+                        : sandboxesQuery.data.default_idle_timeout_secs < 60
+                          ? `${sandboxesQuery.data.default_idle_timeout_secs}s`
+                          : `${Math.round(sandboxesQuery.data.default_idle_timeout_secs / 60)} min`
+                      : "15 min"}{" "}
+                    (override per bot in Bot Settings or via{" "}
+                    <code className="font-mono">KBOTS_SANDBOX_IDLE_TIMEOUT_SECS</code>)
+                  </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant={sandboxesQuery.data?.docker_available ? "success" : "secondary"}>

@@ -53,6 +53,24 @@ const DEFAULT_PROMPT_WITH_COMPUTER =
   "You are a capable autonomous assistant with a dedicated Linux Computer.";
 const DEFAULT_PROMPT_WITHOUT_COMPUTER = "You are a capable autonomous assistant.";
 
+const IDLE_TIMEOUT_PRESETS: Array<{ value: string; label: string }> = [
+  { value: "300", label: "5 minutes" },
+  { value: "900", label: "15 minutes" },
+  { value: "1800", label: "30 minutes" },
+  { value: "3600", label: "1 hour" },
+  { value: "0", label: "Never (keep running)" },
+];
+
+function formatIdleTimeoutLabel(secs: number): string {
+  if (secs === 0) return "disabled";
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} min`;
+  const hrs = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? `${hrs}h ${rem}m` : `${hrs} hr`;
+}
+
 interface BotFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -79,6 +97,7 @@ export function BotFormDialog({
   const [sandboxProvider, setSandboxProvider] = useState(
     emulatorMode ? "emulator_cua" : "none",
   );
+  const [sandboxIdleTimeout, setSandboxIdleTimeout] = useState("");
   const [selectedIntIds, setSelectedIntIds] = useState<string[]>([]);
 
   // ACP configuration state
@@ -173,6 +192,13 @@ export function BotFormDialog({
       setHarnessType(editingBot.harness_type);
       setHarnessModel(editingBot.harness_model ?? "");
       setSandboxProvider(editingBot.sandbox_provider);
+      const rawIdle =
+        editingBot.sandbox_config &&
+        typeof editingBot.sandbox_config === "object" &&
+        !Array.isArray(editingBot.sandbox_config)
+          ? (editingBot.sandbox_config as Record<string, unknown>).idle_timeout_secs
+          : undefined;
+      setSandboxIdleTimeout(typeof rawIdle === "number" ? String(rawIdle) : "");
       if (editingBot.harness_type === "acp") {
         const hydrated = hydrateAcpFormState(editingBot.harness_config);
         setAcpPreset(hydrated.preset);
@@ -196,6 +222,7 @@ export function BotFormDialog({
       setHarnessType(emulatorMode ? "emulator" : "acp");
       setHarnessModel("");
       setSandboxProvider(emulatorMode ? "emulator_cua" : "none");
+      setSandboxIdleTimeout("");
       setSelectedIntIds([]);
       setAcpPreset("omp");
       setAcpCommand("omp");
@@ -347,6 +374,21 @@ export function BotFormDialog({
         ? buildAcpHarnessConfig(acpPreset, acpCommand, acpArgsText, acpEnvRows)
         : {};
 
+    const baseSandboxConfig: Record<string, unknown> =
+      editingBot?.sandbox_config &&
+      typeof editingBot.sandbox_config === "object" &&
+      !Array.isArray(editingBot.sandbox_config)
+        ? { ...(editingBot.sandbox_config as Record<string, unknown>) }
+        : {};
+    if (sandboxProvider !== "none" && sandboxIdleTimeout !== "") {
+      const parsed = Number.parseInt(sandboxIdleTimeout, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        baseSandboxConfig.idle_timeout_secs = parsed;
+      }
+    } else {
+      delete baseSandboxConfig.idle_timeout_secs;
+    }
+
     setSaving(true);
     try {
       let saved: BotResponse | undefined;
@@ -361,6 +403,7 @@ export function BotFormDialog({
             harness_model: harnessModel.trim() || null,
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
+            sandbox_config: baseSandboxConfig,
           },
         });
         if (apiErr || !data) {
@@ -378,6 +421,7 @@ export function BotFormDialog({
             harness_model: harnessModel.trim() || undefined,
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
+            sandbox_config: baseSandboxConfig,
           },
         });
         if (apiErr || !data) {
@@ -922,7 +966,42 @@ export function BotFormDialog({
                 Computer is optional. This bot can chat, use memory, run routines, and call
                 integrations without Docker.
               </p>
-            ) : null}
+            ) : (
+              <div className="space-y-1 pt-1">
+                <label
+                  className="text-xs font-medium text-muted-foreground"
+                  htmlFor="bot-sandbox-idle-timeout"
+                >
+                  Auto-Shutdown When Idle
+                </label>
+                <Select
+                  id="bot-sandbox-idle-timeout"
+                  data-testid="bot-sandbox-idle-timeout"
+                  value={sandboxIdleTimeout}
+                  onChange={(e) => setSandboxIdleTimeout(e.target.value)}
+                >
+                  <option value="">
+                    Server default (
+                    {formatIdleTimeoutLabel(sandboxesQuery.data?.default_idle_timeout_secs ?? 900)})
+                  </option>
+                  {IDLE_TIMEOUT_PRESETS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  {sandboxIdleTimeout !== "" &&
+                  !IDLE_TIMEOUT_PRESETS.some((p) => p.value === sandboxIdleTimeout) ? (
+                    <option value={sandboxIdleTimeout}>
+                      Custom ({formatIdleTimeoutLabel(Number(sandboxIdleTimeout) || 0)})
+                    </option>
+                  ) : null}
+                </Select>
+                <p className="text-[11px] text-muted-foreground">
+                  The Computer stays off until needed and powers off automatically after inactivity.
+                  Workspace files are preserved.
+                </p>
+              </div>
+            )}
             {sandboxProvider === "docker_cua" && sandboxesQuery.data ? (
               !sandboxesQuery.data.docker_available ? (
                 <div

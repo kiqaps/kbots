@@ -9,8 +9,19 @@ use kbots_core::{
 };
 use kbots_db::{DbPool, repos};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
+use tokio::time::MissedTickBehavior;
 use utoipa::ToSchema;
+
+/// Default idle timeout before automatically stopping an unused Bot Computer (15 minutes).
+pub const DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+
+/// Extracts an optional per-bot `idle_timeout_secs` override from `bot.sandbox_config_json`.
+/// `Some(0)` explicitly disables idle auto-shutdown for that bot.
+pub fn parse_bot_idle_timeout_secs(sandbox_config_json: &str) -> Option<u64> {
+    let cfg: serde_json::Value = serde_json::from_str(sandbox_config_json).ok()?;
+    cfg.get("idle_timeout_secs").and_then(|v| v.as_u64())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SandboxStatusSummary {
@@ -22,18 +33,41 @@ pub struct SandboxStatusSummary {
     pub active_leases: usize,
     pub agent_turn_active: bool,
     pub last_active_at: Option<String>,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub idle_shutdown_at: Option<String>,
     pub error_message: Option<String>,
 }
 
-/// RAII lease guard keeping a bot's sandbox awake while held by an agent turn,
-/// open PTY terminal, or live screen WebSocket.
+/// RAII lease guard keeping a bot's sandbox awake while held by an active computer operation
+/// or an agent turn that has used the Computer. Dropping the lease refreshes the last-activity
+/// timestamp so the idle shutdown countdown starts from the end of usage.
 pub struct SandboxLease {
+    workspace_id: String,
     bot_id: String,
+    db: DbPool,
     leases: Arc<StdMutex<HashMap<String, usize>>>,
+    last_activity: Arc<StdMutex<HashMap<String, DateTime<Utc>>>>,
+    touch_on_drop: bool,
 }
 
 impl Drop for SandboxLease {
     fn drop(&mut self) {
+        if self.touch_on_drop {
+            let now = Utc::now();
+            if let Ok(mut act) = self.last_activity.lock() {
+                act.insert(self.bot_id.clone(), now);
+            }
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let db = self.db.clone();
+                let ws = self.workspace_id.clone();
+                let bot = self.bot_id.clone();
+                handle.spawn(async move {
+                    let _ = repos::touch_sandbox_activity(&db, &ws, &bot).await;
+                });
+            }
+        }
         if let Ok(mut map) = self.leases.lock()
             && let Some(cnt) = map.get_mut(&self.bot_id)
         {
@@ -53,6 +87,9 @@ pub struct SandboxManager {
     bot_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     handles: Mutex<HashMap<String, SandboxHandle>>,
     leases: Arc<StdMutex<HashMap<String, usize>>>,
+    last_activity: Arc<StdMutex<HashMap<String, DateTime<Utc>>>>,
+    stop_notifiers: StdMutex<HashMap<String, broadcast::Sender<()>>>,
+    turn_leases: StdMutex<HashMap<String, HashMap<String, SandboxLease>>>,
     idle_ttl: Duration,
 }
 
@@ -71,12 +108,37 @@ impl SandboxManager {
             bot_locks: Mutex::new(HashMap::new()),
             handles: Mutex::new(HashMap::new()),
             leases: Arc::new(StdMutex::new(HashMap::new())),
+            last_activity: Arc::new(StdMutex::new(HashMap::new())),
+            stop_notifiers: StdMutex::new(HashMap::new()),
+            turn_leases: StdMutex::new(HashMap::new()),
             idle_ttl,
         }
     }
 
     pub fn register_provider(&mut self, provider: Arc<dyn SandboxProvider>) {
         self.providers.insert(provider.kind(), provider);
+    }
+
+    pub fn default_idle_timeout_secs(&self) -> u64 {
+        self.idle_ttl.as_secs()
+    }
+
+    /// Resolves the effective idle auto-shutdown timeout for a bot, considering any per-bot
+    /// `sandbox_config.idle_timeout_secs` override before falling back to the server default.
+    /// Returns `None` when auto-shutdown is disabled (`0`).
+    pub fn resolve_idle_timeout(&self, sandbox_config_json: &str) -> Option<Duration> {
+        if let Some(secs) = parse_bot_idle_timeout_secs(sandbox_config_json) {
+            return if secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(secs))
+            };
+        }
+        if self.idle_ttl.is_zero() {
+            None
+        } else {
+            Some(self.idle_ttl)
+        }
     }
 
     pub fn provider_for(&self, kind: &SandboxKind) -> Result<Arc<dyn SandboxProvider>> {
@@ -116,14 +178,138 @@ impl SandboxManager {
             .unwrap_or(0)
     }
 
-    fn create_lease(&self, bot_id: &str) -> SandboxLease {
+    /// Subscribes to stop/pause/destroy lifecycle notifications for `bot_id` so passive
+    /// WebSocket streams (screen / PTY) can close cleanly as soon as the Computer turns off.
+    pub fn subscribe_stop(&self, bot_id: &str) -> broadcast::Receiver<()> {
+        let mut guard = self
+            .stop_notifiers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tx = guard.entry(bot_id.to_string()).or_insert_with(|| {
+            let (tx, _) = broadcast::channel(16);
+            tx
+        });
+        tx.subscribe()
+    }
+
+    fn notify_stopped(&self, bot_id: &str) {
+        if let Ok(guard) = self.stop_notifiers.lock()
+            && let Some(tx) = guard.get(bot_id)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    fn create_lease(&self, workspace_id: &str, bot_id: &str) -> SandboxLease {
         if let Ok(mut map) = self.leases.lock() {
             *map.entry(bot_id.to_string()).or_insert(0) += 1;
         }
         SandboxLease {
+            workspace_id: workspace_id.to_string(),
             bot_id: bot_id.to_string(),
+            db: self.db.clone(),
             leases: self.leases.clone(),
+            last_activity: self.last_activity.clone(),
+            touch_on_drop: false,
         }
+    }
+
+    pub fn record_activity_in_memory(&self, bot_id: &str) {
+        if let Ok(mut act) = self.last_activity.lock() {
+            act.insert(bot_id.to_string(), Utc::now());
+        }
+    }
+
+    pub async fn touch_activity(&self, workspace_id: &str, bot_id: &str) {
+        self.record_activity_in_memory(bot_id);
+        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+    }
+
+    fn effective_last_active_at(
+        &self,
+        bot_id: &str,
+        db_last_active_at: Option<&str>,
+    ) -> Option<DateTime<Utc>> {
+        let db_ts = db_last_active_at.and_then(|s| parse_rfc3339(s).ok());
+        let mem_ts = self
+            .last_activity
+            .lock()
+            .ok()
+            .and_then(|m| m.get(bot_id).copied());
+        match (db_ts, mem_ts) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns the live `SandboxHandle` only if the bot's Computer is currently running.
+    /// Does **not** wake a stopped/paused sandbox and does **not** reset idle activity.
+    pub async fn running_handle(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+    ) -> Result<Option<SandboxHandle>> {
+        let bot = repos::get_bot(&self.db, workspace_id, bot_id).await?;
+        let desired_kind =
+            SandboxKind::parse(&bot.sandbox_provider).unwrap_or_else(|| self.default_kind.clone());
+        if !desired_kind.is_enabled() {
+            return Err(CoreError::InvalidInput(
+                "Bot Computer is disabled for this bot. Enable a Computer provider in Bot Settings to use screen, terminal, files, or sandbox commands.".to_string(),
+            ));
+        }
+
+        let Some(row) = repos::get_sandbox_by_bot(&self.db, workspace_id, bot_id).await? else {
+            return Ok(None);
+        };
+        if row.provider_type != desired_kind.as_str() || row.state != SandboxState::Running.as_str()
+        {
+            return Ok(None);
+        }
+
+        if let Some(cached) = self.handles.lock().await.get(bot_id).cloned()
+            && cached.provider == desired_kind
+            && cached.external_id == row.external_id
+        {
+            return Ok(Some(cached));
+        }
+
+        // Rehydrate handle from DB after a server restart if the container is still running.
+        let Some(mcp_url) = row.mcp_url.clone() else {
+            return Ok(None);
+        };
+        let provider = self.provider_for(&desired_kind)?;
+        let health = provider.health(&row.external_id).await?;
+        if health.state != SandboxState::Running {
+            let _ = repos::update_sandbox_state(
+                &self.db,
+                workspace_id,
+                bot_id,
+                health.state.as_str(),
+                None,
+            )
+            .await;
+            return Ok(None);
+        }
+
+        let Some(blob) = row.encrypted_cua_token_blob.as_ref() else {
+            return Ok(None);
+        };
+        let token = self.cipher.decrypt_str(blob)?;
+        let handle = SandboxHandle {
+            provider: desired_kind,
+            external_id: row.external_id,
+            volume_name: row.volume_name,
+            mcp_url,
+            cua_env_token: token,
+            state: SandboxState::Running,
+        };
+        self.handles
+            .lock()
+            .await
+            .insert(bot_id.to_string(), handle.clone());
+        Ok(Some(handle))
     }
 
     pub async fn ensure_bot_sandbox_running(
@@ -230,6 +416,7 @@ impl SandboxManager {
                     None,
                 )
                 .await?;
+                self.record_activity_in_memory(bot_id);
                 self.handles
                     .lock()
                     .await
@@ -260,12 +447,42 @@ impl SandboxManager {
         workspace_id: &str,
         bot_id: &str,
     ) -> Result<(SandboxHandle, SandboxLease)> {
-        let lease = self.create_lease(bot_id);
+        let mut lease = self.create_lease(workspace_id, bot_id);
         let handle = self
             .ensure_bot_sandbox_running(workspace_id, bot_id)
             .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        lease.touch_on_drop = true;
+        self.touch_activity(workspace_id, bot_id).await;
         Ok((handle, lease))
+    }
+
+    /// Lazily wakes the bot's Computer for `turn_id` and holds a single deduplicated
+    /// `SandboxLease` for the remainder of the turn (released synchronously by [`Self::release_turn_leases`]).
+    /// Turns that never invoke a Computer tool never call this method and never boot a container.
+    pub async fn acquire_turn_lease(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+        turn_id: &str,
+    ) -> Result<SandboxHandle> {
+        let (handle, lease) = self.acquire_lease(workspace_id, bot_id).await?;
+        let mut guard = self.turn_leases.lock().unwrap_or_else(|e| e.into_inner());
+        let per_turn = guard.entry(turn_id.to_string()).or_default();
+        // Keep at most one long-lived lease per (turn_id, bot_id); if already held,
+        // drop the extra lease immediately (which still refreshes activity).
+        per_turn.entry(bot_id.to_string()).or_insert(lease);
+        Ok(handle)
+    }
+
+    /// Synchronously releases any lazy Computer leases acquired during `turn_id`, starting
+    /// the idle shutdown countdown from the end of the turn.
+    pub fn release_turn_leases(&self, turn_id: &str) {
+        let removed = self
+            .turn_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(turn_id);
+        drop(removed);
     }
 
     pub async fn stop_bot_sandbox(&self, workspace_id: &str, bot_id: &str) -> Result<()> {
@@ -289,6 +506,7 @@ impl SandboxManager {
             }
         }
         self.handles.lock().await.remove(bot_id);
+        self.notify_stopped(bot_id);
         Ok(())
     }
 
@@ -313,6 +531,7 @@ impl SandboxManager {
             }
         }
         self.handles.lock().await.remove(bot_id);
+        self.notify_stopped(bot_id);
         Ok(())
     }
 
@@ -345,6 +564,10 @@ impl SandboxManager {
             .await;
         }
         self.handles.lock().await.remove(bot_id);
+        if let Ok(mut act) = self.last_activity.lock() {
+            act.remove(bot_id);
+        }
+        self.notify_stopped(bot_id);
         Ok(())
     }
 
@@ -369,23 +592,45 @@ impl SandboxManager {
                 active_leases: 0,
                 agent_turn_active,
                 last_active_at: None,
+                idle_timeout_secs: None,
+                idle_shutdown_at: None,
                 error_message: None,
             });
         }
 
+        let effective_ttl = self.resolve_idle_timeout(&bot.sandbox_config_json);
+        let idle_timeout_secs = effective_ttl.map(|d| d.as_secs());
         let row = repos::get_sandbox_by_bot(&self.db, workspace_id, bot_id).await?;
 
         match row {
             Some(r) if SandboxKind::parse(&r.provider_type) == Some(desired_kind.clone()) => {
+                let state = SandboxState::parse(&r.state).unwrap_or(SandboxState::Stopped);
+                let eff_last = self.effective_last_active_at(bot_id, Some(&r.last_active_at));
+                let last_active_str = eff_last
+                    .map(|dt| dt.to_rfc3339())
+                    .or(Some(r.last_active_at));
+                let idle_shutdown_at = if state == SandboxState::Running && leases == 0 {
+                    match (eff_last, effective_ttl) {
+                        (Some(last), Some(ttl)) => chrono::Duration::from_std(ttl)
+                            .ok()
+                            .map(|cd| (last + cd).to_rfc3339()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
                 Ok(SandboxStatusSummary {
                     bot_id: bot_id.to_string(),
                     provider: desired_kind,
-                    state: SandboxState::parse(&r.state).unwrap_or(SandboxState::Stopped),
+                    state,
                     external_id: Some(r.external_id),
                     volume_name: Some(r.volume_name),
                     active_leases: leases,
                     agent_turn_active,
-                    last_active_at: Some(r.last_active_at),
+                    last_active_at: last_active_str,
+                    idle_timeout_secs,
+                    idle_shutdown_at,
                     error_message: r.error_message,
                 })
             }
@@ -398,41 +643,84 @@ impl SandboxManager {
                 active_leases: leases,
                 agent_turn_active,
                 last_active_at: None,
+                idle_timeout_secs,
+                idle_shutdown_at: None,
                 error_message: None,
             }),
         }
     }
 
-    /// Pauses any running sandbox whose `active_leases == 0` AND `now - last_active_at > idle_ttl`.
+    /// Stops any running or paused sandbox whose `active_leases == 0` AND
+    /// `now - last_active_at >= effective_idle_timeout` (releasing container RAM and ports
+    /// while preserving its persistent `/home/cua/workspace` volume).
     pub async fn sweep_idle_sandboxes_at(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
         let rows = repos::list_sandboxes_all(&self.db).await?;
-        let mut paused_bots = Vec::new();
+        let mut stopped_bots = Vec::new();
         for row in rows {
-            if row.state != SandboxState::Running.as_str() {
+            if row.state != SandboxState::Running.as_str()
+                && row.state != SandboxState::Paused.as_str()
+            {
                 continue;
             }
             if self.active_lease_count(&row.bot_id) > 0 {
                 continue;
             }
-            if let Ok(last) = parse_rfc3339(&row.last_active_at) {
+            let effective_ttl = match repos::get_bot(&self.db, &row.workspace_id, &row.bot_id).await
+            {
+                Ok(bot) => self.resolve_idle_timeout(&bot.sandbox_config_json),
+                Err(_) => {
+                    if self.idle_ttl.is_zero() {
+                        None
+                    } else {
+                        Some(self.idle_ttl)
+                    }
+                }
+            };
+            let Some(ttl) = effective_ttl else {
+                continue;
+            };
+            if let Some(last) =
+                self.effective_last_active_at(&row.bot_id, Some(&row.last_active_at))
+            {
                 let elapsed = now.signed_duration_since(last);
-                if elapsed.to_std().unwrap_or_default() >= self.idle_ttl
-                    && self
-                        .pause_bot_sandbox(&row.workspace_id, &row.bot_id)
-                        .await
-                        .is_ok()
-                {
-                    paused_bots.push(row.bot_id);
+                if elapsed.to_std().unwrap_or_default() >= ttl {
+                    match self.stop_bot_sandbox(&row.workspace_id, &row.bot_id).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                workspace_id = %row.workspace_id,
+                                bot_id = %row.bot_id,
+                                idle_timeout_secs = ttl.as_secs(),
+                                "stopped idle bot computer sandbox"
+                            );
+                            stopped_bots.push(row.bot_id);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                workspace_id = %row.workspace_id,
+                                bot_id = %row.bot_id,
+                                error = %e,
+                                "failed to stop idle bot computer sandbox"
+                            );
+                        }
+                    }
                 }
             }
         }
-        Ok(paused_bots)
+        Ok(stopped_bots)
     }
 
     pub fn spawn_idle_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let mgr = self.clone();
+        let tick_duration = if self.idle_ttl.is_zero() {
+            Duration::from_secs(30)
+        } else {
+            (self.idle_ttl / 4).clamp(Duration::from_secs(1), Duration::from_secs(30))
+        };
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(tick_duration);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            // Consume immediate tick at t=0 so the first sweep runs after one interval.
+            interval.tick().await;
             loop {
                 interval.tick().await;
                 if let Err(e) = mgr.sweep_idle_sandboxes_at(Utc::now()).await {
@@ -442,13 +730,12 @@ impl SandboxManager {
         })
     }
 
-    // Convenience wrappers delegating operations through the bot's active provider
+    // Convenience wrappers delegating operations through the bot's active provider.
+    // Each holds a short-lived lease so active operations wake on demand, stay protected
+    // from idle shutdown while running, and refresh `last_active_at` on completion.
 
     pub async fn screenshot(&self, workspace_id: &str, bot_id: &str) -> Result<Vec<u8>> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.screenshot(&handle).await
     }
@@ -459,10 +746,7 @@ impl SandboxManager {
         bot_id: &str,
         input: DesktopInput,
     ) -> Result<()> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.send_input(&handle, input).await
     }
@@ -474,10 +758,7 @@ impl SandboxManager {
         cmd: &str,
         timeout: Duration,
     ) -> Result<ExecOutput> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.exec_command(&handle, cmd, timeout).await
     }
@@ -488,19 +769,13 @@ impl SandboxManager {
         bot_id: &str,
         path: &str,
     ) -> Result<Vec<FileEntry>> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.list_files(&handle, path).await
     }
 
     pub async fn read_file(&self, workspace_id: &str, bot_id: &str, path: &str) -> Result<Vec<u8>> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.read_file(&handle, path).await
     }
@@ -512,33 +787,29 @@ impl SandboxManager {
         path: &str,
         data: &[u8],
     ) -> Result<()> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.write_file(&handle, path, data).await
     }
 
     pub async fn delete_file(&self, workspace_id: &str, bot_id: &str, path: &str) -> Result<()> {
-        let handle = self
-            .ensure_bot_sandbox_running(workspace_id, bot_id)
-            .await?;
-        let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
+        let (handle, _lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
         provider.delete_file(&handle, path).await
     }
 
+    /// Wakes the bot's Computer if needed and opens an interactive PTY stream.
+    /// Does not hold a permanent lease across idle periods; callers should refresh activity
+    /// on PTY I/O and close the stream when [`Self::subscribe_stop`] fires.
     pub async fn open_pty(
         &self,
         workspace_id: &str,
         bot_id: &str,
         cols: u16,
         rows: u16,
-    ) -> Result<(PtyStream, SandboxLease)> {
-        let (handle, lease) = self.acquire_lease(workspace_id, bot_id).await?;
+    ) -> Result<PtyStream> {
+        let (handle, _setup_lease) = self.acquire_lease(workspace_id, bot_id).await?;
         let provider = self.provider_for(&handle.provider)?;
-        let pty = provider.open_pty(&handle, cols, rows).await?;
-        Ok((pty, lease))
+        provider.open_pty(&handle, cols, rows).await
     }
 }

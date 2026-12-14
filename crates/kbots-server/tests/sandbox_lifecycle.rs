@@ -144,39 +144,39 @@ async fn sandbox_lifecycle_wake_cua_mcp_queue_leases_and_idle_sweeper() {
         "same-bot turns should serialize, elapsed={elapsed:?}"
     );
 
-    // 3. Active lease protects sandbox from idle sweeper; releasing lease allows pausing
+    // 3. Active lease protects sandbox from idle sweeper; releasing lease allows stopping
     let (_handle, lease) = state
         .sandboxes
         .acquire_lease(&ws.id, &bot1.id)
         .await
         .unwrap();
     let future_time = Utc::now() + chrono::Duration::hours(2);
-    let paused_while_leased = state
+    let stopped_while_leased = state
         .sandboxes
         .sweep_idle_sandboxes_at(future_time)
         .await
         .unwrap();
     assert!(
-        !paused_while_leased.contains(&bot1.id),
-        "sandbox with active lease must NOT be paused"
+        !stopped_while_leased.contains(&bot1.id),
+        "sandbox with active lease must NOT be stopped"
     );
 
     drop(lease);
-    let paused_after_drop = state
+    let stopped_after_drop = state
         .sandboxes
         .sweep_idle_sandboxes_at(future_time)
         .await
         .unwrap();
     assert!(
-        paused_after_drop.contains(&bot1.id),
-        "idle sandbox with 0 leases must be paused"
+        stopped_after_drop.contains(&bot1.id),
+        "idle sandbox with 0 leases must be stopped"
     );
     let status = state
         .sandboxes
         .get_status(&ws.id, &bot1.id, false)
         .await
         .unwrap();
-    assert_eq!(status.state, SandboxState::Paused);
+    assert_eq!(status.state, SandboxState::Stopped);
 
     // 4. Stop/restart cancels an active turn cleanly before stopping
     let (_, _, slow_join) = state

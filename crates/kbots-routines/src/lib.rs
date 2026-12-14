@@ -3,7 +3,8 @@ pub mod schedule;
 pub mod scheduler;
 
 pub use internal_mcp::{
-    InternalMcpState, InternalMcpTokenClaims, handle_internal_mcp, mint_internal_mcp_token,
+    ComputerUnavailableNotifier, InternalMcpState, InternalMcpTokenClaims, handle_internal_mcp,
+    mint_internal_mcp_token, mint_internal_mcp_token_for_turn,
     mint_internal_mcp_token_with_capabilities, verify_internal_mcp_token,
 };
 pub use schedule::{
