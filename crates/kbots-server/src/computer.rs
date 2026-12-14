@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -201,19 +201,39 @@ async fn handle_screen_stream(
     workspace_id: String,
     bot_id: String,
 ) {
+    let started = Instant::now();
     let shutdown = state.shutdown.clone();
     if shutdown.is_cancelled() {
         return;
     }
-    let Ok((handle, _lease)) = state.sandboxes.acquire_lease(&workspace_id, &bot_id).await else {
-        return;
+    let (handle, _lease) = match state.sandboxes.acquire_lease(&workspace_id, &bot_id).await {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(
+                target: "kbots_server::computer",
+                workspace_id = %workspace_id,
+                bot_id = %bot_id,
+                error = %e,
+                "failed to acquire sandbox lease for desktop screen stream"
+            );
+            return;
+        }
     };
     let Ok(provider) = state.sandboxes.provider_for(&handle.provider) else {
         return;
     };
 
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        provider = %handle.provider.as_str(),
+        "desktop screen WebSocket stream connected"
+    );
+
     let (mut sender, mut receiver) = socket.split();
     let mut last_frame: Vec<u8> = Vec::new();
+    let mut frames_sent: u64 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(350));
 
     loop {
@@ -231,6 +251,7 @@ async fn handle_screen_stream(
                     if sender.send(Message::Binary(png.into())).await.is_err() {
                         break;
                     }
+                    frames_sent += 1;
                 }
             }
             incoming = receiver.next() => {
@@ -242,6 +263,7 @@ async fn handle_screen_stream(
                             if sender.send(Message::Binary(png.into())).await.is_err() {
                                 break;
                             }
+                            frames_sent += 1;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -251,6 +273,15 @@ async fn handle_screen_stream(
             }
         }
     }
+
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        frames_sent,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "desktop screen WebSocket stream closed"
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,17 +333,39 @@ async fn handle_terminal_ws(
     cols: u16,
     rows: u16,
 ) {
+    let started = Instant::now();
     let shutdown = state.shutdown.clone();
     if shutdown.is_cancelled() {
         return;
     }
-    let Ok((mut pty, _lease)) = state
+    let (mut pty, _lease) = match state
         .sandboxes
         .open_pty(&workspace_id, &bot_id, cols, rows)
         .await
-    else {
-        return;
+    {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(
+                target: "kbots_server::computer",
+                workspace_id = %workspace_id,
+                bot_id = %bot_id,
+                cols,
+                rows,
+                error = %e,
+                "failed to open PTY terminal session"
+            );
+            return;
+        }
     };
+
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        cols,
+        rows,
+        "interactive PTY terminal WebSocket connected"
+    );
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -379,6 +432,13 @@ async fn handle_terminal_ws(
     {
         out_task.abort();
     }
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "interactive PTY terminal WebSocket closed"
+    );
 }
 
 // ---------- File Explorer ----------

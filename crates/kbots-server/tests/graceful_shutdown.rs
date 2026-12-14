@@ -27,6 +27,7 @@ async fn graceful_shutdown_closes_active_sse_and_ws_connections_promptly() {
         dev_no_auth: true,
         emulator_mode: true,
         web_dir: None,
+        log_hub: None,
     };
 
     let server_task = tokio::spawn(async move {

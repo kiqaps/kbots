@@ -644,6 +644,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_system_logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/logs/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_system_logs_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/logs/filter": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_system_logs_filter"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/logs/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["stream_system_logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/sandboxes": {
         parameters: {
             query?: never;
@@ -988,6 +1052,58 @@ export interface components {
             ok: boolean;
             tools: string[];
         };
+        /** @description Structured log record stored in the in-memory ring buffer, streamed via SSE, and persisted to JSONL. */
+        LogEntry: {
+            fields?: {
+                [key: string]: unknown;
+            };
+            file?: string | null;
+            /** Format: int64 */
+            id: number;
+            level: string;
+            /** Format: int32 */
+            line?: number | null;
+            message: string;
+            spans?: components["schemas"]["LogSpanSummary"][];
+            target: string;
+            timestamp: string;
+        };
+        /** @description Counts of emitted log entries grouped by severity level. */
+        LogLevelCounts: {
+            /** Format: int64 */
+            debug: number;
+            /** Format: int64 */
+            error: number;
+            /** Format: int64 */
+            info: number;
+            /** Format: int64 */
+            trace: number;
+            /** Format: int64 */
+            warn: number;
+        };
+        /** @description Active tracing span context captured alongside a structured log entry. */
+        LogSpanSummary: {
+            fields?: {
+                [key: string]: unknown;
+            };
+            name: string;
+        };
+        /** @description Runtime observability and logging diagnostics snapshot. */
+        LogStats: {
+            buffer_capacity: number;
+            buffered_events: number;
+            /** Format: int64 */
+            dropped_file_events: number;
+            filter: string;
+            format: string;
+            levels: components["schemas"]["LogLevelCounts"];
+            log_file_path?: string | null;
+            /** Format: int32 */
+            pid: number;
+            started_at: string;
+            /** Format: int64 */
+            total_events: number;
+        };
         LoginRequest: {
             email: string;
             password: string;
@@ -1142,6 +1258,10 @@ export interface components {
             password: string;
             workspace_name: string;
         };
+        SystemLogsResponse: {
+            entries: components["schemas"]["LogEntry"][];
+            stats: components["schemas"]["LogStats"];
+        };
         ThreadRow: {
             archived_at?: string | null;
             bot_id: string;
@@ -1171,6 +1291,10 @@ export interface components {
             enabled?: boolean | null;
             name?: string | null;
             secrets?: unknown;
+        };
+        UpdateLogFilterRequest: {
+            /** @description Tracing `EnvFilter` directive string (e.g. `info,kbots_harness=trace`) */
+            filter: string;
         };
         UpdateRoutineRequest: {
             cron_expr?: string | null;
@@ -2556,6 +2680,157 @@ export interface operations {
                 };
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_system_logs: {
+        parameters: {
+            query?: {
+                /** @description Minimum severity level (`trace`, `debug`, `info`, `warn`, `error`) */
+                level?: string | null;
+                /** @description Case-insensitive substring filter on tracing target (e.g. `kbots_harness`) */
+                target?: string | null;
+                /** @description Case-insensitive search across message, target, fields, and spans */
+                search?: string | null;
+                /** @description Filter entries correlated to a specific HTTP `request_id` */
+                request_id?: string | null;
+                /** @description Filter entries correlated to a specific `bot_id` */
+                bot_id?: string | null;
+                /** @description Filter entries correlated to a specific `thread_id` */
+                thread_id?: string | null;
+                /** @description Only return entries with monotonic ID strictly greater than `since_id` */
+                since_id?: number | null;
+                /** @description Maximum number of entries to return (default 200, max 2000) */
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recent structured log entries and runtime stats */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemLogsResponse"];
+                };
+            };
+            /** @description Owner role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_system_logs_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current logging configuration and diagnostics */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogStats"];
+                };
+            };
+            /** @description Owner role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_system_logs_filter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateLogFilterRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated live tracing EnvFilter */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LogStats"];
+                };
+            };
+            /** @description Invalid EnvFilter syntax */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Owner role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    stream_system_logs: {
+        parameters: {
+            query?: {
+                /** @description Minimum severity level (`trace`, `debug`, `info`, `warn`, `error`) */
+                level?: string | null;
+                /** @description Case-insensitive substring filter on tracing target (e.g. `kbots_harness`) */
+                target?: string | null;
+                /** @description Case-insensitive search across message, target, fields, and spans */
+                search?: string | null;
+                /** @description Filter entries correlated to a specific HTTP `request_id` */
+                request_id?: string | null;
+                /** @description Filter entries correlated to a specific `bot_id` */
+                bot_id?: string | null;
+                /** @description Filter entries correlated to a specific `thread_id` */
+                thread_id?: string | null;
+                /** @description Only return entries with monotonic ID strictly greater than `since_id` */
+                since_id?: number | null;
+                /** @description Maximum number of entries to return (default 200, max 2000) */
+                limit?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Real-time SSE stream of structured log entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Owner role required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -99,6 +99,10 @@ pub async fn resolve_auth_from_headers(
                 user,
             }));
         }
+        tracing::warn!(
+            target: "kbots_server::auth",
+            "rejected invalid or expired bearer API token"
+        );
         return Err(ApiError::unauthorized("invalid or expired bearer token"));
     }
 
@@ -153,6 +157,13 @@ impl FromRequestParts<Arc<AppState>> for OwnerAuthContext {
     ) -> Result<Self, Self::Rejection> {
         let ctx = AuthContext::from_request_parts(parts, state).await?;
         if !ctx.is_owner() {
+            tracing::warn!(
+                target: "kbots_server::auth",
+                workspace_id = %ctx.workspace_id,
+                user_id = %ctx.user_id,
+                role = %ctx.role,
+                "denied owner-only endpoint to non-owner user"
+            );
             return Err(ApiError::forbidden("owner role required"));
         }
         Ok(OwnerAuthContext(ctx))
@@ -278,6 +289,14 @@ pub async fn auth_setup(
     let expires_at = format_rfc3339(Utc::now() + Duration::days(SESSION_TTL_DAYS));
     repos::create_session(&state.db, &user.id, &sha256_hex(&raw_session), &expires_at).await?;
 
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %ws.id,
+        user_id = %user.id,
+        email = %user.email,
+        "workspace setup completed and initial owner signed in"
+    );
+
     let mut resp = (
         StatusCode::CREATED,
         Json(AuthSessionResponse {
@@ -315,9 +334,21 @@ pub async fn auth_login(
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     let Some(user) = repos::find_user_by_email(&state.db, &req.email).await? else {
+        tracing::warn!(
+            target: "kbots_server::auth",
+            email = %req.email,
+            "failed login attempt: unknown email"
+        );
         return Err(ApiError::unauthorized("invalid email or password"));
     };
     if !verify_password(&req.password, &user.password_hash) {
+        tracing::warn!(
+            target: "kbots_server::auth",
+            workspace_id = %user.workspace_id,
+            user_id = %user.id,
+            email = %user.email,
+            "failed login attempt: invalid password"
+        );
         return Err(ApiError::unauthorized("invalid email or password"));
     }
 
@@ -325,6 +356,14 @@ pub async fn auth_login(
     let raw_session = generate_random_token("kbs_", 32);
     let expires_at = format_rfc3339(Utc::now() + Duration::days(SESSION_TTL_DAYS));
     repos::create_session(&state.db, &user.id, &sha256_hex(&raw_session), &expires_at).await?;
+
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %user.workspace_id,
+        user_id = %user.id,
+        email = %user.email,
+        "user signed in"
+    );
 
     let mut resp = (
         StatusCode::OK,
@@ -353,6 +392,7 @@ pub async fn auth_logout(
 ) -> ApiResult<Response> {
     if let Some(session_tok) = extract_cookie_value(&headers, SESSION_COOKIE_NAME) {
         let _ = repos::delete_session_by_hash(&state.db, &sha256_hex(&session_tok)).await;
+        tracing::info!(target: "kbots_server::auth", "user session signed out");
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
     resp.headers_mut()
@@ -388,6 +428,12 @@ pub async fn auth_change_password(
     }
     let new_hash = hash_password(&req.new_password)?;
     repos::update_user_password(&state.db, &auth.workspace_id, &auth.user_id, &new_hash).await?;
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %auth.workspace_id,
+        user_id = %auth.user_id,
+        "user password updated"
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -446,6 +492,14 @@ pub async fn create_api_token(
         expires_at.as_deref(),
     )
     .await?;
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %auth.workspace_id,
+        user_id = %auth.user_id,
+        token_id = %token.id,
+        token_name = %token.name,
+        "API token created"
+    );
     Ok((
         StatusCode::CREATED,
         Json(CreateApiTokenResponse {
@@ -468,6 +522,13 @@ pub async fn delete_api_token(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     repos::delete_api_token(&state.db, &auth.workspace_id, &auth.user_id, &id).await?;
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %auth.workspace_id,
+        user_id = %auth.user_id,
+        token_id = %id,
+        "API token revoked"
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -530,6 +591,15 @@ pub async fn create_workspace_user(
         role,
     )
     .await?;
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %auth.workspace_id,
+        actor_user_id = %auth.user_id,
+        new_user_id = %user.id,
+        email = %user.email,
+        role = %user.role,
+        "workspace user created"
+    );
     Ok((
         StatusCode::CREATED,
         Json(CreateWorkspaceUserResponse {

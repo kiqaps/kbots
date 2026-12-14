@@ -62,6 +62,14 @@ impl RoutineScheduler {
     pub async fn recover_and_drain_on_startup(self: &Arc<Self>) -> Result<(u64, usize)> {
         let interrupted = repos::reconcile_orphaned_running_routine_runs(&self.db).await?;
         let drained = self.dispatch_queued_runs().await?;
+        if interrupted > 0 || drained > 0 {
+            tracing::info!(
+                target: "kbots_routines::scheduler",
+                interrupted_runs = interrupted,
+                drained_queued_runs = drained,
+                "routine scheduler completed startup recovery"
+            );
+        }
         Ok((interrupted, drained))
     }
 
@@ -98,6 +106,16 @@ impl RoutineScheduler {
                 disable,
             )
             .await;
+            tracing::info!(
+                target: "kbots_routines::scheduler",
+                workspace_id = %routine.workspace_id,
+                routine_id = %routine.id,
+                bot_id = %routine.bot_id,
+                trigger_type = %routine.trigger_type,
+                scheduled_for = %scheduled_for,
+                next_run_at = ?next_run_at,
+                "claimed due scheduled routine"
+            );
         }
 
         self.dispatch_queued_runs().await
@@ -113,9 +131,24 @@ impl RoutineScheduler {
             let acquired =
                 repos::try_mark_routine_run_running(&self.db, &run.id, &run.routine_id).await?;
             if !acquired {
+                tracing::debug!(
+                    target: "kbots_routines::scheduler",
+                    workspace_id = %run.workspace_id,
+                    routine_id = %run.routine_id,
+                    run_id = %run.id,
+                    "skipped queued routine run (routine lock held by active run)"
+                );
                 continue;
             }
             dispatched += 1;
+            tracing::debug!(
+                target: "kbots_routines::scheduler",
+                workspace_id = %run.workspace_id,
+                routine_id = %run.routine_id,
+                run_id = %run.id,
+                bot_id = %run.bot_id,
+                "dispatched routine run"
+            );
             let db = self.db.clone();
             let exec = self.executor.clone();
             let wakeup = self.wakeup.clone();

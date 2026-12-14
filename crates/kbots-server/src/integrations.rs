@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -493,6 +494,7 @@ pub async fn handle_integration_mcp(
                     .into_response();
                 }
             };
+            let started = Instant::now();
             let res = match integration.kind.as_str() {
                 "slack" => execute_slack_tool(&cfg, &secrets, tool, &args).await,
                 "github" => execute_github_tool(&cfg, &secrets, tool, &args).await,
@@ -500,21 +502,45 @@ pub async fn handle_integration_mcp(
                     "integration kind '{other}' does not expose built-in connector tools"
                 ))),
             };
+            let duration_ms = started.elapsed().as_millis() as u64;
             match res {
-                Ok(text) => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": text }]
-                    }
-                }))
-                .into_response(),
-                Err(e) => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }))
-                .into_response(),
+                Ok(text) => {
+                    tracing::info!(
+                        target: "kbots_server::integrations",
+                        workspace_id = %integration.workspace_id,
+                        integration_id = %integration.id,
+                        kind = %integration.kind,
+                        tool_name = %tool,
+                        duration_ms,
+                        "integration MCP tool call succeeded"
+                    );
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }]
+                        }
+                    }))
+                    .into_response()
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "kbots_server::integrations",
+                        workspace_id = %integration.workspace_id,
+                        integration_id = %integration.id,
+                        kind = %integration.kind,
+                        tool_name = %tool,
+                        duration_ms,
+                        error = %e,
+                        "integration MCP tool call failed"
+                    );
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": e.to_string() }
+                    }))
+                    .into_response()
+                }
             }
         }
         _ => Json(json!({
@@ -649,6 +675,18 @@ async fn handle_inbound_integration_webhook(
             if queued_count > 0 && state.auto_dispatch_webhooks {
                 let _ = state.scheduler.dispatch_queued_runs().await;
             }
+
+            tracing::info!(
+                target: "kbots_server::webhooks",
+                workspace_id = %integration.workspace_id,
+                integration_id = %integration.id,
+                kind = expected_kind,
+                event_type = %ev.event_type,
+                webhook_event_id = %event_id,
+                matched_subscriptions = matched.len(),
+                queued_runs = queued_count,
+                "inbound integration webhook processed"
+            );
 
             Ok((
                 StatusCode::OK,

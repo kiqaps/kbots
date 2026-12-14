@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::Json;
@@ -38,6 +38,18 @@ impl RoutineExecutor for ServerRoutineExecutor {
         routine: &RoutineRow,
         run: &RoutineRunRow,
     ) -> RoutineExecutionOutcome {
+        let started = Instant::now();
+        tracing::info!(
+            target: "kbots_server::routines",
+            workspace_id = %routine.workspace_id,
+            routine_id = %routine.id,
+            run_id = %run.id,
+            bot_id = %routine.bot_id,
+            routine_name = %routine.name,
+            trigger_type = %routine.trigger_type,
+            timeout_secs = routine.timeout_secs,
+            "starting routine execution"
+        );
         let bot = match repos::get_bot(&self.db, &routine.workspace_id, &routine.bot_id).await {
             Ok(b) => b,
             Err(e) => {
@@ -119,7 +131,7 @@ impl RoutineExecutor for ServerRoutineExecutor {
         };
 
         let timeout = Duration::from_secs(routine.timeout_secs.max(1) as u64);
-        match self
+        let outcome = match self
             .turns
             .start_chat_turn(
                 &routine.workspace_id,
@@ -176,7 +188,37 @@ impl RoutineExecutor for ServerRoutineExecutor {
                 summary: None,
                 error_message: Some(e.to_string()),
             },
+        };
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if outcome.status == "succeeded" {
+            tracing::info!(
+                target: "kbots_server::routines",
+                workspace_id = %routine.workspace_id,
+                routine_id = %routine.id,
+                run_id = %run.id,
+                bot_id = %routine.bot_id,
+                thread_id = ?outcome.thread_id,
+                status = %outcome.status,
+                duration_ms,
+                "routine execution completed"
+            );
+        } else {
+            tracing::warn!(
+                target: "kbots_server::routines",
+                workspace_id = %routine.workspace_id,
+                routine_id = %routine.id,
+                run_id = %run.id,
+                bot_id = %routine.bot_id,
+                thread_id = ?outcome.thread_id,
+                status = %outcome.status,
+                duration_ms,
+                error = ?outcome.error_message,
+                "routine execution did not succeed"
+            );
         }
+
+        outcome
     }
 }
 
@@ -538,6 +580,12 @@ pub async fn inbound_routine_webhook(
         .ok_or_else(|| ApiError::unauthorized("missing X-Kbots-Signature-256 header"))?;
 
     if !verify_hmac_sha256_header(&secret, &body, sig) {
+        tracing::warn!(
+            target: "kbots_server::webhooks",
+            workspace_id = %routine.workspace_id,
+            routine_id = %routine.id,
+            "rejected routine webhook with invalid HMAC-SHA256 signature"
+        );
         return Err(ApiError::unauthorized("invalid webhook HMAC signature"));
     }
 
@@ -575,5 +623,14 @@ pub async fn inbound_routine_webhook(
     .await?;
 
     let _ = state.scheduler.dispatch_queued_runs().await;
+    tracing::info!(
+        target: "kbots_server::webhooks",
+        workspace_id = %routine.workspace_id,
+        routine_id = %routine.id,
+        bot_id = %routine.bot_id,
+        run_id = %run.id,
+        payload_bytes = body.len(),
+        "inbound routine webhook accepted and queued"
+    );
     Ok(Json(run))
 }

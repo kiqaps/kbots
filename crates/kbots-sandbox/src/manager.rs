@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use kbots_core::{
@@ -215,6 +215,7 @@ impl SandboxManager {
             .await;
         }
 
+        let started = Instant::now();
         match provider.ensure_running(&spec).await {
             Ok(handle) => {
                 repos::upsert_sandbox(
@@ -234,9 +235,40 @@ impl SandboxManager {
                     .lock()
                     .await
                     .insert(bot_id.to_string(), handle.clone());
+                if !already_running {
+                    tracing::info!(
+                        target: "kbots_sandbox::manager",
+                        workspace_id,
+                        bot_id,
+                        provider = %effective_kind.as_str(),
+                        external_id = %handle.external_id,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "bot sandbox started and ready"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "kbots_sandbox::manager",
+                        workspace_id,
+                        bot_id,
+                        provider = %effective_kind.as_str(),
+                        external_id = %handle.external_id,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "bot sandbox confirmed running"
+                    );
+                }
                 Ok(handle)
             }
             Err(e) => {
+                tracing::error!(
+                    target: "kbots_sandbox::manager",
+                    workspace_id,
+                    bot_id,
+                    provider = %effective_kind.as_str(),
+                    external_id = %creating_ext,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    error = %e,
+                    "bot sandbox failed to start"
+                );
                 let _ = repos::upsert_sandbox(
                     &self.db,
                     workspace_id,
@@ -286,6 +318,14 @@ impl SandboxManager {
                     None,
                 )
                 .await?;
+                tracing::info!(
+                    target: "kbots_sandbox::manager",
+                    workspace_id,
+                    bot_id,
+                    provider = %kind.as_str(),
+                    external_id = %row.external_id,
+                    "bot sandbox stopped"
+                );
             }
         }
         self.handles.lock().await.remove(bot_id);
@@ -310,6 +350,14 @@ impl SandboxManager {
                     None,
                 )
                 .await?;
+                tracing::info!(
+                    target: "kbots_sandbox::manager",
+                    workspace_id,
+                    bot_id,
+                    provider = %kind.as_str(),
+                    external_id = %row.external_id,
+                    "bot sandbox paused"
+                );
             }
         }
         self.handles.lock().await.remove(bot_id);
@@ -426,6 +474,14 @@ impl SandboxManager {
                 }
             }
         }
+        if !paused_bots.is_empty() {
+            tracing::info!(
+                target: "kbots_sandbox::manager",
+                paused_count = paused_bots.len(),
+                paused_bots = ?paused_bots,
+                "idle sandbox sweeper paused inactive sandboxes"
+            );
+        }
         Ok(paused_bots)
     }
 
@@ -474,12 +530,35 @@ impl SandboxManager {
         cmd: &str,
         timeout: Duration,
     ) -> Result<ExecOutput> {
+        let started = Instant::now();
         let handle = self
             .ensure_bot_sandbox_running(workspace_id, bot_id)
             .await?;
         let _ = repos::touch_sandbox_activity(&self.db, workspace_id, bot_id).await;
         let provider = self.provider_for(&handle.provider)?;
-        provider.exec_command(&handle, cmd, timeout).await
+        let res = provider.exec_command(&handle, cmd, timeout).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(out) => tracing::debug!(
+                target: "kbots_sandbox::manager",
+                workspace_id,
+                bot_id,
+                provider = %handle.provider.as_str(),
+                exit_code = out.exit_code,
+                duration_ms,
+                "sandbox command executed"
+            ),
+            Err(e) => tracing::warn!(
+                target: "kbots_sandbox::manager",
+                workspace_id,
+                bot_id,
+                provider = %handle.provider.as_str(),
+                duration_ms,
+                error = %e,
+                "sandbox command failed"
+            ),
+        }
+        res
     }
 
     pub async fn list_files(
