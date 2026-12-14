@@ -25,7 +25,8 @@ use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
 use kbots_integrations::IntegrationRegistry;
 use kbots_routines::{
-    InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token,
+    InternalMcpState, RoutineScheduler, handle_internal_mcp,
+    mint_internal_mcp_token_with_capabilities,
 };
 use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
 use rust_embed::RustEmbed;
@@ -36,7 +37,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
 
-use crate::chat::{RegistryHarnessResolver, TurnContextHook, TurnCoordinator};
+use crate::chat::{PreparedTurnContext, RegistryHarnessResolver, TurnContextHook, TurnCoordinator};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -108,30 +109,56 @@ impl TurnContextHook for SandboxTurnHook {
         workspace_id: &str,
         bot: &BotRow,
         thread_id: &str,
-    ) -> CoreResult<(Vec<McpServerConfig>, Option<Box<dyn Send + Sync>>)> {
-        let (handle, lease) = self.sandboxes.acquire_lease(workspace_id, &bot.id).await?;
+    ) -> CoreResult<PreparedTurnContext> {
         let mut servers = Vec::new();
+        let mut lease_guard: Option<Box<dyn Send + Sync>> = None;
+        let mut sandbox_available = false;
+        let mut system_context_note = None;
+        let mut computer_unavailable_reason = None;
 
-        // 1. Cua Sandbox /mcp
-        let mut cua_headers = BTreeMap::new();
-        cua_headers.insert(
-            "Authorization".to_string(),
-            format!("Bearer {}", handle.cua_env_token),
-        );
-        servers.push(McpServerConfig::Http {
-            name: "cua".to_string(),
-            url: handle.mcp_url,
-            headers: cua_headers,
-        });
+        // 1. Optional Cua Sandbox /mcp (non-blocking: disabled or unavailable sandboxes never block turns)
+        if self.sandboxes.is_kind_enabled(&bot.sandbox_provider) {
+            match self.sandboxes.acquire_lease(workspace_id, &bot.id).await {
+                Ok((handle, lease)) => {
+                    let mut cua_headers = BTreeMap::new();
+                    cua_headers.insert(
+                        "Authorization".to_string(),
+                        format!("Bearer {}", handle.cua_env_token),
+                    );
+                    servers.push(McpServerConfig::Http {
+                        name: "cua".to_string(),
+                        url: handle.mcp_url,
+                        headers: cua_headers,
+                    });
+                    lease_guard = Some(Box::new(lease));
+                    sandbox_available = true;
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    tracing::warn!(
+                        workspace_id,
+                        bot_id = %bot.id,
+                        provider = %bot.sandbox_provider,
+                        error = %reason,
+                        "bot computer unavailable; continuing turn without computer tools"
+                    );
+                    system_context_note = Some(format!(
+                        "Note: Your optional Linux Computer sandbox is currently unavailable ({reason}). Computer desktop, terminal, and workspace file tools are disabled for this turn, while chat, memory, routines, notifications, and attached integrations remain available. Only mention this if the user asks for something that requires the Computer."
+                    ));
+                    computer_unavailable_reason = Some(reason);
+                }
+            }
+        }
 
         let base_url_opt = self.internal_base_url.read().await.clone();
         let turn_token = if base_url_opt.is_some() {
-            Some(mint_internal_mcp_token(
+            Some(mint_internal_mcp_token_with_capabilities(
                 &self.cipher,
                 workspace_id,
                 &bot.id,
                 thread_id,
                 Duration::from_secs(60 * 15),
+                sandbox_available,
             )?)
         } else {
             None
@@ -180,7 +207,12 @@ impl TurnContextHook for SandboxTurnHook {
             }
         }
 
-        Ok((servers, Some(Box::new(lease))))
+        Ok(PreparedTurnContext {
+            mcp_servers: servers,
+            lease: lease_guard,
+            system_context_note,
+            computer_unavailable_reason,
+        })
     }
 }
 

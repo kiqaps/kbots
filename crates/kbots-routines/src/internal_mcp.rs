@@ -24,12 +24,18 @@ use crate::scheduler::RoutineScheduler;
 
 const TOKEN_PREFIX: &str = "kbmcp_";
 
+fn default_sandbox_available() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalMcpTokenClaims {
     pub workspace_id: String,
     pub bot_id: String,
     pub thread_id: String,
     pub exp_unix: i64,
+    #[serde(default = "default_sandbox_available")]
+    pub sandbox_available: bool,
 }
 
 pub fn mint_internal_mcp_token(
@@ -39,11 +45,23 @@ pub fn mint_internal_mcp_token(
     thread_id: &str,
     ttl: Duration,
 ) -> Result<String> {
+    mint_internal_mcp_token_with_capabilities(cipher, workspace_id, bot_id, thread_id, ttl, true)
+}
+
+pub fn mint_internal_mcp_token_with_capabilities(
+    cipher: &SecretCipher,
+    workspace_id: &str,
+    bot_id: &str,
+    thread_id: &str,
+    ttl: Duration,
+    sandbox_available: bool,
+) -> Result<String> {
     let claims = InternalMcpTokenClaims {
         workspace_id: workspace_id.to_string(),
         bot_id: bot_id.to_string(),
         thread_id: thread_id.to_string(),
         exp_unix: Utc::now().timestamp() + (ttl.as_secs() as i64).max(1),
+        sandbox_available,
     };
     let val = serde_json::to_value(&claims).map_err(|e| CoreError::Crypto(e.to_string()))?;
     let blob = cipher.encrypt_json(&val)?;
@@ -174,29 +192,45 @@ pub async fn handle_internal_mcp(
             resp
         }
         "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
-        "tools/list" => Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": [
-                    { "name": "sandbox_exec", "description": "Run a shell command inside this bot's sandbox container" },
-                    { "name": "sandbox_file_list", "description": "List files under /home/cua/workspace" },
-                    { "name": "sandbox_file_read", "description": "Read a file under /home/cua/workspace" },
-                    { "name": "sandbox_file_write", "description": "Write a file under /home/cua/workspace" },
-                    { "name": "sandbox_file_delete", "description": "Delete a file under /home/cua/workspace" },
-                    { "name": "routines_list", "description": "List routines owned by this bot" },
-                    { "name": "routines_create", "description": "Create a scheduled or one-shot routine for this bot" },
-                    { "name": "routines_update", "description": "Update or pause/resume a routine owned by this bot" },
-                    { "name": "routines_delete", "description": "Delete a routine owned by this bot" },
-                    { "name": "memory_write", "description": "Upsert a durable bot memory entry (FTS5 indexed)" },
-                    { "name": "memory_read", "description": "Read a bot memory entry by key" },
-                    { "name": "memory_search", "description": "Full-text FTS5 search across this bot's memories" },
-                    { "name": "memory_delete", "description": "Delete a bot memory entry by key" },
-                    { "name": "notify_user", "description": "Persist a user notification and broadcast it via SSE" }
-                ]
+        "tools/list" => {
+            let bot_sandbox_enabled =
+                repos::get_bot(&state.db, &claims.workspace_id, &claims.bot_id)
+                    .await
+                    .map(|b| state.sandboxes.is_kind_enabled(&b.sandbox_provider))
+                    .unwrap_or(false);
+            let include_sandbox_tools = claims.sandbox_available && bot_sandbox_enabled;
+
+            let mut tools = Vec::new();
+            if include_sandbox_tools {
+                tools.extend([
+                    json!({ "name": "sandbox_exec", "description": "Run a shell command inside this bot's sandbox container" }),
+                    json!({ "name": "sandbox_file_list", "description": "List files under /home/cua/workspace" }),
+                    json!({ "name": "sandbox_file_read", "description": "Read a file under /home/cua/workspace" }),
+                    json!({ "name": "sandbox_file_write", "description": "Write a file under /home/cua/workspace" }),
+                    json!({ "name": "sandbox_file_delete", "description": "Delete a file under /home/cua/workspace" }),
+                ]);
             }
-        }))
-        .into_response(),
+            tools.extend([
+                json!({ "name": "routines_list", "description": "List routines owned by this bot" }),
+                json!({ "name": "routines_create", "description": "Create a scheduled or one-shot routine for this bot" }),
+                json!({ "name": "routines_update", "description": "Update or pause/resume a routine owned by this bot" }),
+                json!({ "name": "routines_delete", "description": "Delete a routine owned by this bot" }),
+                json!({ "name": "memory_write", "description": "Upsert a durable bot memory entry (FTS5 indexed)" }),
+                json!({ "name": "memory_read", "description": "Read a bot memory entry by key" }),
+                json!({ "name": "memory_search", "description": "Full-text FTS5 search across this bot's memories" }),
+                json!({ "name": "memory_delete", "description": "Delete a bot memory entry by key" }),
+                json!({ "name": "notify_user", "description": "Persist a user notification and broadcast it via SSE" }),
+            ]);
+
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tools
+                }
+            }))
+            .into_response()
+        }
         "tools/call" => {
             let tool = body
                 .pointer("/params/name")
@@ -250,6 +284,21 @@ async fn dispatch_internal_tool(
 ) -> Result<String> {
     let ws = &claims.workspace_id;
     let bot = &claims.bot_id;
+
+    if matches!(
+        tool,
+        "sandbox_exec"
+            | "sandbox_file_list"
+            | "sandbox_file_read"
+            | "sandbox_file_write"
+            | "sandbox_file_delete"
+    ) && !claims.sandbox_available
+    {
+        return Err(CoreError::Sandbox(
+            "Bot Computer is not available for this turn (disabled or sandbox backend unavailable)."
+                .to_string(),
+        ));
+    }
 
     match tool {
         // ---------- Sandbox Tools ----------

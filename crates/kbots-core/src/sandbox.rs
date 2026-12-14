@@ -10,6 +10,7 @@ use crate::error::Result;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxKind {
+    None,
     DockerCua,
     EmulatorCua,
 }
@@ -17,6 +18,7 @@ pub enum SandboxKind {
 impl SandboxKind {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::None => "none",
             Self::DockerCua => "docker_cua",
             Self::EmulatorCua => "emulator_cua",
         }
@@ -24,16 +26,22 @@ impl SandboxKind {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "none" => Some(Self::None),
             "docker_cua" => Some(Self::DockerCua),
             "emulator_cua" => Some(Self::EmulatorCua),
             _ => None,
         }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::None)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxState {
+    Disabled,
     Creating,
     Running,
     Paused,
@@ -45,6 +53,7 @@ pub enum SandboxState {
 impl SandboxState {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Disabled => "disabled",
             Self::Creating => "creating",
             Self::Running => "running",
             Self::Paused => "paused",
@@ -56,6 +65,7 @@ impl SandboxState {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "disabled" => Some(Self::Disabled),
             "creating" => Some(Self::Creating),
             "running" => Some(Self::Running),
             "paused" => Some(Self::Paused),

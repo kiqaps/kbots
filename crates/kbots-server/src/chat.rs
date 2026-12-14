@@ -107,8 +107,16 @@ struct ActiveThreadTurn {
     cancel: CancellationToken,
 }
 
-/// Optional hook invoked right before an agent turn executes to wake the bot's sandbox,
-/// hold an active lease, and assemble injected MCP servers (Cua + Internal kbots + Integrations).
+/// Result of preparing turn-scoped MCP servers and optional sandbox resources.
+pub struct PreparedTurnContext {
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub lease: Option<Box<dyn Send + Sync>>,
+    pub system_context_note: Option<String>,
+    pub computer_unavailable_reason: Option<String>,
+}
+
+/// Optional hook invoked right before an agent turn executes to optionally wake the bot's
+/// sandbox, hold an active lease, and assemble injected MCP servers (Cua + Internal kbots + Integrations).
 #[async_trait::async_trait]
 pub trait TurnContextHook: Send + Sync {
     async fn prepare_turn(
@@ -116,7 +124,7 @@ pub trait TurnContextHook: Send + Sync {
         workspace_id: &str,
         bot: &BotRow,
         thread_id: &str,
-    ) -> Result<(Vec<McpServerConfig>, Option<Box<dyn Send + Sync>>)>;
+    ) -> Result<PreparedTurnContext>;
 }
 
 /// Resolves an `AgentHarness` for a given bot (default: `EmulatorAgentHarness` in M1.2;
@@ -453,11 +461,11 @@ impl TurnCoordinator {
         cancel: &CancellationToken,
     ) -> Result<MessageRow> {
         // Prepare optional sandbox lease + MCP servers via TurnContextHook
-        let (mcp_servers, _lease_guard) = match &self.turn_hook {
+        let turn_ctx = match &self.turn_hook {
             Some(hook) => match hook.prepare_turn(workspace_id, bot, &thread.id).await {
-                Ok(pair) => pair,
+                Ok(ctx) => ctx,
                 Err(e) => {
-                    let msg = format!("failed to prepare sandbox/MCP context: {e}");
+                    let msg = format!("failed to prepare MCP context: {e}");
                     let _ = repos::update_message_state(
                         &self.db,
                         workspace_id,
@@ -479,8 +487,26 @@ impl TurnCoordinator {
                     return repos::get_message(&self.db, workspace_id, assistant_msg_id).await;
                 }
             },
-            None => (Vec::new(), None),
+            None => PreparedTurnContext {
+                mcp_servers: Vec::new(),
+                lease: None,
+                system_context_note: None,
+                computer_unavailable_reason: None,
+            },
         };
+        let _lease_guard = turn_ctx.lease;
+        let mcp_servers = turn_ctx.mcp_servers;
+
+        if let Some(reason) = &turn_ctx.computer_unavailable_reason {
+            stream_hub
+                .publish(
+                    "computer_unavailable",
+                    &thread.id,
+                    assistant_msg_id,
+                    json!({ "reason": reason }),
+                )
+                .await;
+        }
 
         let (driver_key, harness) = match self.harness_resolver.resolve(bot).await {
             Ok(pair) => pair,
@@ -537,6 +563,14 @@ impl TurnCoordinator {
         let harness_config: serde_json::Value =
             serde_json::from_str(&bot.harness_config_json).unwrap_or_else(|_| json!({}));
 
+        let effective_system_prompt = match &turn_ctx.system_context_note {
+            Some(note) if !bot.system_prompt.trim().is_empty() => {
+                format!("{}\n\n{note}", bot.system_prompt.trim())
+            }
+            Some(note) => note.clone(),
+            None => bot.system_prompt.clone(),
+        };
+
         let req = AgentTurnRequest {
             workspace_id: workspace_id.to_string(),
             bot_id: bot.id.clone(),
@@ -544,7 +578,7 @@ impl TurnCoordinator {
             driver_key: driver_key.clone(),
             existing_session,
             recent_history,
-            system_prompt: bot.system_prompt.clone(),
+            system_prompt: effective_system_prompt,
             user_message: prompt.to_string(),
             model: bot.harness_model.clone(),
             harness_config,

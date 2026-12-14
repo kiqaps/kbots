@@ -80,6 +80,11 @@ impl SandboxManager {
     }
 
     pub fn provider_for(&self, kind: &SandboxKind) -> Result<Arc<dyn SandboxProvider>> {
+        if !kind.is_enabled() {
+            return Err(CoreError::InvalidInput(
+                "Bot Computer is disabled for this bot. Enable a Computer provider in Bot Settings to use screen, terminal, files, or sandbox commands.".to_string(),
+            ));
+        }
         self.providers
             .get(kind)
             .cloned()
@@ -87,6 +92,12 @@ impl SandboxManager {
             .ok_or_else(|| {
                 CoreError::Sandbox(format!("no SandboxProvider registered for {kind:?}"))
             })
+    }
+
+    pub fn is_kind_enabled(&self, provider_name: &str) -> bool {
+        SandboxKind::parse(provider_name)
+            .unwrap_or_else(|| self.default_kind.clone())
+            .is_enabled()
     }
 
     async fn bot_lock(&self, bot_id: &str) -> Arc<Mutex<()>> {
@@ -126,6 +137,11 @@ impl SandboxManager {
         let bot = repos::get_bot(&self.db, workspace_id, bot_id).await?;
         let desired_kind =
             SandboxKind::parse(&bot.sandbox_provider).unwrap_or_else(|| self.default_kind.clone());
+        if !desired_kind.is_enabled() {
+            return Err(CoreError::InvalidInput(
+                "Bot Computer is disabled for this bot. Enable a Computer provider in Bot Settings to use screen, terminal, files, or sandbox commands.".to_string(),
+            ));
+        }
         let provider = self.provider_for(&desired_kind)?;
         let effective_kind = provider.kind();
 
@@ -255,16 +271,18 @@ impl SandboxManager {
         if let Some(row) = repos::get_sandbox_by_bot(&self.db, workspace_id, bot_id).await? {
             let kind =
                 SandboxKind::parse(&row.provider_type).unwrap_or_else(|| self.default_kind.clone());
-            let provider = self.provider_for(&kind)?;
-            provider.stop(&row.external_id).await?;
-            repos::update_sandbox_state(
-                &self.db,
-                workspace_id,
-                bot_id,
-                SandboxState::Stopped.as_str(),
-                None,
-            )
-            .await?;
+            if kind.is_enabled() {
+                let provider = self.provider_for(&kind)?;
+                provider.stop(&row.external_id).await?;
+                repos::update_sandbox_state(
+                    &self.db,
+                    workspace_id,
+                    bot_id,
+                    SandboxState::Stopped.as_str(),
+                    None,
+                )
+                .await?;
+            }
         }
         self.handles.lock().await.remove(bot_id);
         Ok(())
@@ -277,16 +295,18 @@ impl SandboxManager {
         if let Some(row) = repos::get_sandbox_by_bot(&self.db, workspace_id, bot_id).await? {
             let kind =
                 SandboxKind::parse(&row.provider_type).unwrap_or_else(|| self.default_kind.clone());
-            let provider = self.provider_for(&kind)?;
-            provider.pause(&row.external_id).await?;
-            repos::update_sandbox_state(
-                &self.db,
-                workspace_id,
-                bot_id,
-                SandboxState::Paused.as_str(),
-                None,
-            )
-            .await?;
+            if kind.is_enabled() {
+                let provider = self.provider_for(&kind)?;
+                provider.pause(&row.external_id).await?;
+                repos::update_sandbox_state(
+                    &self.db,
+                    workspace_id,
+                    bot_id,
+                    SandboxState::Paused.as_str(),
+                    None,
+                )
+                .await?;
+            }
         }
         self.handles.lock().await.remove(bot_id);
         Ok(())
@@ -331,26 +351,43 @@ impl SandboxManager {
         agent_turn_active: bool,
     ) -> Result<SandboxStatusSummary> {
         let bot = repos::get_bot(&self.db, workspace_id, bot_id).await?;
-        let row = repos::get_sandbox_by_bot(&self.db, workspace_id, bot_id).await?;
+        let desired_kind =
+            SandboxKind::parse(&bot.sandbox_provider).unwrap_or_else(|| self.default_kind.clone());
         let leases = self.active_lease_count(bot_id);
 
-        match row {
-            Some(r) => Ok(SandboxStatusSummary {
+        if !desired_kind.is_enabled() {
+            return Ok(SandboxStatusSummary {
                 bot_id: bot_id.to_string(),
-                provider: SandboxKind::parse(&r.provider_type)
-                    .unwrap_or_else(|| self.default_kind.clone()),
-                state: SandboxState::parse(&r.state).unwrap_or(SandboxState::Stopped),
-                external_id: Some(r.external_id),
-                volume_name: Some(r.volume_name),
-                active_leases: leases,
+                provider: SandboxKind::None,
+                state: SandboxState::Disabled,
+                external_id: None,
+                volume_name: None,
+                active_leases: 0,
                 agent_turn_active,
-                last_active_at: Some(r.last_active_at),
-                error_message: r.error_message,
-            }),
-            None => Ok(SandboxStatusSummary {
+                last_active_at: None,
+                error_message: None,
+            });
+        }
+
+        let row = repos::get_sandbox_by_bot(&self.db, workspace_id, bot_id).await?;
+
+        match row {
+            Some(r) if SandboxKind::parse(&r.provider_type) == Some(desired_kind.clone()) => {
+                Ok(SandboxStatusSummary {
+                    bot_id: bot_id.to_string(),
+                    provider: desired_kind,
+                    state: SandboxState::parse(&r.state).unwrap_or(SandboxState::Stopped),
+                    external_id: Some(r.external_id),
+                    volume_name: Some(r.volume_name),
+                    active_leases: leases,
+                    agent_turn_active,
+                    last_active_at: Some(r.last_active_at),
+                    error_message: r.error_message,
+                })
+            }
+            _ => Ok(SandboxStatusSummary {
                 bot_id: bot_id.to_string(),
-                provider: SandboxKind::parse(&bot.sandbox_provider)
-                    .unwrap_or_else(|| self.default_kind.clone()),
+                provider: desired_kind,
                 state: SandboxState::Stopped,
                 external_id: None,
                 volume_name: Some(format!("kbots-vol-{bot_id}")),

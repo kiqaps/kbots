@@ -3385,6 +3385,7 @@
       "SandboxKind": {
         "type": "string",
         "enum": [
+          "none",
           "docker_cua",
           "emulator_cua"
         ]
@@ -3392,6 +3393,7 @@
       "SandboxState": {
         "type": "string",
         "enum": [
+          "disabled",
           "creating",
           "running",
           "paused",

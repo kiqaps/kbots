@@ -8,11 +8,13 @@ import {
   FileText,
   Folder,
   Monitor,
+  MonitorOff,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Settings2,
   Square,
   Terminal as TerminalIcon,
   Trash2,
@@ -418,9 +420,11 @@ function FilesView({ botId }: { botId: string }) {
 export function ComputerPanel({
   botId,
   onOpenSystemSettings,
+  onEditBot,
 }: {
   botId: string;
   onOpenSystemSettings?: () => void;
+  onEditBot?: () => void;
 }) {
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
@@ -454,6 +458,15 @@ export function ComputerPanel({
   }
 
   const st = statusQuery.data;
+  const isDisabled = st?.provider === "none" || st?.state === "disabled";
+  const isErrored = st?.state === "error";
+
+  const providerLabel =
+    st?.provider === "none"
+      ? "Disabled"
+      : st?.provider === "docker_cua"
+        ? "Docker Cua"
+        : "Emulator Cua";
 
   return (
     <div className="p-3 space-y-3 h-full overflow-y-auto">
@@ -470,88 +483,156 @@ export function ComputerPanel({
             }
             data-testid="sandbox-state-badge"
           >
-            {st?.state ?? "stopped"}
+            {st?.state ?? "loading"}
           </Badge>
-          <Badge variant="outline">
-            {st?.provider === "docker_cua" ? "Docker Cua" : "Emulator Cua"}
-          </Badge>
+          <Badge variant="outline">{providerLabel}</Badge>
         </div>
-        <div className="flex items-center gap-1">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void runAction("start")}
-          >
-            <Play className="h-3.5 w-3.5" />
-            Start
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void runAction("stop")}
-          >
-            <Square className="h-3.5 w-3.5" />
-            Stop
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void runAction("restart")}
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </Button>
-        </div>
+        {!isDisabled ? (
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !st}
+              onClick={() => void runAction("start")}
+            >
+              <Play className="h-3.5 w-3.5" />
+              Start
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !st}
+              onClick={() => void runAction("stop")}
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !st}
+              onClick={() => void runAction("restart")}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        ) : null}
       </div>
 
-      {st?.state === "error" && st.error_message ? (
+      {isDisabled ? (
         <div
-          className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive space-y-1.5 break-words"
-          data-testid="sandbox-error-banner"
+          className="rounded-lg border border-dashed bg-muted/20 p-6 text-center space-y-3"
+          data-testid="computer-disabled-state"
         >
-          <p className="font-medium">{st.error_message}</p>
-          {onOpenSystemSettings ? (
+          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+            <MonitorOff className="h-5 w-5" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-medium">Bot Computer is not enabled</p>
+            <p className="text-xs text-muted-foreground">
+              Computer is an optional capability. Chat, memory, routines, and integrations work
+              without it. Enable Docker Cua or Emulator Cua in Bot Settings whenever you need a
+              Linux desktop, terminal, or workspace files.
+            </p>
+          </div>
+          {onEditBot ? (
             <Button
               type="button"
               size="sm"
               variant="outline"
-              className="h-6 px-2 text-[11px]"
-              onClick={onOpenSystemSettings}
+              onClick={onEditBot}
+              data-testid="computer-enable-bot-settings-btn"
             >
-              Open System Settings
+              <Settings2 className="h-3.5 w-3.5 mr-1.5" />
+              Configure in Bot Settings
             </Button>
           ) : null}
         </div>
-      ) : null}
+      ) : isErrored ? (
+        <div
+          className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-2.5 break-words"
+          data-testid="sandbox-error-banner"
+        >
+          <div className="space-y-1">
+            <p className="font-medium text-amber-900 dark:text-amber-200">
+              Bot Computer is currently unavailable
+            </p>
+            <p className="text-destructive font-medium">
+              {st?.error_message ?? "Failed to start the sandbox container."}
+            </p>
+            <p className="text-muted-foreground">
+              Chat, memory, routines, and integrations continue working without the Computer.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="h-7 px-2.5 text-xs"
+              disabled={busy}
+              onClick={() => void runAction("start")}
+            >
+              <Play className="h-3 w-3 mr-1" />
+              Retry Start
+            </Button>
+            {onEditBot ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs"
+                onClick={onEditBot}
+              >
+                <Settings2 className="h-3 w-3 mr-1" />
+                Bot Settings
+              </Button>
+            ) : null}
+            {onOpenSystemSettings ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs"
+                onClick={onOpenSystemSettings}
+              >
+                Open System Settings
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : !st ? (
+        <p className="p-4 text-xs text-muted-foreground text-center">
+          Checking Bot Computer status...
+        </p>
+      ) : (
+        <Tabs defaultValue="screen">
+          <TabsList className="w-full grid grid-cols-3">
+            <TabsTrigger value="screen" data-testid="computer-tab-screen">
+              <Monitor className="h-3.5 w-3.5 mr-1.5" />
+              Screen
+            </TabsTrigger>
+            <TabsTrigger value="terminal" data-testid="computer-tab-terminal">
+              <TerminalIcon className="h-3.5 w-3.5 mr-1.5" />
+              Terminal
+            </TabsTrigger>
+            <TabsTrigger value="files" data-testid="computer-tab-files">
+              <Folder className="h-3.5 w-3.5 mr-1.5" />
+              Files
+            </TabsTrigger>
+          </TabsList>
 
-      <Tabs defaultValue="screen">
-        <TabsList className="w-full grid grid-cols-3">
-          <TabsTrigger value="screen" data-testid="computer-tab-screen">
-            <Monitor className="h-3.5 w-3.5 mr-1.5" />
-            Screen
-          </TabsTrigger>
-          <TabsTrigger value="terminal" data-testid="computer-tab-terminal">
-            <TerminalIcon className="h-3.5 w-3.5 mr-1.5" />
-            Terminal
-          </TabsTrigger>
-          <TabsTrigger value="files" data-testid="computer-tab-files">
-            <Folder className="h-3.5 w-3.5 mr-1.5" />
-            Files
-          </TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="screen">
-          <ScreenView botId={botId} agentTurnActive={Boolean(st?.agent_turn_active)} />
-        </TabsContent>
-        <TabsContent value="terminal">
-          <TerminalView botId={botId} />
-        </TabsContent>
-        <TabsContent value="files">
-          <FilesView botId={botId} />
-        </TabsContent>
-      </Tabs>
+          <TabsContent value="screen">
+            <ScreenView botId={botId} agentTurnActive={Boolean(st.agent_turn_active)} />
+          </TabsContent>
+          <TabsContent value="terminal">
+            <TerminalView botId={botId} />
+          </TabsContent>
+          <TabsContent value="files">
+            <FilesView botId={botId} />
+          </TabsContent>
+        </Tabs>
+      )}
     </div>
   );
 }

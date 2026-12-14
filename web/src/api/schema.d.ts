@@ -1074,9 +1074,9 @@ export interface components {
             state: components["schemas"]["SandboxState"];
         };
         /** @enum {string} */
-        SandboxKind: "docker_cua" | "emulator_cua";
+        SandboxKind: "none" | "docker_cua" | "emulator_cua";
         /** @enum {string} */
-        SandboxState: "creating" | "running" | "paused" | "stopped" | "error" | "destroyed";
+        SandboxState: "disabled" | "creating" | "running" | "paused" | "stopped" | "error" | "destroyed";
         SandboxStatusSummary: {
             active_leases: number;
             agent_turn_active: boolean;

@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
-use kbots_core::{HarnessAvailability, ProbeHarnessRequest};
+use kbots_core::{HarnessAvailability, ProbeHarnessRequest, SandboxKind, SandboxState};
 use kbots_db::repos::{CreateBotParams, UpdateBotParams};
 use kbots_db::{BotMemoryRow, BotRow, MessageRow, NotificationRow, ThreadRow, repos};
 use serde::{Deserialize, Serialize};
@@ -39,12 +39,17 @@ pub struct BotResponse {
 }
 
 async fn to_bot_response(state: &AppState, bot: BotRow) -> BotResponse {
-    let sb_state = repos::get_sandbox_by_bot(&state.db, &bot.workspace_id, &bot.id)
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.state)
-        .unwrap_or_else(|| "stopped".to_string());
+    let sb_state = if !state.sandboxes.is_kind_enabled(&bot.sandbox_provider) {
+        SandboxState::Disabled.as_str().to_string()
+    } else {
+        repos::get_sandbox_by_bot(&state.db, &bot.workspace_id, &bot.id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| s.provider_type == bot.sandbox_provider)
+            .map(|s| s.state)
+            .unwrap_or_else(|| SandboxState::Stopped.as_str().to_string())
+    };
     BotResponse {
         id: bot.id,
         workspace_id: bot.workspace_id,
@@ -134,8 +139,15 @@ pub async fn create_bot(
     let default_sandbox = if state.emulator_mode {
         "emulator_cua"
     } else {
-        "docker_cua"
+        "none"
     };
+    if let Some(ref sp) = req.sandbox_provider
+        && SandboxKind::parse(sp).is_none()
+    {
+        return Err(ApiError::bad_request(
+            "invalid sandbox_provider: expected 'none', 'docker_cua', or 'emulator_cua'",
+        ));
+    }
     if let Some(ref hc) = req.harness_config
         && !hc.is_object()
     {
@@ -208,6 +220,14 @@ pub async fn update_bot(
             "harness_config must be a JSON object",
         ));
     }
+    if let Some(ref sp) = req.sandbox_provider
+        && SandboxKind::parse(sp).is_none()
+    {
+        return Err(ApiError::bad_request(
+            "invalid sandbox_provider: expected 'none', 'docker_cua', or 'emulator_cua'",
+        ));
+    }
+    let disabling_sandbox = req.sandbox_provider.as_deref() == Some(SandboxKind::None.as_str());
     let bot = repos::update_bot(
         &state.db,
         &auth.workspace_id,
@@ -229,6 +249,12 @@ pub async fn update_bot(
         },
     )
     .await?;
+    if disabling_sandbox {
+        let _ = state
+            .sandboxes
+            .stop_bot_sandbox(&auth.workspace_id, &id)
+            .await;
+    }
     Ok(Json(to_bot_response(&state, bot).await))
 }
 

@@ -43,16 +43,30 @@ import { SystemSettingsPage } from "@/pages/SystemSettingsPage";
 type RightTab = "computer" | "routines" | "memory";
 type MobileTab = "chat" | "computer" | "routines" | "settings";
 
-function SandboxDot({ status }: { status?: string }) {
-  const color =
-    status === "running"
+function SandboxDot({ status, provider }: { status?: string; provider?: string }) {
+  const isDisabled = provider === "none" || status === "disabled";
+  const color = isDisabled
+    ? "bg-sky-500/60"
+    : status === "running"
       ? "bg-emerald-500"
-      : status === "starting"
+      : status === "creating" || status === "starting"
         ? "bg-amber-500 animate-pulse"
         : status === "error"
-          ? "bg-destructive"
+          ? "bg-amber-500"
           : "bg-muted-foreground/40";
-  return <span className={`inline-block h-2 w-2 rounded-full shrink-0 ${color}`} />;
+  const title = isDisabled
+    ? "Bot ready (Computer disabled)"
+    : status === "running"
+      ? "Computer running"
+      : status === "error"
+        ? "Computer unavailable (chat still works)"
+        : `Computer ${status ?? "stopped"}`;
+  return (
+    <span
+      title={title}
+      className={`inline-block h-2 w-2 rounded-full shrink-0 ${color}`}
+    />
+  );
 }
 
 interface WorkspaceShellProps {
@@ -301,7 +315,7 @@ export function WorkspaceShell({
                   onClick={() => handleSelectBot(b)}
                   data-testid={`bot-item-${b.id}`}
                 >
-                  <SandboxDot status={b.sandbox_state} />
+                  <SandboxDot status={b.sandbox_state} provider={b.sandbox_provider} />
                   {!railCollapsed || isDrawer ? (
                     <span className="truncate">{b.name}</span>
                   ) : null}
@@ -441,7 +455,7 @@ export function WorkspaceShell({
         <div className="space-y-1">
           <h2 className="text-lg font-semibold">Create your first Bot</h2>
           <p className="text-sm text-muted-foreground">
-            Each bot gets its own ACP agent runtime, persistent Cua Computer sandbox, routines, and memory.
+            Each bot gets its own ACP agent runtime, persistent memory, routines, integrations, and an optional Linux Computer sandbox.
           </p>
         </div>
         <Button onClick={openNewBot} data-testid="empty-create-bot-btn">
@@ -490,7 +504,7 @@ export function WorkspaceShell({
               </span>
             ) : activeBot ? (
               <div className="flex items-center gap-2 min-w-0">
-                <SandboxDot status={activeBot.sandbox_state} />
+                <SandboxDot status={activeBot.sandbox_state} provider={activeBot.sandbox_provider} />
                 <span className="font-semibold text-sm truncate" data-testid="active-bot-name">
                   {activeBot.name}
                 </span>
@@ -612,6 +626,7 @@ export function WorkspaceShell({
                       <ComputerPanel
                         botId={activeBot.id}
                         onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+                        onEditBot={() => openEditBot(activeBot)}
                       />
                     ) : rightTab === "routines" ? (
                       <RoutinesPanel
@@ -677,6 +692,7 @@ export function WorkspaceShell({
             <ComputerPanel
               botId={activeBot.id}
               onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+              onEditBot={() => openEditBot(activeBot)}
             />
           ) : (
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">

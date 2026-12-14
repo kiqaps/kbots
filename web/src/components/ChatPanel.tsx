@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   Send,
   Square,
   Wrench,
+  X,
   XCircle,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -145,6 +147,7 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [computerNotice, setComputerNotice] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [overlay, setOverlay] = useState<StreamOverlay | null>(null);
   const lastSeqRef = useRef<number>(0);
@@ -164,6 +167,7 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
   // Sequence-aware SSE connection with automatic Last-Event-ID reconnect
   useEffect(() => {
     setOverlay(null);
+    setComputerNotice(null);
     lastSeqRef.current = 0;
     setReconnecting(false);
     if (!thread?.id) return;
@@ -198,6 +202,14 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
           return;
         }
         lastSeqRef.current = parsed.seq;
+
+        if (type === "computer_unavailable") {
+          const reason = String(parsed.data.reason ?? "Sandbox backend is unreachable.");
+          setComputerNotice(reason);
+          void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
+          void qc.invalidateQueries({ queryKey: ["bots"] });
+          return;
+        }
 
         setOverlay((prev) => {
           const base: StreamOverlay =
@@ -257,6 +269,7 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
         "thinking_delta",
         "tool_call_start",
         "tool_call_result",
+        "computer_unavailable",
         "message_completed",
         "error",
       ]) {
@@ -370,14 +383,55 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
         </div>
       ) : null}
 
+      {computerNotice ? (
+        <div
+          className="bg-amber-500/10 border-b border-amber-500/30 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-start justify-between gap-2"
+          data-testid="chat-computer-degraded-banner"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-medium">
+                Bot Computer unavailable — continuing without Computer tools
+              </p>
+              <p className="text-muted-foreground break-words">{computerNotice}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {onOpenSystemSettings ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[11px]"
+                onClick={onOpenSystemSettings}
+              >
+                System Settings
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              className="h-6 w-6"
+              aria-label="Dismiss notice"
+              onClick={() => setComputerNotice(null)}
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Message Timeline */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0" data-testid="chat-timeline">
         {mergedMessages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center py-12 space-y-2">
             <p className="text-sm font-medium">Start a conversation with {bot.name}</p>
             <p className="text-xs text-muted-foreground max-w-sm">
-              Your bot has its own isolated Linux Computer, persistent FTS5 memory, and scheduled
-              Routines.
+              {bot.sandbox_provider === "none"
+                ? "Your bot is ready for chat with persistent FTS5 memory, scheduled routines, and attached integrations."
+                : "Your bot has persistent FTS5 memory, scheduled routines, attached integrations, and an isolated Linux Computer."}
             </p>
           </div>
         ) : (

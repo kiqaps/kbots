@@ -304,6 +304,14 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
   await expect(warning).toContainText("Permission denied");
   await assertNoHorizontalOverflow(page);
 
+  await page.getByTestId("disable-computer-sandbox-btn").click();
+  await expect(page.locator("#bot-sandbox")).toHaveValue("none");
+  await expect(page.getByTestId("sandbox-disabled-info")).toBeVisible();
+  await expect(warning).toHaveCount(0);
+
+  await page.selectOption("#bot-sandbox", "docker_cua");
+  await expect(warning).toBeVisible();
+
   await page.getByTestId("switch-emulator-sandbox-btn").click();
   await expect(page.locator("#bot-sandbox")).toHaveValue("emulator_cua");
   await expect(warning).toHaveCount(0);
@@ -583,4 +591,51 @@ test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, 
   await expect(page.getByTestId("harness-probe-card-acp")).toContainText("Server Default ACP");
   await expect(page.getByTestId("harness-probe-card-emulator")).toContainText("Emulator ACP");
   await assertNoHorizontalOverflow(page);
+});
+
+test("optional computer: bot with Computer disabled chats, saves memory, and renders disabled Computer panel", async ({
+  page,
+}, testInfo) => {
+  const isMobile = testInfo.project.name.includes("mobile");
+  const tag = isMobile ? "Mobile" : "Desktop";
+  const botName = `NoComputerBot ${tag}`;
+
+  await page.goto("/");
+  await openNewBotDialog(page, isMobile);
+  await page.fill("#bot-name", botName);
+  await page.fill("#bot-desc", "Bot without Computer sandbox");
+  await page.selectOption("#bot-harness", "emulator");
+  await page.selectOption("#bot-sandbox", "none");
+  await expect(page.getByTestId("sandbox-disabled-info")).toBeVisible();
+  await page.getByTestId("bot-form").locator('button[type="submit"]').click();
+
+  await expect(page.getByTestId("active-bot-name")).toHaveText(botName);
+
+  // Chat turn & memory_write succeed without Computer
+  await page
+    .getByTestId("chat-input")
+    .fill('Save note [call:kbots.memory_write key="no_computer_key" content="works_without_sandbox"]');
+  await page.getByTestId("chat-send-btn").click();
+  await expect(page.getByTestId("tool-call-card").first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });
+  await expect(page.getByTestId("msg-failed-banner")).toHaveCount(0);
+
+  // Verify Computer panel shows clean disabled state with Bot Settings CTA
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-computer").click();
+  } else {
+    await page.getByTestId("right-tab-computer").click();
+  }
+  await expect(page.getByTestId("sandbox-state-badge")).toContainText("disabled", {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("computer-disabled-state")).toBeVisible();
+  await expect(page.getByTestId("computer-enable-bot-settings-btn")).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+
+  // Clicking Configure in Bot Settings opens edit dialog hydrated with "none"
+  await page.getByTestId("computer-enable-bot-settings-btn").click();
+  await expect(page.getByTestId("bot-form")).toBeVisible();
+  await expect(page.locator("#bot-sandbox")).toHaveValue("none");
+  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 });
