@@ -180,6 +180,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/bots/{id}/routines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_bot_routines"];
+        put?: never;
+        post: operations["create_bot_routine"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/bots/{id}/sandbox": {
         parameters: {
             query?: never;
@@ -420,6 +436,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/routines/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_routine"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_routine"];
+        options?: never;
+        head?: never;
+        patch: operations["update_routine"];
+        trace?: never;
+    };
+    "/api/routines/{id}/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["rotate_routine_secret"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/routines/{id}/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["trigger_routine_now"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/routines/{id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_routine_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/harnesses": {
         parameters: {
             query?: never;
@@ -516,6 +596,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/webhooks/routines/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["inbound_routine_webhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workspace/users": {
         parameters: {
             query?: never;
@@ -605,6 +701,23 @@ export interface components {
             sandbox_config?: unknown;
             sandbox_provider?: string | null;
             system_prompt?: string;
+        };
+        CreateRoutineRequest: {
+            cron_expr?: string | null;
+            enabled?: boolean | null;
+            name: string;
+            prompt: string;
+            run_at?: string | null;
+            target_thread_id?: string | null;
+            /** Format: int64 */
+            timeout_secs?: number | null;
+            timezone?: string | null;
+            trigger_type: string;
+        };
+        CreateRoutineResponse: {
+            routine: components["schemas"]["RoutineResponse"];
+            /** @description Displayed once when creating a `webhook` routine. */
+            webhook_secret?: string | null;
         };
         CreateThreadRequest: {
             title?: string | null;
@@ -720,6 +833,45 @@ export interface components {
             role: string;
             workspace_id: string;
         };
+        RotateSecretResponse: {
+            webhook_secret: string;
+        };
+        RoutineResponse: {
+            bot_id: string;
+            created_at: string;
+            created_by: string;
+            cron_expr?: string | null;
+            enabled: boolean;
+            has_webhook_secret: boolean;
+            id: string;
+            name: string;
+            next_run_at?: string | null;
+            prompt: string;
+            run_at?: string | null;
+            target_thread_id?: string | null;
+            /** Format: int64 */
+            timeout_secs: number;
+            timezone: string;
+            trigger_type: string;
+            updated_at: string;
+            workspace_id: string;
+        };
+        RoutineRunRow: {
+            bot_id: string;
+            error_message?: string | null;
+            finished_at?: string | null;
+            id: string;
+            routine_id: string;
+            scheduled_for?: string | null;
+            started_at: string;
+            status: string;
+            subscription_id?: string | null;
+            summary?: string | null;
+            thread_id?: string | null;
+            trigger_payload_json?: string | null;
+            webhook_event_id?: string | null;
+            workspace_id: string;
+        };
         SandboxHealth: {
             healthy: boolean;
             message?: string | null;
@@ -792,6 +944,17 @@ export interface components {
             sandbox_provider?: string | null;
             status?: string | null;
             system_prompt?: string | null;
+        };
+        UpdateRoutineRequest: {
+            cron_expr?: string | null;
+            enabled?: boolean | null;
+            name?: string | null;
+            prompt?: string | null;
+            run_at?: string | null;
+            target_thread_id?: string | null;
+            /** Format: int64 */
+            timeout_secs?: number | null;
+            timezone?: string | null;
         };
         UpdateThreadRequest: {
             title: string;
@@ -1210,6 +1373,54 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    list_bot_routines: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineResponse"][];
+                };
+            };
+        };
+    };
+    create_bot_routine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRoutineRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateRoutineResponse"];
+                };
             };
         };
     };
@@ -1636,6 +1847,158 @@ export interface operations {
             };
         };
     };
+    get_routine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_routine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_routine: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRoutineRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    rotate_routine_secret: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RotateSecretResponse"];
+                };
+            };
+        };
+    };
+    trigger_routine_now: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineRunRow"];
+                };
+            };
+        };
+    };
+    list_routine_runs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineRunRow"][];
+                };
+            };
+        };
+    };
     system_harnesses: {
         parameters: {
             query?: never;
@@ -1850,6 +2213,38 @@ export interface operations {
         responses: {
             /** @description Sequence-numbered SSE stream */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    inbound_routine_webhook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Routine ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": string;
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutineRunRow"];
+                };
+            };
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

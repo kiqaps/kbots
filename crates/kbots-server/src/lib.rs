@@ -3,6 +3,7 @@ pub mod auth;
 pub mod chat;
 pub mod computer;
 pub mod error;
+pub mod routines;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +21,7 @@ use kbots_core::{
     SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, repos};
+use kbots_routines::RoutineScheduler;
 use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
@@ -111,6 +113,7 @@ pub struct AppState {
     pub cipher: SecretCipher,
     pub sandboxes: Arc<SandboxManager>,
     pub turns: Arc<TurnCoordinator>,
+    pub scheduler: Arc<RoutineScheduler>,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
@@ -146,11 +149,17 @@ impl AppState {
             sandboxes: sandboxes.clone(),
         });
         let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, Some(hook)));
+        let routine_exec = Arc::new(routines::ServerRoutineExecutor {
+            db: db.clone(),
+            turns: turns.clone(),
+        });
+        let scheduler = Arc::new(RoutineScheduler::new(db.clone(), routine_exec));
         Self {
             db,
             cipher,
             sandboxes,
             turns,
+            scheduler,
             dev_no_auth,
             emulator_mode,
             web_dir,
@@ -221,6 +230,15 @@ pub struct HealthResponse {
         computer::read_sandbox_file,
         computer::write_sandbox_file,
         computer::delete_sandbox_file,
+        routines::list_bot_routines,
+        routines::create_bot_routine,
+        routines::get_routine,
+        routines::update_routine,
+        routines::delete_routine,
+        routines::trigger_routine_now,
+        routines::list_routine_runs,
+        routines::rotate_routine_secret,
+        routines::inbound_routine_webhook,
     ),
     components(schemas(
         HealthResponse,
@@ -250,6 +268,12 @@ pub struct HealthResponse {
         kbots_db::MessageRow,
         kbots_db::BotMemoryRow,
         kbots_db::NotificationRow,
+        kbots_db::RoutineRunRow,
+        routines::RoutineResponse,
+        routines::CreateRoutineRequest,
+        routines::CreateRoutineResponse,
+        routines::UpdateRoutineRequest,
+        routines::RotateSecretResponse,
         kbots_core::HarnessKind,
         kbots_core::HarnessAvailability,
         kbots_core::SandboxKind,
@@ -437,6 +461,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/bots/{id}/sandbox/files/content",
             get(computer::read_sandbox_file).put(computer::write_sandbox_file),
         )
+        // Routines & Signed Routine Webhooks
+        .route(
+            "/api/bots/{id}/routines",
+            get(routines::list_bot_routines).post(routines::create_bot_routine),
+        )
+        .route(
+            "/api/routines/{id}",
+            get(routines::get_routine)
+                .patch(routines::update_routine)
+                .delete(routines::delete_routine),
+        )
+        .route(
+            "/api/routines/{id}/run",
+            post(routines::trigger_routine_now),
+        )
+        .route("/api/routines/{id}/runs", get(routines::list_routine_runs))
+        .route(
+            "/api/routines/{id}/rotate-secret",
+            post(routines::rotate_routine_secret),
+        )
+        .route(
+            "/api/webhooks/routines/{id}",
+            post(routines::inbound_routine_webhook),
+        )
         .fallback(spa_fallback)
         .with_state(state)
         .layer(TraceLayer::new_for_http())
@@ -470,6 +518,8 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         cfg.emulator_mode,
         cfg.web_dir,
     ));
+    let _sweeper = state.sandboxes.spawn_idle_sweeper();
+    let _scheduler_task = state.scheduler.spawn_daemon();
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;

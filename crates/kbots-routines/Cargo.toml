@@ -5,13 +5,21 @@ edition.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 croner.workspace = true
+hex.workspace = true
+hmac.workspace = true
 kbots-core.workspace = true
 kbots-db.workspace = true
+kbots-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

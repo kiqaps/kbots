@@ -482,6 +482,79 @@
         }
       }
     },
+    "/api/bots/{id}/routines": {
+      "get": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "list_bot_routines",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoutineResponse"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "create_bot_routine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRoutineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateRoutineResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/bots/{id}/sandbox": {
       "get": {
         "tags": [
@@ -1029,6 +1102,203 @@
         }
       }
     },
+    "/api/routines/{id}": {
+      "get": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "get_routine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "delete_routine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "update_routine",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRoutineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/routines/{id}/rotate-secret": {
+      "post": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "rotate_routine_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotateSecretResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/routines/{id}/run": {
+      "post": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "trigger_routine_now",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineRunRow"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/routines/{id}/runs": {
+      "get": {
+        "tags": [
+          "routines"
+        ],
+        "operationId": "list_routine_runs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoutineRunRow"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/system/harnesses": {
       "get": {
         "tags": [
@@ -1293,6 +1563,50 @@
         "responses": {
           "200": {
             "description": "Sequence-numbered SSE stream"
+          }
+        }
+      }
+    },
+    "/api/webhooks/routines/{id}": {
+      "post": {
+        "tags": [
+          "webhooks"
+        ],
+        "operationId": "inbound_routine_webhook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Routine ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutineRunRow"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": ""
           }
         }
       }
@@ -1636,6 +1950,80 @@
           },
           "system_prompt": {
             "type": "string"
+          }
+        }
+      },
+      "CreateRoutineRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "prompt",
+          "trigger_type"
+        ],
+        "properties": {
+          "cron_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "run_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_type": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateRoutineResponse": {
+        "type": "object",
+        "required": [
+          "routine"
+        ],
+        "properties": {
+          "routine": {
+            "$ref": "#/components/schemas/RoutineResponse"
+          },
+          "webhook_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Displayed once when creating a `webhook` routine."
           }
         }
       },
@@ -2098,6 +2486,180 @@
           }
         }
       },
+      "RotateSecretResponse": {
+        "type": "object",
+        "required": [
+          "webhook_secret"
+        ],
+        "properties": {
+          "webhook_secret": {
+            "type": "string"
+          }
+        }
+      },
+      "RoutineResponse": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "bot_id",
+          "name",
+          "prompt",
+          "trigger_type",
+          "timezone",
+          "has_webhook_secret",
+          "enabled",
+          "timeout_secs",
+          "created_by",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "bot_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "cron_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_webhook_secret": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "next_run_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "run_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "timezone": {
+            "type": "string"
+          },
+          "trigger_type": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "RoutineRunRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "workspace_id",
+          "routine_id",
+          "bot_id",
+          "status",
+          "started_at"
+        ],
+        "properties": {
+          "bot_id": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "routine_id": {
+            "type": "string"
+          },
+          "scheduled_for": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "subscription_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_payload_json": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhook_event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        }
+      },
       "SandboxHealth": {
         "type": "object",
         "required": [
@@ -2401,6 +2963,60 @@
             ]
           },
           "system_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateRoutineRequest": {
+        "type": "object",
+        "properties": {
+          "cron_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_thread_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "timezone": {
             "type": [
               "string",
               "null"
