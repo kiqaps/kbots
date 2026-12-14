@@ -532,6 +532,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_providers"];
+        put?: never;
+        post: operations["create_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/openai-oauth/device/poll": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["poll_openai_oauth_device"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/openai-oauth/device/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["start_openai_oauth_device"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["update_provider"];
+        post?: never;
+        delete: operations["delete_provider"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/{id}/disconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["disconnect_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/providers/{id}/probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["probe_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/routines/{id}": {
         parameters: {
             query?: never;
@@ -917,6 +1013,19 @@ export interface components {
             name: string;
             secrets?: unknown;
         };
+        CreateLlmProviderRequest: {
+            api_key?: string | null;
+            api_mode?: components["schemas"]["OpenAiApiMode"];
+            base_url?: string | null;
+            custom_headers?: {
+                [key: string]: string;
+            } | null;
+            default_model?: string | null;
+            enabled?: boolean;
+            is_default?: boolean;
+            kind: components["schemas"]["LlmProviderKind"];
+            name: string;
+        };
         CreateRoutineRequest: {
             cron_expr?: string | null;
             enabled?: boolean | null;
@@ -983,6 +1092,10 @@ export interface components {
             /** @enum {string} */
             type: "press_key";
         };
+        DisconnectProviderResponse: {
+            provider: components["schemas"]["LlmProviderResponse"];
+            warnings: string[];
+        };
         EmulatorEndpointsResponse: {
             enabled: boolean;
             github_api_url?: string | null;
@@ -1006,28 +1119,18 @@ export interface components {
             size: number;
         };
         HarnessAvailability: {
-            agent_name?: string | null;
             available: boolean;
-            binary_path?: string | null;
-            default_args?: string[] | null;
-            default_command?: string | null;
+            configured_providers?: string[];
             display_name?: string | null;
-            docs_url?: string | null;
             kind: components["schemas"]["HarnessKind"];
             message?: string | null;
-            min_version?: string | null;
             name: string;
-            preset?: string | null;
-            /** Format: int32 */
-            protocol_version?: number | null;
+            provider_count?: number | null;
             version?: string | null;
-            version_warning?: string | null;
         };
         /** @enum {string} */
-        HarnessKind: "acp" | "emulator";
+        HarnessKind: "rig" | "emulator";
         HealthResponse: {
-            /** Format: int32 */
-            acp_protocol_version: number;
             dev_no_auth: boolean;
             emulator_mode: boolean;
             mcp_protocol_version: string;
@@ -1051,6 +1154,33 @@ export interface components {
             message?: string | null;
             ok: boolean;
             tools: string[];
+        };
+        /**
+         * @description Supported LLM provider backends for the embedded Rig runtime.
+         * @enum {string}
+         */
+        LlmProviderKind: "openai_compatible" | "openai_oauth";
+        /** @description Strictly redacted workspace LLM provider representation exposed over REST & OpenAPI. */
+        LlmProviderResponse: {
+            api_mode?: null | components["schemas"]["OpenAiApiMode"];
+            base_url?: string | null;
+            created_at: string;
+            custom_header_keys: string[];
+            default_model?: string | null;
+            enabled: boolean;
+            has_api_key: boolean;
+            has_custom_headers: boolean;
+            id: string;
+            is_default: boolean;
+            kind: components["schemas"]["LlmProviderKind"];
+            name: string;
+            oauth_account_id?: string | null;
+            oauth_connected: boolean;
+            oauth_email?: string | null;
+            oauth_expires_at?: string | null;
+            oauth_plan_type?: string | null;
+            updated_at: string;
+            workspace_id: string;
         };
         /** @description Structured log record stored in the in-memory ring buffer, streamed via SSE, and persisted to JSONL. */
         LogEntry: {
@@ -1115,9 +1245,14 @@ export interface components {
             created_at: string;
             error_message?: string | null;
             id: string;
+            /** Format: int64 */
+            input_tokens?: number | null;
+            /** Format: int64 */
+            output_tokens?: number | null;
             sender_type: string;
             sender_user_id?: string | null;
             status: string;
+            thinking_content?: string | null;
             thread_id: string;
             tool_events_json: string;
             workspace_id: string;
@@ -1133,13 +1268,30 @@ export interface components {
             title: string;
             workspace_id: string;
         };
+        /**
+         * @description Wire protocol mode for `openai_compatible` endpoints.
+         * @enum {string}
+         */
+        OpenAiApiMode: "chat" | "responses";
+        PollDeviceAuthRequest: {
+            session_id: string;
+        };
+        PollDeviceAuthResponse: {
+            provider?: null | components["schemas"]["LlmProviderResponse"];
+            /** Format: int64 */
+            retry_after_secs?: number | null;
+            status: string;
+        };
         ProbeHarnessRequest: {
-            args?: string[] | null;
-            command?: string | null;
-            env?: {
-                [key: string]: string;
-            };
-            preset?: string | null;
+            model?: string | null;
+            provider_id?: string | null;
+            workspace_id?: string | null;
+        };
+        /** @description Result of probing an LLM provider for connectivity, authentication, and models. */
+        ProviderProbeResult: {
+            message: string;
+            models: string[];
+            ok: boolean;
         };
         PublicUser: {
             created_at: string;
@@ -1148,6 +1300,18 @@ export interface components {
             id: string;
             role: string;
             workspace_id: string;
+        };
+        /** @description Per-bot configuration stored inside `bots.harness_config_json` for `HarnessKind::Rig`. */
+        RigBotHarnessConfig: {
+            api_mode?: null | components["schemas"]["OpenAiApiMode"];
+            /** Format: int64 */
+            max_tokens?: number | null;
+            max_turns?: number | null;
+            model?: string | null;
+            provider_id?: string | null;
+            reasoning_effort?: string | null;
+            /** Format: double */
+            temperature?: number | null;
         };
         RotateSecretResponse: {
             webhook_secret: string;
@@ -1263,6 +1427,20 @@ export interface components {
             password: string;
             workspace_name: string;
         };
+        StartDeviceAuthRequest: {
+            default_model?: string | null;
+            is_default?: boolean | null;
+            name?: string | null;
+            provider_id?: string | null;
+        };
+        StartDeviceAuthResponse: {
+            expires_at: string;
+            /** Format: int64 */
+            interval_secs: number;
+            session_id: string;
+            user_code: string;
+            verification_uri: string;
+        };
         SystemLogsResponse: {
             entries: components["schemas"]["LogEntry"][];
             stats: components["schemas"]["LogStats"];
@@ -1296,6 +1474,20 @@ export interface components {
             enabled?: boolean | null;
             name?: string | null;
             secrets?: unknown;
+        };
+        UpdateLlmProviderRequest: {
+            api_key?: string | null;
+            api_mode?: null | components["schemas"]["OpenAiApiMode"];
+            base_url?: string | null;
+            clear_api_key?: boolean;
+            clear_custom_headers?: boolean;
+            custom_headers?: {
+                [key: string]: string;
+            } | null;
+            default_model?: string | null;
+            enabled?: boolean | null;
+            is_default?: boolean | null;
+            name?: string | null;
         };
         UpdateLogFilterRequest: {
             /** @description Tracing `EnvFilter` directive string (e.g. `info,kbots_harness=trace`) */
@@ -2471,6 +2663,286 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["NotificationRow"];
                 };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_providers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmProviderResponse"][];
+                };
+            };
+        };
+    };
+    create_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateLlmProviderRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmProviderResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    poll_openai_oauth_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PollDeviceAuthRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PollDeviceAuthResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    start_openai_oauth_device: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StartDeviceAuthRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StartDeviceAuthResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateLlmProviderRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LlmProviderResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    disconnect_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisconnectProviderResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    probe_provider: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderProbeResult"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             404: {
                 headers: {

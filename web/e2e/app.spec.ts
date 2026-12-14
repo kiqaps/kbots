@@ -402,73 +402,68 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
 const MOCK_HARNESS_PROBES = [
   {
     kind: "emulator",
-    name: "kbots-emu-acp",
-    preset: null,
-    display_name: "Emulator ACP",
-    default_command: null,
-    default_args: null,
-    docs_url: null,
-    min_version: null,
-    version_warning: null,
+    name: "kbots-emulator",
+    display_name: "In-Process Emulator",
     available: true,
-    binary_path: "/usr/local/bin/kbots",
-    version: "1.0.1",
-    protocol_version: 1,
-    agent_name: "kbots-emu-acp",
-    message: "Deterministic local ACP v1 emulator",
+    version: "1.2.2",
+    provider_count: 0,
+    configured_providers: [],
+    message: "Deterministic in-process agent emulator",
   },
   {
-    kind: "acp",
-    name: "omp",
-    preset: "omp",
-    display_name: "Oh My Pi (omp.sh)",
-    default_command: "omp",
-    default_args: ["acp"],
-    docs_url: "https://omp.sh",
-    min_version: null,
-    version_warning: null,
+    kind: "rig",
+    name: "rig",
+    display_name: "Embedded Rig Runtime",
     available: true,
-    binary_path: "/usr/local/bin/omp",
-    version: "0.9.1",
-    protocol_version: 1,
-    agent_name: "omp",
-    message: "ACP v1 handshake succeeded",
+    version: "0.47.2",
+    provider_count: 2,
+    configured_providers: ["OpenAI Gateway", "ChatGPT Plus"],
+    message: "Ready (2 enabled providers configured in workspace)",
+  },
+];
+
+const MOCK_PROVIDERS = [
+  {
+    id: "prov_compat_1",
+    workspace_id: "ws_e2e",
+    kind: "openai_compatible",
+    name: "OpenAI Gateway",
+    is_default: true,
+    enabled: true,
+    base_url: "https://api.openai.com/v1",
+    api_mode: "chat",
+    default_model: "gpt-4o-mini",
+    has_api_key: true,
+    has_custom_headers: true,
+    custom_header_keys: ["X-Gateway-Key"],
+    oauth_connected: false,
+    oauth_account_id: null,
+    oauth_email: null,
+    oauth_plan_type: null,
+    oauth_expires_at: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
   },
   {
-    kind: "acp",
-    name: "opencode",
-    preset: "opencode",
-    display_name: "OpenCode (v2+)",
-    default_command: "opencode",
-    default_args: ["acp"],
-    docs_url: "https://opencode.ai",
-    min_version: "2.0.0",
-    version_warning:
-      "Detected OpenCode (v2+) version 1.4.2, which is below minimum supported version 2.0.0. Upgrade at https://opencode.ai.",
-    available: false,
-    binary_path: "/usr/local/bin/opencode",
-    version: "1.4.2",
-    protocol_version: null,
-    agent_name: null,
-    message:
-      "Detected OpenCode (v2+) version 1.4.2, which is below minimum supported version 2.0.0. Upgrade at https://opencode.ai.",
-  },
-  {
-    kind: "acp",
-    name: "acp",
-    preset: null,
-    display_name: "Server Default ACP",
-    default_command: "omp",
-    default_args: ["acp"],
-    docs_url: "https://omp.sh",
-    min_version: null,
-    version_warning: null,
-    available: true,
-    binary_path: "/usr/local/bin/omp",
-    version: "0.9.1",
-    protocol_version: 1,
-    agent_name: "omp",
-    message: "ACP v1 handshake succeeded",
+    id: "prov_oauth_1",
+    workspace_id: "ws_e2e",
+    kind: "openai_oauth",
+    name: "ChatGPT Plus",
+    is_default: false,
+    enabled: true,
+    base_url: null,
+    api_mode: null,
+    default_model: "gpt-5.4",
+    has_api_key: false,
+    has_custom_headers: false,
+    custom_header_keys: [],
+    oauth_connected: true,
+    oauth_account_id: "acct_e2e_1",
+    oauth_email: "dev@example.com",
+    oauth_plan_type: "plus",
+    oauth_expires_at: "2027-01-01T00:00:00Z",
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
   },
 ];
 
@@ -480,12 +475,12 @@ async function openEditBotDialog(page: Page, isMobile: boolean, botName: string)
   await expect(page.getByTestId("bot-form")).toBeVisible();
 }
 
-test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, test connection & edit hydration", async ({
+test("bot form dialog & system settings: Rig provider selection, sampling rules, runtime probe & edit hydration", async ({
   page,
 }, testInfo) => {
   const isMobile = testInfo.project.name.includes("mobile");
   const tag = isMobile ? "Mobile" : "Desktop";
-  const botName = `AcpPresetBot ${tag}`;
+  const botName = `RigProviderBot ${tag}`;
 
   const probePayloads: unknown[] = [];
 
@@ -497,6 +492,14 @@ test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, 
     });
   });
 
+  await page.route("**/api/providers", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(MOCK_PROVIDERS),
+    });
+  });
+
   await page.route("**/api/system/harnesses/probe", async (route) => {
     const reqJson = route.request().postDataJSON();
     probePayloads.push(reqJson);
@@ -504,21 +507,14 @@ test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, 
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        kind: "acp",
-        name: reqJson.preset ?? "acp",
-        preset: reqJson.preset ?? null,
-        display_name: "Oh My Pi (omp.sh)",
-        default_command: reqJson.command,
-        default_args: reqJson.args,
-        docs_url: "https://omp.sh",
-        min_version: null,
-        version_warning: null,
+        kind: "rig",
+        name: "rig",
+        display_name: "Embedded Rig Runtime",
         available: true,
-        binary_path: "/usr/local/bin/omp",
-        version: "0.9.1",
-        protocol_version: 1,
-        agent_name: "omp",
-        message: "ACP v1 handshake succeeded",
+        version: "0.47.2",
+        provider_count: 1,
+        configured_providers: ["OpenAI Gateway"],
+        message: "Connected to OpenAI Gateway (gpt-4o-mini)",
       }),
     });
   });
@@ -527,39 +523,26 @@ test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, 
   await openNewBotDialog(page, isMobile);
 
   await page.fill("#bot-name", botName);
-  await page.selectOption("#bot-harness", "acp");
+  await page.selectOption("#bot-harness", "rig");
   await page.selectOption("#bot-sandbox", "emulator_cua");
 
-  await expect(page.getByTestId("acp-config-section")).toBeVisible();
-  await expect(page.getByTestId("acp-preset-omp")).toContainText("Ready");
-  await expect(page.getByTestId("acp-preset-opencode")).toContainText("Upgrade");
+  await expect(page.getByTestId("rig-config-section")).toBeVisible();
+  await page.getByTestId("bot-provider-select").selectOption("prov_compat_1");
+  await page.fill("#bot-model", "gpt-4o-mini");
 
-  // Selecting opencode shows the < 2.0.0 upgrade warning
-  await page.getByTestId("acp-preset-opencode").click();
-  await expect(page.getByTestId("acp-preset-warning")).toBeVisible();
-  await expect(page.getByTestId("acp-preset-warning")).toContainText("2.0.0");
+  await page.getByTestId("rig-advanced-toggle").click();
+  await expect(page.getByTestId("compatible-sampling-fields")).toBeVisible();
+  await page.getByTestId("bot-reasoning-effort-select").selectOption("medium");
+  await page.fill("#bot-max-turns", "12");
+  await page.getByTestId("bot-api-mode-select").selectOption("responses");
+  await page.getByTestId("bot-temperature-input").fill("0.3");
+  await page.getByTestId("bot-max-tokens-input").fill("2048");
 
-  // Select omp, customize args & env var, run Test Connection
-  await page.getByTestId("acp-preset-omp").click();
-  await expect(page.getByTestId("acp-preset-ready")).toBeVisible();
-  await page.getByTestId("acp-advanced-toggle").click();
-  await expect(page.getByTestId("acp-command-input")).toHaveValue("omp");
-  await expect(page.getByTestId("acp-args-input")).toHaveValue("acp");
-
-  await page.getByTestId("acp-args-input").fill("acp --verbose");
-  await page.getByTestId("acp-add-env-btn").click();
-  const envRow = page.getByTestId("acp-env-row").first();
-  await envRow.getByLabel("Environment variable key").fill("OMP_API_KEY");
-  await envRow.getByLabel("Environment variable value").fill("sk-test-secret");
-
-  await page.getByTestId("acp-test-connection-btn").click();
-  await expect(page.getByTestId("acp-probe-result")).toContainText("Connected to omp v0.9.1");
-  await expect(page.getByTestId("acp-probe-result")).toContainText("ACP v1");
+  await page.getByTestId("rig-test-connection-btn").click();
+  await expect(page.getByTestId("rig-probe-result")).toContainText("Connected to OpenAI Gateway");
   expect(probePayloads[0]).toEqual({
-    preset: "omp",
-    command: "omp",
-    args: ["acp", "--verbose"],
-    env: { OMP_API_KEY: "sk-test-secret" },
+    provider_id: "prov_compat_1",
+    model: "gpt-4o-mini",
   });
 
   await assertNoHorizontalOverflow(page);
@@ -568,62 +551,42 @@ test("bot form dialog: configure ACP presets (omp, opencode, custom), env vars, 
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
   await expect(page.getByTestId("active-bot-name")).toHaveText(botName);
 
-  // Re-open Edit dialog and verify saved preset, args, and masked env var hydrate accurately
+  // Re-open Edit dialog and verify saved Rig settings hydrate accurately
   await openEditBotDialog(page, isMobile, botName);
-  await expect(page.getByTestId("acp-preset-omp")).toHaveAttribute("aria-checked", "true");
-  await expect(page.getByTestId("acp-command-input")).toHaveValue("omp");
-  await expect(page.getByTestId("acp-args-input")).toHaveValue("acp --verbose");
-  const hydratedEnvRow = page.getByTestId("acp-env-row").first();
-  await expect(hydratedEnvRow.getByLabel("Environment variable key")).toHaveValue("OMP_API_KEY");
-  await expect(hydratedEnvRow.getByLabel("Environment variable value")).toHaveAttribute(
-    "type",
-    "password",
-  );
+  await expect(page.getByTestId("bot-provider-select")).toHaveValue("prov_compat_1");
+  await expect(page.locator("#bot-model")).toHaveValue("gpt-4o-mini");
+  await expect(page.getByTestId("bot-reasoning-effort-select")).toHaveValue("medium");
+  await expect(page.locator("#bot-max-turns")).toHaveValue("12");
+  await expect(page.getByTestId("bot-api-mode-select")).toHaveValue("responses");
+  await expect(page.getByTestId("bot-temperature-input")).toHaveValue("0.3");
+  await expect(page.getByTestId("bot-max-tokens-input")).toHaveValue("2048");
 
-  // Switch to Custom preset, save via PATCH, and verify hydration
-  await page.getByTestId("acp-preset-custom").click();
-  await page.getByTestId("acp-command-input").fill("/usr/local/bin/my-acp");
-  await page.getByTestId("acp-args-input").fill("--stdio --fast");
+  // Switching to OpenAI OAuth omits sampling controls & api_mode override
+  await page.getByTestId("bot-provider-select").selectOption("prov_oauth_1");
+  await expect(page.getByTestId("compatible-sampling-fields")).toHaveCount(0);
+  await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
+  await page.fill("#bot-model", "gpt-5.4");
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
   await expect(page.getByTestId("bot-form")).toHaveCount(0);
 
   await openEditBotDialog(page, isMobile, botName);
-  await expect(page.getByTestId("acp-preset-custom")).toHaveAttribute("aria-checked", "true");
-  await expect(page.getByTestId("acp-command-input")).toHaveValue("/usr/local/bin/my-acp");
-  await expect(page.getByTestId("acp-args-input")).toHaveValue("--stdio --fast");
+  await expect(page.getByTestId("bot-provider-select")).toHaveValue("prov_oauth_1");
+  await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 
-  // Verify legacy bot with empty harness_config `{}` hydrates as Server Default
-  const legacyName = `LegacyAcpBot ${tag}`;
-  const createResp = await page.request.post("/api/bots", {
-    data: {
-      name: legacyName,
-      harness_type: "acp",
-      harness_config: {},
-      sandbox_provider: "emulator_cua",
-    },
-  });
-  expect(createResp.ok()).toBe(true);
-  await page.reload();
-  await openEditBotDialog(page, isMobile, legacyName);
-  await expect(page.getByTestId("acp-preset-default")).toHaveAttribute("aria-checked", "true");
-  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
-
-  // Verify System Settings probe cards render omp, opencode (<2.0 warning), server default & emulator
+  // Verify System Settings renders LLM Providers & Embedded Rig Runtime probe card
   if (isMobile) {
     await page.getByTestId("mobile-tab-settings").click();
     await page.getByTestId("mobile-settings-system").click();
   } else {
     await page.getByTestId("nav-system").click();
   }
-  await expect(page.getByTestId("harness-probe-card-omp")).toContainText("Oh My Pi (omp.sh)");
-  await expect(page.getByTestId("harness-probe-card-omp")).toContainText("v0.9.1");
-  await expect(page.getByTestId("harness-probe-card-omp")).toContainText("/usr/local/bin/omp");
-  await expect(page.getByTestId("harness-probe-card-opencode")).toContainText("Upgrade Required");
-  await expect(page.getByTestId("harness-probe-card-opencode")).toContainText("1.4.2");
-  await expect(page.getByTestId("harness-probe-card-opencode")).toContainText("https://opencode.ai");
-  await expect(page.getByTestId("harness-probe-card-acp")).toContainText("Server Default ACP");
-  await expect(page.getByTestId("harness-probe-card-emulator")).toContainText("Emulator ACP");
+  await expect(page.getByTestId("llm-providers-section")).toBeVisible();
+  await expect(page.getByTestId("provider-card-prov_compat_1")).toContainText("OpenAI Gateway");
+  await expect(page.getByTestId("provider-card-prov_oauth_1")).toContainText("ChatGPT Plus");
+  await expect(page.getByTestId("provider-card-prov_oauth_1")).toContainText("acct_e2e_1");
+  await expect(page.getByTestId("harness-probe-card-rig")).toContainText("Embedded Rig Runtime");
+  await expect(page.getByTestId("harness-probe-card-emulator")).toContainText("In-Process Emulator");
   await assertNoHorizontalOverflow(page);
 });
 

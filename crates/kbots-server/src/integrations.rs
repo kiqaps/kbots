@@ -489,7 +489,10 @@ pub async fn handle_integration_mcp(
                     return Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32000, "message": e.message }
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": e.message }]
+                        }
                     }))
                     .into_response();
                 }
@@ -537,7 +540,10 @@ pub async fn handle_integration_mcp(
                     Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32000, "message": e.to_string() }
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": e.to_string() }]
+                        }
                     }))
                     .into_response()
                 }

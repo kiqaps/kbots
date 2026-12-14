@@ -5,7 +5,10 @@
 **Self-hosted multi-bot AI workspace** built as a single compiled Rust binary with an embedded responsive React 19 PWA.
 
 Each bot gets:
-- **BYOS Agent Runtime (ACP v1 over stdio)** — drive host-installed CLIs (`claude`, `codex`, `opencode`, `gemini`, or custom ACP agents) using your own subscriptions, plus a deterministic offline ACP emulator.
+- **Embedded Rust Agent Runtime (Rig `0.47.2`)** — runs multi-turn agent loops, streaming text/reasoning deltas, token usage tracking, and MCP tool calling (`rig-rmcp` / `rmcp`) completely in-process with zero external CLI binaries required. Supports strictly two provider types:
+  - **`openai_compatible`**: any OpenAI-compatible HTTP API (OpenAI Platform, OpenRouter, Ollama, vLLM, LiteLLM, DeepSeek, Groq) using either **`chat`** (`/chat/completions`) or **`responses`** (`/responses`) mode, optional API key, and encrypted custom headers.
+  - **`openai_oauth`**: sign in with a ChatGPT subscription (Plus, Pro, Team, Enterprise) exclusively via the **OAuth 2.0 Device Code flow** (`auth.openai.com/codex/device`) backed by `rig::providers::chatgpt` and automatic single-flight encrypted token refresh.
+  - Plus an in-process deterministic `emulator` harness for `--emulator-mode` and offline tests.
 - **Persistent Linux Bot Computer (Cua Docker Sandbox)** — optional, on-demand `ghcr.io/trycua/linux:24.04` container with desktop GUI stream, interactive xterm.js PTY terminal, file explorer, persistent `/home/cua/workspace` volume, lazy wake on tool call, and automatic idle shutdown (default 15 minutes, configurable via `--sandbox-idle-timeout-secs` / `KBOTS_SANDBOX_IDLE_TIMEOUT_SECS` or per bot).
 - **Routines Scheduler & Internal `kbots` MCP** — 5-field cron + IANA timezone schedules, one-shot timers, HMAC-SHA256 signed webhooks, integration event subscriptions, and 14 built-in MCP tools (`sandbox_*`, `routines_*`, `memory_*`, `notify_user`) so bots can self-schedule and manage durable FTS5 memory.
 - **Pluggable Integrations** — Streamable HTTP MCP (`2025-06-18`), owner-only local stdio MCP, Slack, and GitHub connectors with ChaCha20-Poly1305 encrypted secrets.
@@ -20,7 +23,7 @@ mise install
 ```
 
 - **For real Bot Computers**: Docker daemon (`ghcr.io/trycua/linux:24.04` is pulled automatically on first sandbox start, or can be pre-pulled in System Settings).
-- **For BYOS host agents**: install and authenticate any ACP-compatible CLI (`claude`, `codex`, `opencode`, `gemini`) on the host.
+- **For live LLMs**: configure an `openai_compatible` or `openai_oauth` provider in **System Settings → LLM Providers** (or set `KBOTS_LLM_BASE_URL` / `KBOTS_LLM_API_KEY` / `OPENAI_API_KEY` / `KBOTS_LLM_API_MODE` / `KBOTS_LLM_MODEL` env vars as fallback). No external agent CLIs need to be installed on the host.
 - **For zero-dependency local development / CI**: no Docker or API keys needed when running with `--emulator-mode`.
 
 ## Quickstart
@@ -61,8 +64,8 @@ On startup, `kbots` checks GitHub Releases (`kiqaps/kbots`) for a newer version.
 
 `kbots` includes a built-in, structured observability pipeline for the single binary:
 
-- **Console & Rotating JSONL Persistence**: `kbots serve` streams human-readable (`compact`/`pretty`) or `json` logs to stderr and persists structured JSONL records to `<data_dir>/logs/kbots.jsonl` with automatic daily/size rotation, archive pruning, secret redaction (`password`, `token`, `secret`, `authorization`, `cookie`, `Bearer`, `kb_`, `kbmcp_`, `cua_`), and panic hook capture.
-- **Request & Subsystem Correlation**: Every HTTP request is assigned or echoes an `x-request-id` header and propagates structured tracing spans (`request_id`, `workspace_id`, `bot_id`, `thread_id`, `routine_id`, `run_id`) across HTTP, Auth, Chat turns, ACP subprocesses (including child `stderr`), Sandboxes, Routines, Internal/Integration MCP tools, Webhooks, and SQLite.
+- **Console & Rotating JSONL Persistence**: `kbots serve` streams human-readable (`compact`/`pretty`) or `json` logs to stderr and persists structured JSONL records to `<data_dir>/logs/kbots.jsonl` with automatic daily/size rotation, archive pruning, secret redaction (`password`, `token`, `secret`, `authorization`, `cookie`, `custom_headers`, `code_verifier`, `authorization_code`, `user_code`, `Bearer`, `sk-`, `kb_`, `kbmcp_`, `cua_`), and panic hook capture.
+- **Request & Subsystem Correlation**: Every HTTP request is assigned or echoes an `x-request-id` header and propagates structured tracing spans (`request_id`, `workspace_id`, `bot_id`, `thread_id`, `routine_id`, `run_id`) across HTTP, Auth, Chat turns, the embedded Rig runtime (`rig` / `rmcp` MCP pool), Sandboxes, Routines, Internal/Integration MCP tools, Webhooks, and SQLite.
 - **CLI Log Inspection (`kbots logs`)**:
   ```bash
   # Tail persisted JSONL logs with filtering (even offline or after a crash)
@@ -82,7 +85,7 @@ On startup, `kbots` checks GitHub Releases (`kiqaps/kbots`) for a newer version.
 
 ### 2. Zero-Dependency Emulator Dev Loop
 
-Starts the server on loopback with `--dev-no-auth` plus embedded local ACP, Cua Sandbox, Slack, and GitHub emulators:
+Starts the server on loopback with `--dev-no-auth` plus embedded local Agent Emulator, Cua Sandbox, Slack, and GitHub emulators:
 
 ```bash
 make dev

@@ -836,19 +836,141 @@ async fn mcp_handler(
             "id": id,
             "result": {
                 "tools": [
-                    { "name": "get_desktop_state", "description": "Capture desktop PNG frame and state" },
-                    { "name": "list_apps", "description": "List installed apps" },
-                    { "name": "list_windows", "description": "List open windows" },
-                    { "name": "launch_app", "description": "Launch an app" },
-                    { "name": "zoom", "description": "Zoom desktop view" },
-                    { "name": "click", "description": "Click at coordinates (requires scope: \"desktop\")" },
-                    { "name": "double_click", "description": "Double-click at coordinates" },
-                    { "name": "right_click", "description": "Right-click at coordinates" },
-                    { "name": "type_text", "description": "Type text into active window" },
-                    { "name": "press_key", "description": "Press a keyboard key" },
-                    { "name": "browser_prepare", "description": "Prepare Chromium browser session" },
-                    { "name": "get_browser_state", "description": "Get bound browser target_id/tab_id and URL" },
-                    { "name": "browser_navigate", "description": "Navigate bound browser tab (requires target_id and tab_id)" }
+                    {
+                        "name": "get_desktop_state",
+                        "description": "Capture desktop PNG screenshot and current window/cursor state",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "list_apps",
+                        "description": "List installed desktop applications",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "list_windows",
+                        "description": "List open desktop windows",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "launch_app",
+                        "description": "Launch a desktop application",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "app": { "type": "string", "description": "Application name to launch" }
+                            },
+                            "required": ["app"]
+                        }
+                    },
+                    {
+                        "name": "zoom",
+                        "description": "Zoom the desktop view",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "level": { "type": "number", "description": "Zoom factor" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "click",
+                        "description": "Click at desktop coordinates (requires scope: \"desktop\")",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "integer", "description": "Horizontal pixel coordinate" },
+                                "y": { "type": "integer", "description": "Vertical pixel coordinate" },
+                                "scope": { "type": "string", "enum": ["desktop"], "default": "desktop" }
+                            },
+                            "required": ["x", "y", "scope"]
+                        }
+                    },
+                    {
+                        "name": "double_click",
+                        "description": "Double-click at desktop coordinates",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "integer", "description": "Horizontal pixel coordinate" },
+                                "y": { "type": "integer", "description": "Vertical pixel coordinate" },
+                                "scope": { "type": "string", "enum": ["desktop"], "default": "desktop" }
+                            },
+                            "required": ["x", "y"]
+                        }
+                    },
+                    {
+                        "name": "right_click",
+                        "description": "Right-click at desktop coordinates",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "integer", "description": "Horizontal pixel coordinate" },
+                                "y": { "type": "integer", "description": "Vertical pixel coordinate" },
+                                "scope": { "type": "string", "enum": ["desktop"], "default": "desktop" }
+                            },
+                            "required": ["x", "y"]
+                        }
+                    },
+                    {
+                        "name": "type_text",
+                        "description": "Type text into the active desktop window",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "description": "Text to type" }
+                            },
+                            "required": ["text"]
+                        }
+                    },
+                    {
+                        "name": "press_key",
+                        "description": "Press a keyboard key or shortcut",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "Key name (e.g. Enter, Escape, Tab)" }
+                            },
+                            "required": ["key"]
+                        }
+                    },
+                    {
+                        "name": "browser_prepare",
+                        "description": "Prepare and bind a Chromium browser session",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "get_browser_state",
+                        "description": "Get the bound Chromium browser target_id, tab_id, and current URL",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "browser_navigate",
+                        "description": "Navigate a bound Chromium browser tab (requires target_id and tab_id)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "url": { "type": "string", "description": "Target URL to navigate to" },
+                                "target_id": { "type": "string", "description": "Browser target ID from get_browser_state" },
+                                "tab_id": { "type": "string", "description": "Browser tab ID from get_browser_state" }
+                            },
+                            "required": ["url", "target_id", "tab_id"]
+                        }
+                    }
                 ]
             }
         }))

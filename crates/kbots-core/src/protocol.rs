@@ -1,4 +1,3 @@
-pub const ACP_PROTOCOL_VERSION: u32 = 1;
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub const HEADER_MCP_SESSION_ID: &str = "Mcp-Session-Id";

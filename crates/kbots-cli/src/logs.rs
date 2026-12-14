@@ -273,7 +273,13 @@ mod tests {
 
         let e1 = sample_entry(1, "INFO", "kbots_server::http", "GET /api/health", "req_1");
         let e2 = sample_entry(2, "WARN", "kbots_sandbox::manager", "sandbox slow", "req_2");
-        let e3 = sample_entry(3, "ERROR", "kbots_harness::acp", "acp crash", "req_3");
+        let e3 = sample_entry(
+            3,
+            "ERROR",
+            "kbots_harness::rig",
+            "rig runtime error",
+            "req_3",
+        );
 
         fs::write(
             &rotated,

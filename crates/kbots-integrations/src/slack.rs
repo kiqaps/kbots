@@ -60,9 +60,37 @@ pub fn slack_signing_secret(secrets: &Value) -> Result<String> {
 
 pub fn slack_tool_definitions() -> Vec<Value> {
     vec![
-        json!({ "name": "slack_list_channels", "description": "List Slack channels" }),
-        json!({ "name": "slack_read_history", "description": "Read recent messages from a Slack channel" }),
-        json!({ "name": "slack_post_message", "description": "Post a message to a Slack channel" }),
+        json!({
+            "name": "slack_list_channels",
+            "description": "List Slack channels",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "slack_read_history",
+            "description": "Read recent messages from a Slack channel",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Slack channel ID" },
+                    "limit": { "type": "integer", "description": "Maximum number of messages to retrieve (default 20)" }
+                }
+            }
+        }),
+        json!({
+            "name": "slack_post_message",
+            "description": "Post a message to a Slack channel",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel": { "type": "string", "description": "Target Slack channel ID" },
+                    "text": { "type": "string", "description": "Message text to post" }
+                },
+                "required": ["channel", "text"]
+            }
+        }),
     ]
 }
 
