@@ -40,6 +40,23 @@ Run the standalone binary from any directory (no `web/` folder required on disk)
 
 Open `http://127.0.0.1:3000` to create your workspace owner account at `/setup`.
 
+### Automatic Self-Update
+
+On startup, `kbots` checks GitHub Releases (`kiqaps/kbots`) for a newer version. When a newer release is published for the current OS/architecture, it downloads the release archive, verifies its SHA-256 checksum (`SHA256SUMS.txt` / GitHub asset digest), atomically replaces the running executable, and re-executes in place with the original arguments.
+
+- **Fail-open**: if offline, rate-limited, or the binary path is not writable, `kbots` logs a warning and continues running the current binary.
+- **Disable auto-update**: pass `--no-auto-update` or set `KBOTS_NO_AUTO_UPDATE=1`.
+- **Manual check / update**:
+  ```bash
+  kbots update --check
+  kbots update
+  ```
+- **Configuration env vars**:
+  - `KBOTS_NO_AUTO_UPDATE` — set to `1`/`true` to skip startup auto-update.
+  - `KBOTS_UPDATE_REPO` — override GitHub `owner/repo` (default: `kiqaps/kbots`).
+  - `KBOTS_UPDATE_API_BASE` — override GitHub API base URL (default: `https://api.github.com`).
+  - `KBOTS_GITHUB_TOKEN` (or `GITHUB_TOKEN`) — optional Bearer token for higher GitHub API rate limits.
+
 ### 2. Zero-Dependency Emulator Dev Loop
 
 Starts the server on loopback with `--dev-no-auth` plus embedded local ACP, Cua Sandbox, Slack, and GitHub emulators:
