@@ -123,7 +123,7 @@ jobs:
       - run: pnpm --dir web install --frozen-lockfile
       - run: pnpm --dir web typecheck
       - run: pnpm --dir web build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: web-dist
           path: web/dist
@@ -175,7 +175,7 @@ jobs:
           mkdir -p dist
           ARCHIVE="kbots-${TAG}-${PLATFORM}.tar.gz"
           tar -czf "dist/${ARCHIVE}" -C target/release kbots
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
           path: dist/kbots-*.tar.gz
