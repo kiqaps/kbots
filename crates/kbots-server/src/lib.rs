@@ -28,6 +28,7 @@ use kbots_routines::{
     InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token,
 };
 use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
+use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
@@ -46,6 +47,11 @@ pub struct ServerConfig {
     pub web_dir: Option<PathBuf>,
 }
 
+#[derive(RustEmbed)]
+#[folder = "../../web/dist"]
+#[allow_missing = true]
+struct EmbeddedWebAssets;
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -54,7 +60,7 @@ impl Default for ServerConfig {
             db_path: PathBuf::from(".kbots/kbots.db"),
             dev_no_auth: false,
             emulator_mode: false,
-            web_dir: Some(PathBuf::from("web/dist")),
+            web_dir: None,
         }
     }
 }
@@ -435,25 +441,37 @@ async fn serve_openapi() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/json")], openapi_json())
 }
 
+fn build_static_response(path: &str, bytes: Vec<u8>) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    if let Ok(val) = HeaderValue::from_str(mime.as_ref()) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, val);
+    }
+    let cache = if path.starts_with("assets/") {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else {
+        HeaderValue::from_static("no-cache")
+    };
+    resp.headers_mut().insert(header::CACHE_CONTROL, cache);
+    resp
+}
+
 async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let path = uri.path();
     if path.starts_with("/api/") || path == "/api" || path.starts_with("/mcp/") {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
 
+    let rel = path.trim_start_matches('/');
+
+    // 1. Optional disk override via --web-dir
     if let Some(web_dir) = &state.web_dir {
-        let rel = path.trim_start_matches('/');
         if !rel.is_empty() && !rel.contains("..") {
             let candidate = web_dir.join(rel);
             if candidate.is_file()
                 && let Ok(bytes) = tokio::fs::read(&candidate).await
             {
-                let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
-                let mut resp = Response::new(axum::body::Body::from(bytes));
-                if let Ok(val) = HeaderValue::from_str(mime.as_ref()) {
-                    resp.headers_mut().insert(header::CONTENT_TYPE, val);
-                }
-                return resp;
+                return build_static_response(rel, bytes);
             }
         }
 
@@ -461,13 +479,20 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, uri: Uri) -> Response 
         if index.is_file()
             && let Ok(bytes) = tokio::fs::read(&index).await
         {
-            let mut resp = Response::new(axum::body::Body::from(bytes));
-            resp.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/html; charset=utf-8"),
-            );
-            return resp;
+            return build_static_response("index.html", bytes);
         }
+    }
+
+    // 2. Embedded production PWA assets (rust-embed)
+    if !rel.is_empty()
+        && !rel.contains("..")
+        && let Some(file) = EmbeddedWebAssets::get(rel)
+    {
+        return build_static_response(rel, file.data.into_owned());
+    }
+
+    if let Some(index) = EmbeddedWebAssets::get("index.html") {
+        return build_static_response("index.html", index.data.into_owned());
     }
 
     (

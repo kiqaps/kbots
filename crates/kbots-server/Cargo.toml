@@ -21,6 +21,7 @@ kbots-routines.workspace = true
 kbots-sandbox.workspace = true
 mime_guess.workspace = true
 rand.workspace = true
+rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

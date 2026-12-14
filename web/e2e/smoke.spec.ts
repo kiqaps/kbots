@@ -17,6 +17,16 @@ test("smoke: server health, workspace shell, layout guardrails and screenshot", 
   expect(body.emulator_mode).toBe(true);
   expect(body.dev_no_auth).toBe(true);
 
+  // Verify PWA manifest and icons are served cleanly (including from rust-embed release binary)
+  const manifestRes = await request.get("/manifest.webmanifest");
+  expect(manifestRes.status()).toBe(200);
+  const manifest = await manifestRes.json();
+  expect(manifest.short_name).toBe("kbots");
+  expect(manifest.display).toBe("standalone");
+
+  const iconRes = await request.get("/icon-192.png");
+  expect(iconRes.status()).toBe(200);
+
   await page.goto("/");
   await expect(page.getByTestId("theme-toggle-btn")).toBeVisible();
   await assertNoHorizontalOverflow(page);

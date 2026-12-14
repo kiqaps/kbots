@@ -46,7 +46,10 @@ const authMobilePort = Number(process.env.KBOTS_E2E_AUTH_MOBILE_PORT ?? 18302);
 
 function serverCmd(port: number, dbName: string, extraFlags: string): string {
   const dbPath = path.join(runTmpDir, dbName);
-  const webFlag = fs.existsSync(webDistDir) ? `--web-dir "${webDistDir}"` : "";
+  // When KBOTS_BIN is explicitly provided (e.g. compiled single release binary),
+  // omit --web-dir so Playwright verifies the embedded rust-embed PWA directly.
+  const webFlag =
+    !process.env.KBOTS_BIN && fs.existsSync(webDistDir) ? `--web-dir "${webDistDir}"` : "";
   return `"${kbotsBin}" serve --host 127.0.0.1 --port ${port} --db-path "${dbPath}" --emulator-mode ${extraFlags} ${webFlag}`;
 }
 

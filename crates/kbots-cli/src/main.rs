@@ -72,14 +72,6 @@ async fn main() -> anyhow::Result<()> {
             emulator_mode,
             web_dir,
         } => {
-            let web_dir = web_dir.or_else(|| {
-                let candidate = PathBuf::from("web/dist");
-                if candidate.is_dir() {
-                    Some(candidate)
-                } else {
-                    None
-                }
-            });
             kbots_server::serve(ServerConfig {
                 host,
                 port,
