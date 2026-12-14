@@ -203,15 +203,18 @@ pub async fn screen_stream_ws(
             "Bot Computer is currently powered off. Start it manually or wait for the bot to wake it on demand.",
         ));
     };
-    Ok(ws.on_upgrade(move |socket| handle_screen_stream(socket, state, bot_id, handle)))
+    let ws_id = auth.workspace_id.clone();
+    Ok(ws.on_upgrade(move |socket| handle_screen_stream(socket, state, ws_id, bot_id, handle)))
 }
 
 async fn handle_screen_stream(
     socket: WebSocket,
     state: Arc<AppState>,
+    workspace_id: String,
     bot_id: String,
     handle: SandboxHandle,
 ) {
+    let started = Instant::now();
     let shutdown = state.shutdown.clone();
     if shutdown.is_cancelled() {
         return;
@@ -221,8 +224,17 @@ async fn handle_screen_stream(
     };
     let mut stop_rx = state.sandboxes.subscribe_stop(&bot_id);
 
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        provider = %handle.provider.as_str(),
+        "desktop screen WebSocket stream connected"
+    );
+
     let (mut sender, mut receiver) = socket.split();
     let mut last_frame: Vec<u8> = Vec::new();
+    let mut frames_sent: u64 = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(350));
 
     loop {
@@ -244,6 +256,7 @@ async fn handle_screen_stream(
                     if sender.send(Message::Binary(png.into())).await.is_err() {
                         break;
                     }
+                    frames_sent += 1;
                 }
             }
             incoming = receiver.next() => {
@@ -255,6 +268,7 @@ async fn handle_screen_stream(
                             if sender.send(Message::Binary(png.into())).await.is_err() {
                                 break;
                             }
+                            frames_sent += 1;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -264,6 +278,15 @@ async fn handle_screen_stream(
             }
         }
     }
+
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        frames_sent,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "desktop screen WebSocket stream closed"
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,19 +338,41 @@ async fn handle_terminal_ws(
     cols: u16,
     rows: u16,
 ) {
+    let started = Instant::now();
     let shutdown = state.shutdown.clone();
     if shutdown.is_cancelled() {
         return;
     }
-    let Ok(mut pty) = state
+    let mut pty = match state
         .sandboxes
         .open_pty(&workspace_id, &bot_id, cols, rows)
         .await
-    else {
-        return;
+    {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(
+                target: "kbots_server::computer",
+                workspace_id = %workspace_id,
+                bot_id = %bot_id,
+                cols,
+                rows,
+                error = %e,
+                "failed to open PTY terminal session"
+            );
+            return;
+        }
     };
     let mut stop_rx_in = state.sandboxes.subscribe_stop(&bot_id);
     let mut stop_rx_out = state.sandboxes.subscribe_stop(&bot_id);
+
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        cols,
+        rows,
+        "interactive PTY terminal WebSocket connected"
+    );
 
     let (mut ws_tx, mut ws_rx) = socket.split();
 
@@ -419,6 +464,13 @@ async fn handle_terminal_ws(
     {
         out_task.abort();
     }
+    tracing::info!(
+        target: "kbots_server::computer",
+        workspace_id = %workspace_id,
+        bot_id = %bot_id,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "interactive PTY terminal WebSocket closed"
+    );
 }
 
 // ---------- File Explorer ----------

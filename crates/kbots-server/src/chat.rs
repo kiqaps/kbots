@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kbots_core::{
     AgentHarness, AgentStreamEvent, AgentTurnRequest, ConversationHistoryItem, CoreError,
@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use utoipa::ToSchema;
 
 const MAX_REPLAY_EVENTS: usize = 2048;
@@ -267,6 +268,12 @@ impl TurnCoordinator {
     pub async fn cancel_thread_turn(&self, thread_id: &str) -> bool {
         let guard = self.active_threads.lock().await;
         if let Some(active) = guard.get(thread_id) {
+            tracing::info!(
+                target: "kbots_server::chat",
+                thread_id,
+                bot_id = %active.bot_id,
+                "cancelling active thread turn"
+            );
             active.cancel.cancel();
             true
         } else {
@@ -377,20 +384,44 @@ impl TurnCoordinator {
         let prompt = user_content.to_string();
         let asst_id = assistant_msg.id.clone();
 
-        let join = tokio::spawn(async move {
-            coord
-                .execute_turn_task(
-                    ws_id,
-                    thread_clone,
-                    bot_clone,
-                    asst_id,
-                    prompt,
-                    timeout,
-                    stream_hub,
-                    cancel,
-                )
-                .await
-        });
+        tracing::info!(
+            target: "kbots_server::chat",
+            workspace_id,
+            bot_id = %bot.id,
+            thread_id = %thread.id,
+            message_id = %assistant_msg.id,
+            harness_type = %bot.harness_type,
+            prompt_len = user_content.len(),
+            timeout_secs = timeout.as_secs(),
+            "chat turn queued"
+        );
+
+        let turn_span = tracing::info_span!(
+            target: "kbots_server::chat",
+            "bot_turn",
+            workspace_id = %ws_id,
+            bot_id = %bot_clone.id,
+            thread_id = %thread_clone.id,
+            message_id = %asst_id,
+        );
+
+        let join = tokio::spawn(
+            async move {
+                coord
+                    .execute_turn_task(
+                        ws_id,
+                        thread_clone,
+                        bot_clone,
+                        asst_id,
+                        prompt,
+                        timeout,
+                        stream_hub,
+                        cancel,
+                    )
+                    .await
+            }
+            .instrument(turn_span),
+        );
 
         Ok((user_msg, assistant_msg, join))
     }
@@ -408,10 +439,16 @@ impl TurnCoordinator {
         cancel: CancellationToken,
     ) -> Result<MessageRow> {
         let bot_lock = self.bot_queue_lock(&bot.id).await;
+        let queued_at = Instant::now();
 
         // Wait for per-bot Computer execution queue, aborting cleanly if cancelled while queued
         let _bot_guard = tokio::select! {
             _ = cancel.cancelled() => {
+                tracing::info!(
+                    target: "kbots_server::chat",
+                    queue_wait_ms = queued_at.elapsed().as_millis() as u64,
+                    "chat turn cancelled while waiting in bot queue"
+                );
                 let _ = repos::update_message_state(
                     &self.db,
                     &workspace_id,
@@ -432,6 +469,13 @@ impl TurnCoordinator {
             }
             guard = bot_lock.lock_owned() => guard,
         };
+
+        let queue_wait_ms = queued_at.elapsed().as_millis() as u64;
+        tracing::debug!(
+            target: "kbots_server::chat",
+            queue_wait_ms,
+            "acquired per-bot execution lock"
+        );
 
         {
             let mut exec_map = self.bot_active_execution.lock().await;
@@ -477,6 +521,7 @@ impl TurnCoordinator {
         stream_hub: &Arc<ThreadStreamHub>,
         cancel: &CancellationToken,
     ) -> Result<MessageRow> {
+        let turn_started = Instant::now();
         // Prepare optional sandbox lease + MCP servers via TurnContextHook
         let turn_ctx = match &self.turn_hook {
             Some(hook) => match hook
@@ -486,6 +531,11 @@ impl TurnCoordinator {
                 Ok(ctx) => ctx,
                 Err(e) => {
                     let msg = format!("failed to prepare MCP context: {e}");
+                    tracing::error!(
+                        target: "kbots_server::chat",
+                        error = %msg,
+                        "failed to prepare turn MCP/sandbox context"
+                    );
                     let _ = repos::update_message_state(
                         &self.db,
                         workspace_id,
@@ -532,6 +582,12 @@ impl TurnCoordinator {
             Ok(pair) => pair,
             Err(e) => {
                 let msg = format!("harness resolution failed: {e}");
+                tracing::error!(
+                    target: "kbots_server::chat",
+                    harness_type = %bot.harness_type,
+                    error = %msg,
+                    "harness resolution failed"
+                );
                 let _ = repos::update_message_state(
                     &self.db,
                     workspace_id,
@@ -591,6 +647,17 @@ impl TurnCoordinator {
             None => bot.system_prompt.clone(),
         };
 
+        let mcp_names: Vec<&str> = mcp_servers.iter().map(|s| s.name()).collect();
+        tracing::info!(
+            target: "kbots_server::chat",
+            driver_key = %driver_key,
+            model = ?bot.harness_model,
+            resuming_session = existing_session.is_some(),
+            mcp_server_count = mcp_servers.len(),
+            mcp_servers = ?mcp_names,
+            "starting agent harness turn"
+        );
+
         let req = AgentTurnRequest {
             workspace_id: workspace_id.to_string(),
             bot_id: bot.id.clone(),
@@ -616,93 +683,133 @@ impl TurnCoordinator {
         let th_owned = thread.id.clone();
         let msg_owned = assistant_msg_id.to_string();
 
-        let consumer = tokio::spawn(async move {
-            let mut accumulated_text = String::new();
-            let mut tool_events: Vec<serde_json::Value> = Vec::new();
-            let mut session_ref: Option<(String, String)> = None;
+        let consumer_span = tracing::Span::current();
+        let consumer = tokio::spawn(
+            async move {
+                let mut accumulated_text = String::new();
+                let mut tool_events: Vec<serde_json::Value> = Vec::new();
+                let mut session_ref: Option<(String, String)> = None;
 
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    AgentStreamEvent::TextDelta { text } => {
-                        accumulated_text.push_str(&text);
-                        hub_clone
-                            .publish("text_delta", &th_owned, &msg_owned, json!({ "text": text }))
-                            .await;
-                    }
-                    AgentStreamEvent::ThinkingDelta { text } => {
-                        hub_clone
-                            .publish(
-                                "thinking_delta",
-                                &th_owned,
-                                &msg_owned,
-                                json!({ "text": text }),
-                            )
-                            .await;
-                    }
-                    AgentStreamEvent::ToolCallStart {
-                        id,
-                        server_name,
-                        tool_name,
-                        arguments_json,
-                    } => {
-                        let ev_json = json!({
-                            "id": id,
-                            "server_name": server_name,
-                            "tool_name": tool_name,
-                            "arguments_json": arguments_json,
-                            "status": "running"
-                        });
-                        tool_events.push(ev_json.clone());
-                        hub_clone
-                            .publish("tool_call_start", &th_owned, &msg_owned, ev_json)
-                            .await;
-                    }
-                    AgentStreamEvent::ToolCallResult {
-                        id,
-                        is_error,
-                        output_preview,
-                    } => {
-                        if let Some(entry) = tool_events
-                            .iter_mut()
-                            .rev()
-                            .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(&id))
-                        {
-                            entry["status"] = json!(if is_error { "error" } else { "completed" });
-                            entry["is_error"] = json!(is_error);
-                            entry["output_preview"] = json!(output_preview);
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        AgentStreamEvent::TextDelta { text } => {
+                            accumulated_text.push_str(&text);
+                            hub_clone
+                                .publish(
+                                    "text_delta",
+                                    &th_owned,
+                                    &msg_owned,
+                                    json!({ "text": text }),
+                                )
+                                .await;
                         }
-                        hub_clone
-                            .publish(
-                                "tool_call_result",
+                        AgentStreamEvent::ThinkingDelta { text } => {
+                            hub_clone
+                                .publish(
+                                    "thinking_delta",
+                                    &th_owned,
+                                    &msg_owned,
+                                    json!({ "text": text }),
+                                )
+                                .await;
+                        }
+                        AgentStreamEvent::ToolCallStart {
+                            id,
+                            server_name,
+                            tool_name,
+                            arguments_json,
+                        } => {
+                            tracing::info!(
+                                target: "kbots_server::chat",
+                                tool_call_id = %id,
+                                server_name = %server_name,
+                                tool_name = %tool_name,
+                                "agent tool call started"
+                            );
+                            let ev_json = json!({
+                                "id": id,
+                                "server_name": server_name,
+                                "tool_name": tool_name,
+                                "arguments_json": arguments_json,
+                                "status": "running"
+                            });
+                            tool_events.push(ev_json.clone());
+                            hub_clone
+                                .publish("tool_call_start", &th_owned, &msg_owned, ev_json)
+                                .await;
+                        }
+                        AgentStreamEvent::ToolCallResult {
+                            id,
+                            is_error,
+                            output_preview,
+                        } => {
+                            if is_error {
+                                tracing::warn!(
+                                    target: "kbots_server::chat",
+                                    tool_call_id = %id,
+                                    is_error,
+                                    output_len = output_preview.len(),
+                                    "agent tool call finished with error"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    target: "kbots_server::chat",
+                                    tool_call_id = %id,
+                                    is_error,
+                                    output_len = output_preview.len(),
+                                    "agent tool call completed"
+                                );
+                            }
+                            if let Some(entry) = tool_events
+                                .iter_mut()
+                                .rev()
+                                .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(&id))
+                            {
+                                entry["status"] =
+                                    json!(if is_error { "error" } else { "completed" });
+                                entry["is_error"] = json!(is_error);
+                                entry["output_preview"] = json!(output_preview);
+                            }
+                            hub_clone
+                                .publish(
+                                    "tool_call_result",
+                                    &th_owned,
+                                    &msg_owned,
+                                    json!({
+                                        "id": id,
+                                        "is_error": is_error,
+                                        "output_preview": output_preview
+                                    }),
+                                )
+                                .await;
+                        }
+                        AgentStreamEvent::SessionEstablished {
+                            driver,
+                            harness_session_id,
+                        } => {
+                            tracing::debug!(
+                                target: "kbots_server::chat",
+                                driver = %driver,
+                                harness_session_id = %harness_session_id,
+                                "harness session established"
+                            );
+                            let _ = repos::update_thread_harness_session(
+                                &db_clone,
+                                &ws_owned,
                                 &th_owned,
-                                &msg_owned,
-                                json!({
-                                    "id": id,
-                                    "is_error": is_error,
-                                    "output_preview": output_preview
-                                }),
+                                &driver,
+                                &harness_session_id,
                             )
                             .await;
+                            session_ref = Some((driver, harness_session_id));
+                        }
+                        AgentStreamEvent::Completed { .. } | AgentStreamEvent::Failed { .. } => {}
                     }
-                    AgentStreamEvent::SessionEstablished {
-                        driver,
-                        harness_session_id,
-                    } => {
-                        let _ = repos::update_thread_harness_session(
-                            &db_clone,
-                            &ws_owned,
-                            &th_owned,
-                            &driver,
-                            &harness_session_id,
-                        )
-                        .await;
-                        session_ref = Some((driver, harness_session_id));
-                    }
-                    AgentStreamEvent::Completed { .. } | AgentStreamEvent::Failed { .. } => {}
                 }
+                (accumulated_text, tool_events, session_ref)
             }
-            (accumulated_text, tool_events, session_ref)
-        });
+            .instrument(consumer_span),
+        );
 
         let harness_res =
             tokio::time::timeout(timeout, harness.run_turn(req, ev_tx, child_cancel.clone())).await;
@@ -713,6 +820,7 @@ impl TurnCoordinator {
         let tool_events_str =
             serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".to_string());
 
+        let duration_ms = turn_started.elapsed().as_millis() as u64;
         match harness_res {
             Ok(Ok(turn_out)) => {
                 if let Some(sess) = turn_out.session {
@@ -730,6 +838,15 @@ impl TurnCoordinator {
                 } else {
                     accumulated_text
                 };
+                tracing::info!(
+                    target: "kbots_server::chat",
+                    driver_key = %driver_key,
+                    status = "completed",
+                    duration_ms,
+                    response_len = final_text.len(),
+                    tool_calls = tool_events.len(),
+                    "agent turn completed"
+                );
                 let _ = repos::update_message_state(
                     &self.db,
                     workspace_id,
@@ -754,6 +871,14 @@ impl TurnCoordinator {
                     .await;
             }
             Ok(Err(CoreError::Cancelled(_))) => {
+                tracing::info!(
+                    target: "kbots_server::chat",
+                    driver_key = %driver_key,
+                    status = "cancelled",
+                    duration_ms,
+                    tool_calls = tool_events.len(),
+                    "agent turn cancelled"
+                );
                 let _ = repos::update_message_state(
                     &self.db,
                     workspace_id,
@@ -778,6 +903,15 @@ impl TurnCoordinator {
             }
             Ok(Err(e)) => {
                 let err_msg = e.to_string();
+                tracing::error!(
+                    target: "kbots_server::chat",
+                    driver_key = %driver_key,
+                    status = "failed",
+                    duration_ms,
+                    tool_calls = tool_events.len(),
+                    error = %err_msg,
+                    "agent turn failed"
+                );
                 let _ = repos::update_message_state(
                     &self.db,
                     workspace_id,
@@ -800,6 +934,15 @@ impl TurnCoordinator {
             Err(_) => {
                 child_cancel.cancel();
                 let err_msg = format!("turn timed out after {}s", timeout.as_secs());
+                tracing::warn!(
+                    target: "kbots_server::chat",
+                    driver_key = %driver_key,
+                    status = "timed_out",
+                    duration_ms,
+                    timeout_secs = timeout.as_secs(),
+                    tool_calls = tool_events.len(),
+                    "agent turn timed out"
+                );
                 let _ = repos::update_message_state(
                     &self.db,
                     workspace_id,

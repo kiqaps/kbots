@@ -5,6 +5,7 @@ pub mod computer;
 pub mod cua_mcp;
 pub mod error;
 pub mod integrations;
+pub mod observability;
 pub mod routines;
 
 use std::collections::BTreeMap;
@@ -19,8 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kbots_core::{
-    ACP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpServerConfig, Result as CoreResult, SandboxKind,
-    SecretCipher,
+    ACP_PROTOCOL_VERSION, LogHub, MCP_PROTOCOL_VERSION, McpServerConfig, Result as CoreResult,
+    SandboxKind, SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
@@ -35,7 +36,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::chat::{PreparedTurnContext, RegistryHarnessResolver, TurnContextHook, TurnCoordinator};
@@ -49,6 +49,7 @@ pub struct ServerConfig {
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
     pub sandbox_idle_timeout_secs: u64,
+    pub log_hub: Option<LogHub>,
 }
 
 #[derive(RustEmbed)]
@@ -66,6 +67,7 @@ impl Default for ServerConfig {
             emulator_mode: false,
             web_dir: None,
             sandbox_idle_timeout_secs: DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS,
+            log_hub: None,
         }
     }
 }
@@ -276,6 +278,7 @@ pub struct AppState {
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
+    pub log_hub: LogHub,
 }
 
 impl AppState {
@@ -380,7 +383,13 @@ impl AppState {
             dev_no_auth,
             emulator_mode,
             web_dir,
+            log_hub: LogHub::new_unattached(),
         }
+    }
+
+    pub fn with_log_hub(mut self, log_hub: LogHub) -> Self {
+        self.log_hub = log_hub;
+        self
     }
 
     pub async fn set_internal_base_url(&self, base_url: String) {
@@ -445,6 +454,10 @@ pub struct HealthResponse {
         api::probe_system_harness,
         api::system_sandboxes,
         api::pull_system_sandbox_image,
+        observability::get_system_logs,
+        observability::stream_system_logs,
+        observability::get_system_logs_config,
+        observability::update_system_logs_filter,
         computer::get_sandbox,
         computer::start_sandbox,
         computer::stop_sandbox,
@@ -531,6 +544,12 @@ pub struct HealthResponse {
         kbots_sandbox::SandboxSystemProbe,
         kbots_sandbox::SandboxStatusSummary,
         kbots_core::IntegrationKind,
+        kbots_core::LogEntry,
+        kbots_core::LogSpanSummary,
+        kbots_core::LogStats,
+        kbots_core::LogLevelCounts,
+        observability::SystemLogsResponse,
+        observability::UpdateLogFilterRequest,
     ))
 )]
 pub struct ApiDoc;
@@ -704,6 +723,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/system/sandboxes/pull",
             post(api::pull_system_sandbox_image),
         )
+        // System Observability & Live Logs (owner-only)
+        .route("/api/system/logs", get(observability::get_system_logs))
+        .route(
+            "/api/system/logs/stream",
+            get(observability::stream_system_logs),
+        )
+        .route(
+            "/api/system/logs/config",
+            get(observability::get_system_logs_config),
+        )
+        .route(
+            "/api/system/logs/filter",
+            put(observability::update_system_logs_filter),
+        )
         // Bot Computer Proxy APIs
         .route("/api/bots/{id}/sandbox", get(computer::get_sandbox))
         .route(
@@ -807,7 +840,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback(spa_fallback)
         .with_state(state)
         .merge(internal_mcp_router)
-        .layer(TraceLayer::new_for_http())
+        .layer(axum::middleware::from_fn(
+            observability::request_observability_middleware,
+        ))
         .layer(cors)
 }
 
@@ -857,14 +892,18 @@ where
     let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(&cfg.db_path)).await?;
     reconcile_on_startup(&db).await?;
 
-    let state = Arc::new(AppState::new_with_idle_timeout(
+    let mut app_state = AppState::new_with_idle_timeout(
         db,
         cipher,
         cfg.dev_no_auth,
         cfg.emulator_mode,
         cfg.web_dir,
         Duration::from_secs(cfg.sandbox_idle_timeout_secs),
-    ));
+    );
+    if let Some(hub) = cfg.log_hub {
+        app_state = app_state.with_log_hub(hub);
+    }
+    let state = Arc::new(app_state);
     let sweeper = state.sandboxes.spawn_idle_sweeper();
     let mut scheduler_task = state.scheduler.spawn_daemon();
     let emu_cluster = if cfg.emulator_mode {

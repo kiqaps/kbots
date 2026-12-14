@@ -57,6 +57,29 @@ On startup, `kbots` checks GitHub Releases (`kiqaps/kbots`) for a newer version.
   - `KBOTS_UPDATE_API_BASE` — override GitHub API base URL (default: `https://api.github.com`).
   - `KBOTS_GITHUB_TOKEN` (or `GITHUB_TOKEN`) — optional Bearer token for higher GitHub API rate limits.
 
+### Logging & Observability
+
+`kbots` includes a built-in, structured observability pipeline for the single binary:
+
+- **Console & Rotating JSONL Persistence**: `kbots serve` streams human-readable (`compact`/`pretty`) or `json` logs to stderr and persists structured JSONL records to `<data_dir>/logs/kbots.jsonl` with automatic daily/size rotation, archive pruning, secret redaction (`password`, `token`, `secret`, `authorization`, `cookie`, `Bearer`, `kb_`, `kbmcp_`, `cua_`), and panic hook capture.
+- **Request & Subsystem Correlation**: Every HTTP request is assigned or echoes an `x-request-id` header and propagates structured tracing spans (`request_id`, `workspace_id`, `bot_id`, `thread_id`, `routine_id`, `run_id`) across HTTP, Auth, Chat turns, ACP subprocesses (including child `stderr`), Sandboxes, Routines, Internal/Integration MCP tools, Webhooks, and SQLite.
+- **CLI Log Inspection (`kbots logs`)**:
+  ```bash
+  # Tail persisted JSONL logs with filtering (even offline or after a crash)
+  kbots logs --level warn --lines 100
+  kbots logs --target kbots_harness --bot-id <bot_id> --follow
+  kbots logs --request-id <req_id> --json
+  ```
+- **Live Web UI & Runtime Filter Reload**: Workspace owners can view real-time SSE logs, inspect structured spans/fields, export JSONL snapshots, and reload the active `EnvFilter` live without restarting from **System Settings -> System Logs & Observability** (or via `GET /api/system/logs`, `GET /api/system/logs/stream`, `GET /api/system/logs/config`, `PUT /api/system/logs/filter`).
+- **Logging flags & env vars**:
+  - `--log-level` / `KBOTS_LOG_LEVEL` — coarse level (`trace`, `debug`, `info`, `warn`, `error`).
+  - `--log-filter` / `KBOTS_LOG` (or `RUST_LOG`) — full `EnvFilter` directive.
+  - `--log-format` / `KBOTS_LOG_FORMAT` — `compact` (default), `pretty`, or `json`.
+  - `--log-dir` / `KBOTS_LOG_DIR` — override JSONL log directory (defaults to `<data_dir>/logs` for `serve`).
+  - `--no-log-file` / `KBOTS_NO_LOG_FILE=1` — disable persistent file sink.
+  - `--log-max-bytes` / `KBOTS_LOG_MAX_BYTES` — max active file size before rotation (default `10485760` / 10 MiB).
+  - `--log-max-files` / `KBOTS_LOG_MAX_FILES` — max rotated archive files kept (default `10`).
+
 ### 2. Zero-Dependency Emulator Dev Loop
 
 Starts the server on loopback with `--dev-no-auth` plus embedded local ACP, Cua Sandbox, Slack, and GitHub emulators:

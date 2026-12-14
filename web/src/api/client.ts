@@ -26,6 +26,9 @@ export type IntegrationResponse = components["schemas"]["IntegrationResponse"];
 export type IntegrationTestResult = components["schemas"]["IntegrationTestResult"];
 export type RoutineEventSubscriptionRow = components["schemas"]["RoutineEventSubscriptionRow"];
 export type EmulatorEndpointsResponse = components["schemas"]["EmulatorEndpointsResponse"];
+export type LogEntry = components["schemas"]["LogEntry"];
+export type LogStats = components["schemas"]["LogStats"];
+export type SystemLogsResponse = components["schemas"]["SystemLogsResponse"];
 
 export function buildWsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";

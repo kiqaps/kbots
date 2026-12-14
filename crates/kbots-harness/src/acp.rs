@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kbots_core::{
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::presets::{
     AcpPresetDescriptor, check_min_version, parse_semver_triple, resolve_acp_config,
@@ -622,6 +623,7 @@ impl AgentHarness for AcpHarness {
         cancel: CancellationToken,
     ) -> Result<AgentTurnResult> {
         // Resolve effective command/args/env (supporting presets and per-bot overrides)
+        let started = Instant::now();
         let resolved = resolve_acp_config(&self.cfg, &req.harness_config);
 
         let scratch_dir = prepare_bot_scratch_dir(&self.cfg.scratch_root, &req.bot_id)?;
@@ -632,6 +634,19 @@ impl AgentHarness for AcpHarness {
             &resolved.extra_env,
             &req.security_policy,
         )?;
+        let child_pid = child.id();
+
+        tracing::info!(
+            target: "kbots_harness::acp",
+            driver_key = %req.driver_key,
+            bot_id = %req.bot_id,
+            thread_id = %req.thread_id,
+            command = %resolved.command,
+            args = ?resolved.args,
+            pid = ?child_pid,
+            scratch_dir = %scratch_dir.display(),
+            "spawned ACP agent subprocess"
+        );
 
         let stdin = child
             .stdin
@@ -641,6 +656,28 @@ impl AgentHarness for AcpHarness {
             .stdout
             .take()
             .ok_or_else(|| CoreError::Harness("missing child stdout".to_string()))?;
+        if let Some(stderr) = child.stderr.take() {
+            let stderr_span = tracing::Span::current();
+            let cmd_name = resolved.command.clone();
+            tokio::spawn(
+                async move {
+                    let mut err_lines = BufReader::new(stderr).lines();
+                    while let Ok(Some(line)) = err_lines.next_line().await {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            tracing::debug!(
+                                target: "kbots_harness::acp::stderr",
+                                command = %cmd_name,
+                                pid = ?child_pid,
+                                line = %trimmed,
+                                "ACP subprocess stderr"
+                            );
+                        }
+                    }
+                }
+                .instrument(stderr_span),
+            );
+        }
         let mut writer = BufWriter::new(stdin);
         let mut lines = BufReader::new(stdout).lines();
 
@@ -674,6 +711,13 @@ impl AgentHarness for AcpHarness {
         {
             Ok(v) => v,
             Err(e) => {
+                tracing::error!(
+                    target: "kbots_harness::acp",
+                    command = %resolved.command,
+                    pid = ?child_pid,
+                    error = %e,
+                    "ACP initialize handshake failed"
+                );
                 terminate_process_group(&mut child).await;
                 return Err(e);
             }
@@ -687,6 +731,20 @@ impl AgentHarness for AcpHarness {
             .pointer("/agentCapabilities/mcpCapabilities/http")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let agent_name = init_result
+            .pointer("/agentInfo/name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+
+        tracing::debug!(
+            target: "kbots_harness::acp",
+            agent_name,
+            pid = ?child_pid,
+            supports_load,
+            supports_http_mcp,
+            init_ms = started.elapsed().as_millis() as u64,
+            "ACP initialize handshake succeeded"
+        );
 
         let has_http_mcp = req
             .mcp_servers

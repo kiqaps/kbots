@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
@@ -186,6 +186,11 @@ pub async fn handle_internal_mcp(
     let claims = match verify_internal_mcp_token(&state.cipher, raw_token) {
         Ok(c) => c,
         Err(e) => {
+            tracing::warn!(
+                target: "kbots_routines::internal_mcp",
+                error = %e,
+                "rejected internal MCP request with invalid token"
+            );
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -278,39 +283,87 @@ pub async fn handle_internal_mcp(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let started = Instant::now();
             match dispatch_internal_tool(&state, &claims, tool, &args).await {
-                Ok(ToolOutcome::Text(text)) => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": text }]
-                    }
-                }))
-                .into_response(),
-                Ok(ToolOutcome::SoftError(text)) => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "isError": true,
-                        "content": [{ "type": "text", "text": text }]
-                    }
-                }))
-                .into_response(),
-                Err(CoreError::Forbidden(msg)) => (
-                    StatusCode::FORBIDDEN,
+                Ok(ToolOutcome::Text(text)) => {
+                    tracing::info!(
+                        target: "kbots_routines::internal_mcp",
+                        workspace_id = %claims.workspace_id,
+                        bot_id = %claims.bot_id,
+                        thread_id = %claims.thread_id,
+                        tool_name = %tool,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "internal MCP tool call succeeded"
+                    );
                     Json(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32003, "message": msg }
-                    })),
-                )
-                    .into_response(),
-                Err(e) => Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": e.to_string() }
-                }))
-                .into_response(),
+                        "result": {
+                            "content": [{ "type": "text", "text": text }]
+                        }
+                    }))
+                    .into_response()
+                }
+                Ok(ToolOutcome::SoftError(text)) => {
+                    tracing::warn!(
+                        target: "kbots_routines::internal_mcp",
+                        workspace_id = %claims.workspace_id,
+                        bot_id = %claims.bot_id,
+                        thread_id = %claims.thread_id,
+                        tool_name = %tool,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        error = %text,
+                        "internal MCP tool call returned soft error"
+                    );
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": text }]
+                        }
+                    }))
+                    .into_response()
+                }
+                Err(CoreError::Forbidden(msg)) => {
+                    tracing::warn!(
+                        target: "kbots_routines::internal_mcp",
+                        workspace_id = %claims.workspace_id,
+                        bot_id = %claims.bot_id,
+                        thread_id = %claims.thread_id,
+                        tool_name = %tool,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        error = %msg,
+                        "internal MCP tool call forbidden"
+                    );
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32003, "message": msg }
+                        })),
+                    )
+                        .into_response()
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "kbots_routines::internal_mcp",
+                        workspace_id = %claims.workspace_id,
+                        bot_id = %claims.bot_id,
+                        thread_id = %claims.thread_id,
+                        tool_name = %tool,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        error = %e,
+                        "internal MCP tool call failed"
+                    );
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": e.to_string() }
+                    }))
+                    .into_response()
+                }
             }
         }
         _ => Json(json!({

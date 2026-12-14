@@ -70,6 +70,21 @@ impl From<CoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status.is_server_error() {
+            tracing::error!(
+                target: "kbots_server::error",
+                status = self.status.as_u16(),
+                error = %self.message,
+                "internal API error response"
+            );
+        } else if self.status.is_client_error() {
+            tracing::debug!(
+                target: "kbots_server::error",
+                status = self.status.as_u16(),
+                error = %self.message,
+                "client API error response"
+            );
+        }
         (
             self.status,
             Json(ErrorBody {

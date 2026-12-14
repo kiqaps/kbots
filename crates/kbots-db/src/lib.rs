@@ -3,7 +3,7 @@ pub mod repos;
 
 use std::path::Path;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Pool, Sqlite};
@@ -37,6 +37,7 @@ impl DbConfig {
 }
 
 pub async fn connect_and_migrate(cfg: &DbConfig) -> Result<DbPool, sqlx::Error> {
+    let started = Instant::now();
     if let Some(path_str) = cfg.url.strip_prefix("sqlite://")
         && path_str != ":memory:"
     {
@@ -49,6 +50,11 @@ pub async fn connect_and_migrate(cfg: &DbConfig) -> Result<DbPool, sqlx::Error> 
     }
 
     let is_memory = cfg.url.contains(":memory:");
+    let effective_max_conns = if is_memory {
+        1
+    } else {
+        cfg.max_connections.max(1)
+    };
     let mut opts = SqliteConnectOptions::from_str(&cfg.url)?
         .create_if_missing(true)
         .foreign_keys(true)
@@ -59,16 +65,30 @@ pub async fn connect_and_migrate(cfg: &DbConfig) -> Result<DbPool, sqlx::Error> 
         opts = opts.journal_mode(SqliteJournalMode::Wal);
     }
 
+    tracing::debug!(
+        target: "kbots_db",
+        url = %cfg.url,
+        in_memory = is_memory,
+        wal = !is_memory,
+        max_connections = effective_max_conns,
+        "connecting to SQLite database"
+    );
+
     let pool = SqlitePoolOptions::new()
-        .max_connections(if is_memory {
-            1
-        } else {
-            cfg.max_connections.max(1)
-        })
+        .max_connections(effective_max_conns)
         .connect_with(opts)
         .await?;
 
     MIGRATOR.run(&pool).await?;
+    tracing::info!(
+        target: "kbots_db",
+        url = %cfg.url,
+        in_memory = is_memory,
+        wal = !is_memory,
+        max_connections = effective_max_conns,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "SQLite database connected and migrations verified"
+    );
     Ok(pool)
 }
 
