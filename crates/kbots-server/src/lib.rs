@@ -27,6 +27,7 @@ use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
 use kbots_harness::OAuthManager;
 use kbots_integrations::IntegrationRegistry;
+use kbots_memory::BotWorkspaceManager;
 use kbots_routines::{
     InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token_for_turn,
 };
@@ -117,6 +118,7 @@ struct SandboxTurnHook {
     db: DbPool,
     sandboxes: Arc<SandboxManager>,
     integrations: Arc<IntegrationRegistry>,
+    workspaces: Arc<BotWorkspaceManager>,
     cipher: SecretCipher,
     internal_base_url: Arc<RwLock<Option<String>>>,
 }
@@ -253,6 +255,22 @@ impl TurnContextHook for SandboxTurnHook {
             }
         }
 
+        // 4. Auto-inject OptMem `## Memory` wake view (graceful on pending compressions)
+        let workspaces = self.workspaces.clone();
+        let ws_owned = workspace_id.to_string();
+        let bot_owned = bot.id.clone();
+        let memory_section = tokio::task::spawn_blocking(move || {
+            let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
+            store.render_wake_system_prompt()
+        })
+        .await
+        .map_err(|e| kbots_core::CoreError::Internal(format!("memory wake task failed: {e}")))??;
+
+        let system_context_note = match system_context_note {
+            Some(note) => Some(format!("{memory_section}\n\n{note}")),
+            None => Some(memory_section),
+        };
+
         Ok(PreparedTurnContext {
             mcp_servers: servers,
             lease: lease_guard,
@@ -268,6 +286,7 @@ pub struct AppState {
     pub cipher: SecretCipher,
     pub sandboxes: Arc<SandboxManager>,
     pub integrations: Arc<IntegrationRegistry>,
+    pub workspaces: Arc<BotWorkspaceManager>,
     pub turns: Arc<TurnCoordinator>,
     pub scheduler: Arc<RoutineScheduler>,
     pub internal_mcp: Arc<InternalMcpState>,
@@ -302,6 +321,26 @@ impl AppState {
         )
     }
 
+    pub fn new_with_data_dir(
+        db: DbPool,
+        cipher: SecretCipher,
+        dev_no_auth: bool,
+        emulator_mode: bool,
+        web_dir: Option<PathBuf>,
+        data_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self::new_with_oauth_and_data_dir(
+            db,
+            cipher,
+            dev_no_auth,
+            emulator_mode,
+            web_dir,
+            Duration::from_secs(DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS),
+            Arc::new(OAuthManager::new()),
+            Some(data_dir.into()),
+        )
+    }
+
     pub fn new_with_idle_timeout(
         db: DbPool,
         cipher: SecretCipher,
@@ -330,6 +369,29 @@ impl AppState {
         sandbox_idle_ttl: Duration,
         oauth: Arc<OAuthManager>,
     ) -> Self {
+        Self::new_with_oauth_and_data_dir(
+            db,
+            cipher,
+            dev_no_auth,
+            emulator_mode,
+            web_dir,
+            sandbox_idle_ttl,
+            oauth,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_oauth_and_data_dir(
+        db: DbPool,
+        cipher: SecretCipher,
+        dev_no_auth: bool,
+        emulator_mode: bool,
+        web_dir: Option<PathBuf>,
+        sandbox_idle_ttl: Duration,
+        oauth: Arc<OAuthManager>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
         let default_sb_kind = if emulator_mode {
             SandboxKind::EmulatorCua
         } else {
@@ -347,6 +409,11 @@ impl AppState {
         }
         let sandboxes = Arc::new(sb_mgr);
         let integrations = Arc::new(IntegrationRegistry::new());
+        let workspaces = Arc::new(match data_dir {
+            Some(dir) => BotWorkspaceManager::new(dir),
+            None => BotWorkspaceManager::new_temp()
+                .expect("failed to initialize temporary bot workspace directory"),
+        });
         let internal_base_url = Arc::new(RwLock::new(None));
         let emulator_cluster_info = Arc::new(RwLock::new(None));
         let cipher_arc = Arc::new(cipher.clone());
@@ -361,6 +428,7 @@ impl AppState {
             db: db.clone(),
             sandboxes: sandboxes.clone(),
             integrations: integrations.clone(),
+            workspaces: workspaces.clone(),
             cipher: cipher.clone(),
             internal_base_url: internal_base_url.clone(),
         });
@@ -379,6 +447,7 @@ impl AppState {
                 cipher.clone(),
                 sandboxes.clone(),
                 scheduler.clone(),
+                workspaces.clone(),
                 Arc::new(move |notif| turns_for_notif.broadcast_notification(notif)),
             )
             .with_computer_unavailable_notifier(Arc::new(
@@ -402,6 +471,7 @@ impl AppState {
             cipher,
             sandboxes,
             integrations,
+            workspaces,
             turns,
             scheduler,
             internal_mcp,
@@ -475,9 +545,12 @@ pub struct HealthResponse {
         api::send_thread_message,
         api::stream_thread,
         api::cancel_thread_turn,
-        api::list_bot_memories,
-        api::upsert_bot_memory,
-        api::delete_bot_memory,
+        api::get_bot_memory,
+        api::recall_bot_memory,
+        api::zoom_bot_memory,
+        api::create_bot_memory_note,
+        api::forget_bot_memory_summary,
+        api::update_bot_memory_config,
         api::list_notifications,
         api::mark_notification_read,
         api::workspace_events,
@@ -549,14 +622,23 @@ pub struct HealthResponse {
         api::UpdateThreadRequest,
         api::SendMessageRequest,
         api::SendMessageResponse,
-        api::UpsertMemoryRequest,
+        api::CreateMemoryNoteRequest,
         chat::SequencedSseEvent,
         kbots_db::WorkspaceRow,
         kbots_db::PublicUser,
         kbots_db::ApiTokenRow,
         kbots_db::ThreadRow,
         kbots_db::MessageRow,
-        kbots_db::BotMemoryRow,
+        kbots_memory::WakeView,
+        kbots_memory::WakeItem,
+        kbots_memory::MemoryEntry,
+        kbots_memory::PendingCompression,
+        kbots_memory::OptMemConfig,
+        kbots_memory::OptMemConfigUpdate,
+        kbots_memory::NoteResult,
+        kbots_memory::RecallResult,
+        kbots_memory::ZoomResult,
+        kbots_memory::ForgetResult,
         kbots_db::NotificationRow,
         kbots_db::RoutineRunRow,
         routines::RoutineResponse,
@@ -749,11 +831,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/threads/{id}/stream", get(api::stream_thread))
         .route("/api/threads/{id}/cancel", post(api::cancel_thread_turn))
-        // Bot Memories (REST + FTS5)
-        .route("/api/bots/{id}/memories", get(api::list_bot_memories))
+        // Bot OptMem Memory (host-only per-bot workspace)
+        .route("/api/bots/{id}/memory", get(api::get_bot_memory))
+        .route("/api/bots/{id}/memory/recall", get(api::recall_bot_memory))
         .route(
-            "/api/bots/{id}/memories/{key}",
-            put(api::upsert_bot_memory).delete(api::delete_bot_memory),
+            "/api/bots/{id}/memory/zoom/{block_id}",
+            get(api::zoom_bot_memory),
+        )
+        .route(
+            "/api/bots/{id}/memory/notes",
+            post(api::create_bot_memory_note),
+        )
+        .route(
+            "/api/bots/{id}/memory/summaries/{block_id}",
+            delete(api::forget_bot_memory_summary),
+        )
+        .route(
+            "/api/bots/{id}/memory/config",
+            put(api::update_bot_memory_config),
         )
         // Notifications & Workspace SSE
         .route("/api/notifications", get(api::list_notifications))
@@ -959,18 +1054,21 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
     G: std::future::Future<Output = ()> + Send,
 {
-    let cipher = SecretCipher::load_or_create(&cfg.data_dir())
+    let data_dir = cfg.data_dir();
+    let cipher = SecretCipher::load_or_create(&data_dir)
         .map_err(|e| anyhow::anyhow!("master key initialization failed: {e}"))?;
     let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(&cfg.db_path)).await?;
     reconcile_on_startup(&db).await?;
 
-    let mut app_state = AppState::new_with_idle_timeout(
+    let mut app_state = AppState::new_with_oauth_and_data_dir(
         db,
         cipher,
         cfg.dev_no_auth,
         cfg.emulator_mode,
         cfg.web_dir,
         Duration::from_secs(cfg.sandbox_idle_timeout_secs),
+        Arc::new(OAuthManager::new()),
+        Some(data_dir),
     );
     if let Some(hub) = cfg.log_hub {
         app_state = app_state.with_log_hub(hub);

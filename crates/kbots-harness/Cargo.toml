@@ -28,6 +28,7 @@ utoipa.workspace = true
 axum.workspace = true
 kbots-emulators.workspace = true
 kbots-integrations.workspace = true
+kbots-memory.workspace = true
 kbots-routines.workspace = true
 kbots-sandbox.workspace = true
 tempfile.workspace = true

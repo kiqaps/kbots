@@ -441,12 +441,12 @@
         }
       }
     },
-    "/api/bots/{id}/memories": {
+    "/api/bots/{id}/memory": {
       "get": {
         "tags": [
-          "memories"
+          "memory"
         ],
-        "operationId": "list_bot_memories",
+        "operationId": "get_bot_memory",
         "parameters": [
           {
             "name": "id",
@@ -464,37 +464,28 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/BotMemoryRow"
-                  }
+                  "$ref": "#/components/schemas/WakeView"
                 }
               }
             }
+          },
+          "404": {
+            "description": ""
           }
         }
       }
     },
-    "/api/bots/{id}/memories/{key}": {
+    "/api/bots/{id}/memory/config": {
       "put": {
         "tags": [
-          "memories"
+          "memory"
         ],
-        "operationId": "upsert_bot_memory",
+        "operationId": "update_bot_memory_config",
         "parameters": [
           {
             "name": "id",
             "in": "path",
             "description": "Bot ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "in": "path",
-            "description": "Memory key",
             "required": true,
             "schema": {
               "type": "string"
@@ -505,7 +496,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/UpsertMemoryRequest"
+                "$ref": "#/components/schemas/OptMemConfigUpdate"
               }
             }
           },
@@ -517,18 +508,73 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BotMemoryRow"
+                  "$ref": "#/components/schemas/OptMemConfig"
                 }
               }
             }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
           }
         }
-      },
-      "delete": {
+      }
+    },
+    "/api/bots/{id}/memory/notes": {
+      "post": {
         "tags": [
-          "memories"
+          "memory"
         ],
-        "operationId": "delete_bot_memory",
+        "operationId": "create_bot_memory_note",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMemoryNoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/memory/recall": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "operationId": "recall_bot_memory",
         "parameters": [
           {
             "name": "id",
@@ -540,9 +586,9 @@
             }
           },
           {
-            "name": "key",
-            "in": "path",
-            "description": "Memory key",
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive regex query",
             "required": true,
             "schema": {
               "type": "string"
@@ -550,7 +596,109 @@
           }
         ],
         "responses": {
-          "204": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecallResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/memory/summaries/{block_id}": {
+      "delete": {
+        "tags": [
+          "memory"
+        ],
+        "operationId": "forget_bot_memory_summary",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "block_id",
+            "in": "path",
+            "description": "Aligned inclusive block ID (e.g. '0-1' or '0-15')",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgetResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
+    "/api/bots/{id}/memory/zoom/{block_id}": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "operationId": "zoom_bot_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Bot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "block_id",
+            "in": "path",
+            "description": "Aligned inclusive block ID (e.g. '0-1' or '16-31')",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoomResult"
+                }
+              }
+            }
+          },
+          "400": {
             "description": ""
           },
           "404": {
@@ -2779,45 +2927,6 @@
           }
         }
       },
-      "BotMemoryRow": {
-        "type": "object",
-        "required": [
-          "id",
-          "workspace_id",
-          "bot_id",
-          "key",
-          "content",
-          "tags_json",
-          "created_at",
-          "updated_at"
-        ],
-        "properties": {
-          "bot_id": {
-            "type": "string"
-          },
-          "content": {
-            "type": "string"
-          },
-          "created_at": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string"
-          },
-          "key": {
-            "type": "string"
-          },
-          "tags_json": {
-            "type": "string"
-          },
-          "updated_at": {
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        }
-      },
       "BotResponse": {
         "type": "object",
         "required": [
@@ -3041,6 +3150,17 @@
             "$ref": "#/components/schemas/LlmProviderKind"
           },
           "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateMemoryNoteRequest": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
             "type": "string"
           }
         }
@@ -3421,6 +3541,35 @@
           "size": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ForgetResult": {
+        "type": "object",
+        "required": [
+          "forgotten_blocks",
+          "pending_compressions"
+        ],
+        "properties": {
+          "forgotten_blocks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "next_pending": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingCompression"
+              }
+            ]
+          },
+          "pending_compressions": {
+            "type": "integer",
             "minimum": 0
           }
         }
@@ -3883,6 +4032,26 @@
           }
         }
       },
+      "MemoryEntry": {
+        "type": "object",
+        "required": [
+          "id",
+          "date",
+          "text"
+        ],
+        "properties": {
+          "date": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
       "MessageRow": {
         "type": "object",
         "required": [
@@ -3966,6 +4135,32 @@
           }
         }
       },
+      "NoteResult": {
+        "type": "object",
+        "required": [
+          "entry",
+          "pending_compressions"
+        ],
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/MemoryEntry"
+          },
+          "next_pending": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingCompression"
+              }
+            ]
+          },
+          "pending_compressions": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "NotificationRow": {
         "type": "object",
         "required": [
@@ -4022,6 +4217,137 @@
           "chat",
           "responses"
         ]
+      },
+      "OptMemConfig": {
+        "type": "object",
+        "required": [
+          "wake_lines",
+          "entry_chars",
+          "part_chars",
+          "part_lines",
+          "wake_lines_default",
+          "entry_chars_default",
+          "part_chars_default",
+          "part_lines_default",
+          "max_entry_chars",
+          "overrides"
+        ],
+        "properties": {
+          "entry_chars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "entry_chars_default": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_entry_chars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "overrides": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "part_chars": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "part_chars_default": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "part_lines": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "part_lines_default": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wake_lines": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wake_lines_default": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "OptMemConfigUpdate": {
+        "type": "object",
+        "properties": {
+          "entry_chars": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "part_chars": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "part_lines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "wake_lines": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "PendingCompression": {
+        "type": "object",
+        "required": [
+          "block_id",
+          "lo",
+          "hi_inclusive",
+          "size",
+          "remaining_after",
+          "prompt"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string"
+          },
+          "hi_inclusive": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lo": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "remaining_after": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
       },
       "PollDeviceAuthRequest": {
         "type": "object",
@@ -4137,6 +4463,33 @@
           },
           "workspace_id": {
             "type": "string"
+          }
+        }
+      },
+      "RecallResult": {
+        "type": "object",
+        "required": [
+          "query",
+          "matches",
+          "total_hits",
+          "truncated"
+        ],
+        "properties": {
+          "matches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryEntry"
+            }
+          },
+          "query": {
+            "type": "string"
+          },
+          "total_hits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
           }
         }
       },
@@ -5029,20 +5382,115 @@
           }
         }
       },
-      "UpsertMemoryRequest": {
+      "WakeItem": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "date",
+              "text",
+              "kind"
+            ],
+            "properties": {
+              "date": {
+                "type": "string"
+              },
+              "id": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "memory"
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "block_id",
+              "lo",
+              "hi_inclusive",
+              "size",
+              "pending",
+              "kind"
+            ],
+            "properties": {
+              "block_id": {
+                "type": "string"
+              },
+              "hi_inclusive": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "summary"
+                ]
+              },
+              "lo": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "pending": {
+                "type": "boolean"
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "WakeView": {
         "type": "object",
         "required": [
-          "content"
+          "total_memories",
+          "items",
+          "pending_compressions",
+          "config"
         ],
         "properties": {
-          "content": {
-            "type": "string"
+          "config": {
+            "$ref": "#/components/schemas/OptMemConfig"
           },
-          "tags": {
+          "items": {
             "type": "array",
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/WakeItem"
             }
+          },
+          "next_pending": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingCompression"
+              }
+            ]
+          },
+          "pending_compressions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total_memories": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -5070,6 +5518,39 @@
           },
           "updated_at": {
             "type": "string"
+          }
+        }
+      },
+      "ZoomResult": {
+        "type": "object",
+        "required": [
+          "block_id",
+          "lo",
+          "hi_inclusive",
+          "size",
+          "children"
+        ],
+        "properties": {
+          "block_id": {
+            "type": "string"
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WakeItem"
+            }
+          },
+          "hi_inclusive": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lo": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }

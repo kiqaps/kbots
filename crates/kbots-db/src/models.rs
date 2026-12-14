@@ -112,18 +112,6 @@ pub struct MessageRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
-pub struct BotMemoryRow {
-    pub id: String,
-    pub workspace_id: String,
-    pub bot_id: String,
-    pub key: String,
-    pub content: String,
-    pub tags_json: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
 pub struct NotificationRow {
     pub id: String,
     pub workspace_id: String,

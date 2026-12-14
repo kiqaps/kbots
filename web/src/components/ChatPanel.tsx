@@ -272,7 +272,7 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
             }
             void qc.invalidateQueries({ queryKey: ["threads", threadId, "messages"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "routines"] });
-            void qc.invalidateQueries({ queryKey: ["bots", bot.id, "memories"] });
+            void qc.invalidateQueries({ queryKey: ["bots", bot.id, "memory"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
           } else if (type === "error") {
             base.status = "failed";

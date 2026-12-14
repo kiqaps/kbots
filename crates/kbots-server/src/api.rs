@@ -9,7 +9,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::Stream;
 use kbots_core::{HarnessAvailability, ProbeHarnessRequest, SandboxKind, SandboxState};
 use kbots_db::repos::{CreateBotParams, UpdateBotParams};
-use kbots_db::{BotMemoryRow, BotRow, MessageRow, NotificationRow, ThreadRow, repos};
+use kbots_db::{BotRow, MessageRow, NotificationRow, ThreadRow, repos};
+use kbots_memory::{
+    ForgetResult, NoteResult, OptMemConfig, OptMemConfigUpdate, RecallResult, WakeView, ZoomResult,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -207,6 +210,14 @@ pub async fn create_bot(
         },
     )
     .await?;
+
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let bot_id = bot.id.clone();
+    tokio::task::spawn_blocking(move || workspaces.ensure_bot_workspace(&ws_id, &bot_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("workspace init task failed: {e}")))??;
+
     Ok((
         StatusCode::CREATED,
         Json(to_bot_response(&state, bot).await),
@@ -319,6 +330,22 @@ pub async fn delete_bot(
         .destroy_bot_sandbox(&auth.workspace_id, &id)
         .await;
     repos::delete_bot(&state.db, &auth.workspace_id, &id).await?;
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let bot_id = id.clone();
+    let cleanup =
+        tokio::task::spawn_blocking(move || workspaces.delete_bot_workspace(&ws_id, &bot_id))
+            .await
+            .map_err(|e| kbots_core::CoreError::Internal(e.to_string()))
+            .and_then(|r| r);
+    if let Err(e) = cleanup {
+        tracing::warn!(
+            workspace_id = %auth.workspace_id,
+            bot_id = %id,
+            error = %e,
+            "failed to delete host bot workspace directory"
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -591,98 +618,182 @@ pub async fn cancel_thread_turn(
     Ok(Json(serde_json::json!({ "cancelled": cancelled })))
 }
 
-// ---------- Bot Memories (REST + FTS5) ----------
+// ---------- Bot OptMem Memory ----------
 
 #[derive(Debug, Deserialize)]
-pub struct MemorySearchQuery {
+pub struct MemoryRecallQuery {
     pub q: Option<String>,
-    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
-pub struct UpsertMemoryRequest {
-    pub content: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
+pub struct CreateMemoryNoteRequest {
+    pub text: String,
 }
 
 #[utoipa::path(
     get,
-    path = "/api/bots/{id}/memories",
-    tag = "memories",
+    path = "/api/bots/{id}/memory",
+    tag = "memory",
     params(("id" = String, Path, description = "Bot ID")),
-    responses((status = 200, body = [BotMemoryRow]))
+    responses((status = 200, body = WakeView), (status = 404))
 )]
-pub async fn list_bot_memories(
+pub async fn get_bot_memory(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
     Path(bot_id): Path<String>,
-    Query(q): Query<MemorySearchQuery>,
-) -> ApiResult<Json<Vec<BotMemoryRow>>> {
+) -> ApiResult<Json<WakeView>> {
     let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
-    let rows = match q.q.as_deref() {
-        Some(query) if !query.trim().is_empty() => {
-            repos::search_bot_memories_fts(
-                &state.db,
-                &auth.workspace_id,
-                &bot_id,
-                query,
-                q.limit.unwrap_or(50),
-            )
-            .await?
-        }
-        _ => repos::list_bot_memories(&state.db, &auth.workspace_id, &bot_id).await?,
-    };
-    Ok(Json(rows))
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let view = tokio::task::spawn_blocking(move || {
+        let store = workspaces.open_memory(&ws_id, &bot_id)?;
+        store.wake()
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("memory wake task failed: {e}")))??;
+    Ok(Json(view))
 }
 
 #[utoipa::path(
-    put,
-    path = "/api/bots/{id}/memories/{key}",
-    tag = "memories",
+    get,
+    path = "/api/bots/{id}/memory/recall",
+    tag = "memory",
     params(
         ("id" = String, Path, description = "Bot ID"),
-        ("key" = String, Path, description = "Memory key")
+        ("q" = String, Query, description = "Case-insensitive regex query")
     ),
-    request_body = UpsertMemoryRequest,
-    responses((status = 200, body = BotMemoryRow))
+    responses((status = 200, body = RecallResult), (status = 400), (status = 404))
 )]
-pub async fn upsert_bot_memory(
+pub async fn recall_bot_memory(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
-    Path((bot_id, key)): Path<(String, String)>,
-    Json(req): Json<UpsertMemoryRequest>,
-) -> ApiResult<Json<BotMemoryRow>> {
-    let tags_json = serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".to_string());
-    let row = repos::upsert_bot_memory(
-        &state.db,
-        &auth.workspace_id,
-        &bot_id,
-        key.trim(),
-        &req.content,
-        &tags_json,
-    )
-    .await?;
-    Ok(Json(row))
+    Path(bot_id): Path<String>,
+    Query(query): Query<MemoryRecallQuery>,
+) -> ApiResult<Json<RecallResult>> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let pattern = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("query parameter 'q' is required"))?
+        .to_string();
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = workspaces.open_memory(&ws_id, &bot_id)?;
+        store.recall(&pattern)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("memory recall task failed: {e}")))??;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/bots/{id}/memory/zoom/{block_id}",
+    tag = "memory",
+    params(
+        ("id" = String, Path, description = "Bot ID"),
+        ("block_id" = String, Path, description = "Aligned inclusive block ID (e.g. '0-1' or '16-31')")
+    ),
+    responses((status = 200, body = ZoomResult), (status = 400), (status = 404))
+)]
+pub async fn zoom_bot_memory(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path((bot_id, block_id)): Path<(String, String)>,
+) -> ApiResult<Json<ZoomResult>> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = workspaces.open_memory(&ws_id, &bot_id)?;
+        store.zoom(&block_id)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("memory zoom task failed: {e}")))??;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/bots/{id}/memory/notes",
+    tag = "memory",
+    params(("id" = String, Path, description = "Bot ID")),
+    request_body = CreateMemoryNoteRequest,
+    responses((status = 201, body = NoteResult), (status = 400), (status = 404))
+)]
+pub async fn create_bot_memory_note(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(bot_id): Path<String>,
+    Json(req): Json<CreateMemoryNoteRequest>,
+) -> ApiResult<(StatusCode, Json<NoteResult>)> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let text = req.text;
+    let res = tokio::task::spawn_blocking(move || {
+        let store = workspaces.open_memory(&ws_id, &bot_id)?;
+        store.note(&text)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("memory note task failed: {e}")))??;
+    Ok((StatusCode::CREATED, Json(res)))
 }
 
 #[utoipa::path(
     delete,
-    path = "/api/bots/{id}/memories/{key}",
-    tag = "memories",
+    path = "/api/bots/{id}/memory/summaries/{block_id}",
+    tag = "memory",
     params(
         ("id" = String, Path, description = "Bot ID"),
-        ("key" = String, Path, description = "Memory key")
+        ("block_id" = String, Path, description = "Aligned inclusive block ID (e.g. '0-1' or '0-15')")
     ),
-    responses((status = 204), (status = 404))
+    responses((status = 200, body = ForgetResult), (status = 400), (status = 404))
 )]
-pub async fn delete_bot_memory(
+pub async fn forget_bot_memory_summary(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
-    Path((bot_id, key)): Path<(String, String)>,
-) -> ApiResult<StatusCode> {
-    repos::delete_bot_memory(&state.db, &auth.workspace_id, &bot_id, &key).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Path((bot_id, block_id)): Path<(String, String)>,
+) -> ApiResult<Json<ForgetResult>> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = workspaces.open_memory(&ws_id, &bot_id)?;
+        store.forget(&block_id)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("memory forget task failed: {e}")))??;
+    Ok(Json(res))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/bots/{id}/memory/config",
+    tag = "memory",
+    params(("id" = String, Path, description = "Bot ID")),
+    request_body = OptMemConfigUpdate,
+    responses((status = 200, body = OptMemConfig), (status = 400), (status = 404))
+)]
+pub async fn update_bot_memory_config(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(bot_id): Path<String>,
+    Json(req): Json<OptMemConfigUpdate>,
+) -> ApiResult<Json<OptMemConfig>> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &bot_id).await?;
+    let workspaces = state.workspaces.clone();
+    let ws_id = auth.workspace_id.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        let store = workspaces.open_memory(&ws_id, &bot_id)?;
+        store.update_config(&req)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("memory config task failed: {e}")))??;
+    Ok(Json(cfg))
 }
 
 // ---------- Notifications & Workspace SSE ----------

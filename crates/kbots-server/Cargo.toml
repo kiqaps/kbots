@@ -18,6 +18,7 @@ kbots-db.workspace = true
 kbots-emulators.workspace = true
 kbots-harness.workspace = true
 kbots-integrations.workspace = true
+kbots-memory.workspace = true
 kbots-routines.workspace = true
 kbots-sandbox.workspace = true
 mime_guess.workspace = true
