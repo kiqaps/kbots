@@ -1,9 +1,14 @@
+pub mod models;
+pub mod repos;
+
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Pool, Sqlite};
+
+pub use models::*;
 
 pub type DbPool = Pool<Sqlite>;
 
@@ -99,12 +104,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_in_memory_migrations_run() {
+    async fn fts5_memory_triggers_and_tenant_isolation() {
         let pool = connect_and_migrate(&DbConfig::in_memory()).await.unwrap();
-        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _kbots_meta")
-            .fetch_one(&pool)
+        let ws_a = repos::create_workspace(&pool, "Alpha", "alpha")
             .await
             .unwrap();
-        assert_eq!(count.0, 0);
+        let ws_b = repos::create_workspace(&pool, "Beta", "beta")
+            .await
+            .unwrap();
+
+        let bot_a = repos::create_bot(
+            &pool,
+            repos::CreateBotParams {
+                workspace_id: &ws_a.id,
+                name: "Bot A",
+                description: "",
+                system_prompt: "",
+                harness_type: "emulator",
+                harness_model: None,
+                harness_config_json: "{}",
+                sandbox_provider: "emulator_cua",
+                sandbox_config_json: "{}",
+            },
+        )
+        .await
+        .unwrap();
+
+        // Cross-workspace negative check
+        assert!(repos::get_bot(&pool, &ws_b.id, &bot_a.id).await.is_err());
+        assert!(repos::delete_bot(&pool, &ws_b.id, &bot_a.id).await.is_err());
+
+        // FTS5 insert, update, search, delete
+        repos::upsert_bot_memory(
+            &pool,
+            &ws_a.id,
+            &bot_a.id,
+            "deploy_guide",
+            "Use cargo build release for kbots",
+            "[\"ops\"]",
+        )
+        .await
+        .unwrap();
+        let hits = repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "cargo release", 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "deploy_guide");
+
+        // Update triggers FTS reindex
+        repos::upsert_bot_memory(
+            &pool,
+            &ws_a.id,
+            &bot_a.id,
+            "deploy_guide",
+            "Updated kubernetes helm chart",
+            "[\"ops\"]",
+        )
+        .await
+        .unwrap();
+        assert!(
+            repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "cargo", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "kubernetes", 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Delete removes from FTS
+        repos::delete_bot_memory(&pool, &ws_a.id, &bot_a.id, "deploy_guide")
+            .await
+            .unwrap();
+        assert!(
+            repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "kubernetes", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

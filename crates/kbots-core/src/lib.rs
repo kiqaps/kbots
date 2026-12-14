@@ -1,9 +1,12 @@
+pub mod crypto;
 pub mod error;
 pub mod harness;
 pub mod id;
 pub mod integration;
 pub mod protocol;
 pub mod sandbox;
+
+pub use crypto::{SecretCipher, generate_random_token, sha256_hex};
 
 pub use error::{CoreError, Result};
 pub use harness::{

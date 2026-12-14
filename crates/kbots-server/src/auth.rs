@@ -1,0 +1,540 @@
+use std::sync::Arc;
+
+use argon2::Argon2;
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use axum::Json;
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{Duration, Utc};
+use kbots_core::{format_rfc3339, generate_random_token, sha256_hex};
+use kbots_db::repos;
+use kbots_db::{ApiTokenRow, PublicUser, UserRow, WorkspaceRow};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::AppState;
+use crate::error::{ApiError, ApiResult};
+
+pub const SESSION_COOKIE_NAME: &str = "kbots_session";
+const SESSION_TTL_DAYS: i64 = 14;
+
+pub fn hash_password(password: &str) -> Result<String, ApiError> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| ApiError::internal(format!("password hashing failed: {e}")))
+}
+
+pub fn verify_password(password: &str, hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    pub workspace_id: String,
+    pub user_id: String,
+    pub role: String,
+    pub user: UserRow,
+}
+
+impl AuthContext {
+    pub fn is_owner(&self) -> bool {
+        self.role == "owner"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OwnerAuthContext(pub AuthContext);
+
+fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(COOKIE) {
+        if let Ok(raw) = val.to_str() {
+            for part in raw.split(';') {
+                let trimmed = part.trim();
+                if let Some((k, v)) = trimmed.split_once('=')
+                    && k.trim() == name
+                {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub async fn resolve_auth_from_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> ApiResult<Option<AuthContext>> {
+    // 1. Bearer token (`Authorization: Bearer kb_...`)
+    if let Some(bearer) = extract_bearer_token(headers) {
+        let hash = sha256_hex(&bearer);
+        if let Some(user) = repos::resolve_api_token_user(&state.db, &hash).await? {
+            return Ok(Some(AuthContext {
+                workspace_id: user.workspace_id.clone(),
+                user_id: user.id.clone(),
+                role: user.role.clone(),
+                user,
+            }));
+        }
+        return Err(ApiError::unauthorized("invalid or expired bearer token"));
+    }
+
+    // 2. Session cookie (`kbots_session=...`)
+    if let Some(session_tok) = extract_cookie_value(headers, SESSION_COOKIE_NAME) {
+        let hash = sha256_hex(&session_tok);
+        if let Some(user) = repos::resolve_session_user(&state.db, &hash).await? {
+            return Ok(Some(AuthContext {
+                workspace_id: user.workspace_id.clone(),
+                user_id: user.id.clone(),
+                role: user.role.clone(),
+                user,
+            }));
+        }
+    }
+
+    // 3. Explicit loopback-only --dev-no-auth mode
+    if state.dev_no_auth {
+        let default_hash = hash_password("dev-owner-password")?;
+        let (_ws, user) = repos::get_or_seed_dev_owner(&state.db, &default_hash).await?;
+        return Ok(Some(AuthContext {
+            workspace_id: user.workspace_id.clone(),
+            user_id: user.id.clone(),
+            role: user.role.clone(),
+            user,
+        }));
+    }
+
+    Ok(None)
+}
+
+impl FromRequestParts<Arc<AppState>> for AuthContext {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        match resolve_auth_from_headers(state, &parts.headers).await? {
+            Some(ctx) => Ok(ctx),
+            None => Err(ApiError::unauthorized("authentication required")),
+        }
+    }
+}
+
+impl FromRequestParts<Arc<AppState>> for OwnerAuthContext {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let ctx = AuthContext::from_request_parts(parts, state).await?;
+        if !ctx.is_owner() {
+            return Err(ApiError::forbidden("owner role required"));
+        }
+        Ok(OwnerAuthContext(ctx))
+    }
+}
+
+fn build_session_cookie(token: &str, secure: bool) -> HeaderValue {
+    let max_age = SESSION_TTL_DAYS * 86400;
+    let secure_attr = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure_attr}"
+    );
+    HeaderValue::from_str(&val).expect("valid cookie header")
+}
+
+fn clear_session_cookie() -> HeaderValue {
+    HeaderValue::from_static("kbots_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+// ---------- DTOs & Handlers ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AuthStatusResponse {
+    pub needs_setup: bool,
+    pub authenticated: bool,
+    pub user: Option<PublicUser>,
+    pub workspace: Option<WorkspaceRow>,
+    pub dev_no_auth: bool,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/auth/status",
+    tag = "auth",
+    responses((status = 200, body = AuthStatusResponse))
+)]
+pub async fn auth_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<AuthStatusResponse>> {
+    let user_count = repos::count_users(&state.db).await?;
+    let needs_setup = user_count == 0 && !state.dev_no_auth;
+
+    let ctx = resolve_auth_from_headers(&state, &headers)
+        .await
+        .unwrap_or_default();
+
+    if let Some(ctx) = ctx {
+        let ws = repos::get_workspace(&state.db, &ctx.workspace_id).await?;
+        return Ok(Json(AuthStatusResponse {
+            needs_setup: false,
+            authenticated: true,
+            user: Some(PublicUser::from(ctx.user)),
+            workspace: Some(ws),
+            dev_no_auth: state.dev_no_auth,
+        }));
+    }
+
+    Ok(Json(AuthStatusResponse {
+        needs_setup,
+        authenticated: false,
+        user: None,
+        workspace: None,
+        dev_no_auth: state.dev_no_auth,
+    }))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetupRequest {
+    pub workspace_name: String,
+    pub email: String,
+    pub display_name: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuthSessionResponse {
+    pub user: PublicUser,
+    pub workspace: WorkspaceRow,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/setup",
+    tag = "auth",
+    request_body = SetupRequest,
+    responses(
+        (status = 201, body = AuthSessionResponse),
+        (status = 409, description = "Workspace already initialized")
+    )
+)]
+pub async fn auth_setup(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetupRequest>,
+) -> ApiResult<Response> {
+    if req.workspace_name.trim().is_empty() || req.email.trim().is_empty() || req.password.len() < 8
+    {
+        return Err(ApiError::bad_request(
+            "workspace_name, email, and password (min 8 chars) are required",
+        ));
+    }
+
+    let pw_hash = hash_password(&req.password)?;
+    let (ws, user) = repos::setup_initial_owner(
+        &state.db,
+        req.workspace_name.trim(),
+        req.email.trim(),
+        req.display_name.trim(),
+        &pw_hash,
+    )
+    .await?;
+
+    let raw_session = generate_random_token("kbs_", 32);
+    let expires_at = format_rfc3339(Utc::now() + Duration::days(SESSION_TTL_DAYS));
+    repos::create_session(&state.db, &user.id, &sha256_hex(&raw_session), &expires_at).await?;
+
+    let mut resp = (
+        StatusCode::CREATED,
+        Json(AuthSessionResponse {
+            user: PublicUser::from(user),
+            workspace: ws,
+        }),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        SET_COOKIE,
+        build_session_cookie(&raw_session, is_https_request(&headers)),
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/login",
+    tag = "auth",
+    request_body = LoginRequest,
+    responses(
+        (status = 200, body = AuthSessionResponse),
+        (status = 401, description = "Invalid credentials")
+    )
+)]
+pub async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    let Some(user) = repos::find_user_by_email(&state.db, &req.email).await? else {
+        return Err(ApiError::unauthorized("invalid email or password"));
+    };
+    if !verify_password(&req.password, &user.password_hash) {
+        return Err(ApiError::unauthorized("invalid email or password"));
+    }
+
+    let ws = repos::get_workspace(&state.db, &user.workspace_id).await?;
+    let raw_session = generate_random_token("kbs_", 32);
+    let expires_at = format_rfc3339(Utc::now() + Duration::days(SESSION_TTL_DAYS));
+    repos::create_session(&state.db, &user.id, &sha256_hex(&raw_session), &expires_at).await?;
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(AuthSessionResponse {
+            user: PublicUser::from(user),
+            workspace: ws,
+        }),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        SET_COOKIE,
+        build_session_cookie(&raw_session, is_https_request(&headers)),
+    );
+    Ok(resp)
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/logout",
+    tag = "auth",
+    responses((status = 204))
+)]
+pub async fn auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    if let Some(session_tok) = extract_cookie_value(&headers, SESSION_COOKIE_NAME) {
+        let _ = repos::delete_session_by_hash(&state.db, &sha256_hex(&session_tok)).await;
+    }
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    resp.headers_mut()
+        .insert(SET_COOKIE, clear_session_cookie());
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/change-password",
+    tag = "auth",
+    request_body = ChangePasswordRequest,
+    responses((status = 204), (status = 401))
+)]
+pub async fn auth_change_password(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<ChangePasswordRequest>,
+) -> ApiResult<StatusCode> {
+    if req.new_password.len() < 8 {
+        return Err(ApiError::bad_request(
+            "new_password must be at least 8 characters",
+        ));
+    }
+    if !verify_password(&req.current_password, &auth.user.password_hash) {
+        return Err(ApiError::unauthorized("current password is incorrect"));
+    }
+    let new_hash = hash_password(&req.new_password)?;
+    repos::update_user_password(&state.db, &auth.workspace_id, &auth.user_id, &new_hash).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateApiTokenRequest {
+    pub name: String,
+    pub expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CreateApiTokenResponse {
+    pub token: ApiTokenRow,
+    pub plaintext_token: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/auth/tokens",
+    tag = "auth",
+    responses((status = 200, body = [ApiTokenRow]))
+)]
+pub async fn list_api_tokens(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<ApiTokenRow>>> {
+    let tokens = repos::list_api_tokens(&state.db, &auth.workspace_id, &auth.user_id).await?;
+    Ok(Json(tokens))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/tokens",
+    tag = "auth",
+    request_body = CreateApiTokenRequest,
+    responses((status = 201, body = CreateApiTokenResponse))
+)]
+pub async fn create_api_token(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<CreateApiTokenRequest>,
+) -> ApiResult<(StatusCode, Json<CreateApiTokenResponse>)> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("token name is required"));
+    }
+    let plaintext = generate_random_token("kb_", 24);
+    let hash = sha256_hex(&plaintext);
+    let expires_at = req
+        .expires_in_days
+        .map(|d| format_rfc3339(Utc::now() + Duration::days(d.max(1))));
+    let token = repos::create_api_token(
+        &state.db,
+        &auth.workspace_id,
+        &auth.user_id,
+        req.name.trim(),
+        &hash,
+        expires_at.as_deref(),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateApiTokenResponse {
+            token,
+            plaintext_token: plaintext,
+        }),
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/auth/tokens/{id}",
+    tag = "auth",
+    params(("id" = String, Path, description = "API Token ID")),
+    responses((status = 204), (status = 404))
+)]
+pub async fn delete_api_token(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    repos::delete_api_token(&state.db, &auth.workspace_id, &auth.user_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------- Owner-only Workspace Users ----------
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateWorkspaceUserRequest {
+    pub email: String,
+    pub display_name: String,
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CreateWorkspaceUserResponse {
+    pub user: PublicUser,
+    pub initial_password: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/workspace/users",
+    tag = "workspace",
+    responses((status = 200, body = [PublicUser]), (status = 403))
+)]
+pub async fn list_workspace_users(
+    State(state): State<Arc<AppState>>,
+    OwnerAuthContext(auth): OwnerAuthContext,
+) -> ApiResult<Json<Vec<PublicUser>>> {
+    let users = repos::list_workspace_users(&state.db, &auth.workspace_id).await?;
+    Ok(Json(users.into_iter().map(PublicUser::from).collect()))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/workspace/users",
+    tag = "workspace",
+    request_body = CreateWorkspaceUserRequest,
+    responses((status = 201, body = CreateWorkspaceUserResponse), (status = 403))
+)]
+pub async fn create_workspace_user(
+    State(state): State<Arc<AppState>>,
+    OwnerAuthContext(auth): OwnerAuthContext,
+    Json(req): Json<CreateWorkspaceUserRequest>,
+) -> ApiResult<(StatusCode, Json<CreateWorkspaceUserResponse>)> {
+    if req.email.trim().is_empty() || req.display_name.trim().is_empty() {
+        return Err(ApiError::bad_request("email and display_name are required"));
+    }
+    let role = req.role.as_deref().unwrap_or("member");
+    if role != "member" && role != "owner" {
+        return Err(ApiError::bad_request("role must be 'owner' or 'member'"));
+    }
+    let initial_password = generate_random_token("kbp_", 12);
+    let pw_hash = hash_password(&initial_password)?;
+    let user = repos::create_user(
+        &state.db,
+        &auth.workspace_id,
+        req.email.trim(),
+        req.display_name.trim(),
+        &pw_hash,
+        role,
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateWorkspaceUserResponse {
+            user: PublicUser::from(user),
+            initial_password,
+        }),
+    ))
+}

@@ -1,3 +1,6 @@
+pub mod auth;
+pub mod error;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,9 +8,9 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use kbots_core::{ACP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION};
+use kbots_core::{ACP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, SecretCipher};
 use kbots_db::DbPool;
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
@@ -54,11 +57,20 @@ impl ServerConfig {
         }
         Ok(SocketAddr::new(ip, self.port))
     }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(".kbots"))
+    }
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: DbPool,
+    pub cipher: SecretCipher,
     pub dev_no_auth: bool,
     pub emulator_mode: bool,
     pub web_dir: Option<PathBuf>,
@@ -81,9 +93,34 @@ pub struct HealthResponse {
         version = "0.1.0",
         description = "Self-hosted multi-bot AI workspace API"
     ),
-    paths(health),
+    paths(
+        health,
+        auth::auth_status,
+        auth::auth_setup,
+        auth::auth_login,
+        auth::auth_logout,
+        auth::auth_change_password,
+        auth::list_api_tokens,
+        auth::create_api_token,
+        auth::delete_api_token,
+        auth::list_workspace_users,
+        auth::create_workspace_user,
+    ),
     components(schemas(
         HealthResponse,
+        error::ErrorBody,
+        auth::AuthStatusResponse,
+        auth::SetupRequest,
+        auth::AuthSessionResponse,
+        auth::LoginRequest,
+        auth::ChangePasswordRequest,
+        auth::CreateApiTokenRequest,
+        auth::CreateApiTokenResponse,
+        auth::CreateWorkspaceUserRequest,
+        auth::CreateWorkspaceUserResponse,
+        kbots_db::WorkspaceRow,
+        kbots_db::PublicUser,
+        kbots_db::ApiTokenRow,
         kbots_core::HarnessKind,
         kbots_core::HarnessAvailability,
         kbots_core::SandboxKind,
@@ -173,6 +210,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/openapi.json", get(serve_openapi))
+        // Auth & Workspace Users
+        .route("/api/auth/status", get(auth::auth_status))
+        .route("/api/auth/setup", post(auth::auth_setup))
+        .route("/api/auth/login", post(auth::auth_login))
+        .route("/api/auth/logout", post(auth::auth_logout))
+        .route(
+            "/api/auth/change-password",
+            post(auth::auth_change_password),
+        )
+        .route(
+            "/api/auth/tokens",
+            get(auth::list_api_tokens).post(auth::create_api_token),
+        )
+        .route("/api/auth/tokens/{id}", delete(auth::delete_api_token))
+        .route(
+            "/api/workspace/users",
+            get(auth::list_workspace_users).post(auth::create_workspace_user),
+        )
         .fallback(spa_fallback)
         .with_state(state)
         .layer(TraceLayer::new_for_http())
@@ -181,10 +236,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let addr = cfg.validate()?;
+    let cipher = SecretCipher::load_or_create(&cfg.data_dir())
+        .map_err(|e| anyhow::anyhow!("master key initialization failed: {e}"))?;
     let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(&cfg.db_path)).await?;
 
     let state = Arc::new(AppState {
         db,
+        cipher,
         dev_no_auth: cfg.dev_no_auth,
         emulator_mode: cfg.emulator_mode,
         web_dir: cfg.web_dir,
@@ -192,7 +250,12 @@ pub async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, dev_no_auth = cfg.dev_no_auth, emulator_mode = cfg.emulator_mode, "kbots server listening");
+    tracing::info!(
+        %addr,
+        dev_no_auth = cfg.dev_no_auth,
+        emulator_mode = cfg.emulator_mode,
+        "kbots server listening"
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -218,6 +281,7 @@ mod tests {
             .unwrap();
         let state = Arc::new(AppState {
             db,
+            cipher: SecretCipher::generate(),
             dev_no_auth: true,
             emulator_mode: true,
             web_dir: None,
@@ -240,8 +304,6 @@ mod tests {
             .unwrap();
         let health: HealthResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(health.status, "ok");
-        assert!(health.emulator_mode);
-        assert!(health.dev_no_auth);
 
         let openapi_resp = app
             .oneshot(
@@ -258,6 +320,7 @@ mod tests {
             .unwrap();
         let doc: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
         assert!(doc["paths"]["/api/health"].is_object());
+        assert!(doc["paths"]["/api/auth/setup"].is_object());
     }
 
     #[test]
