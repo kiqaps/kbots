@@ -9,6 +9,7 @@ web/dist
 web/playwright-report
 web/test-results
 web/e2e/screenshots
+*.tsbuildinfo
 .env
 .env.local
 .DS_Store

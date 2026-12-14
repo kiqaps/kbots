@@ -3,6 +3,10 @@ name = "kbots-emulators"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "kbots-emu-acp"
+path = "src/bin/kbots_emu_acp.rs"
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
