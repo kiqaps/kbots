@@ -19,7 +19,7 @@ use kbots_core::{
     SecretCipher,
 };
 use kbots_db::{BotRow, DbPool, repos};
-use kbots_sandbox::{EmulatorCuaProvider, SandboxManager};
+use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -135,6 +135,9 @@ impl AppState {
             Duration::from_secs(30 * 60),
         );
         sb_mgr.register_provider(Arc::new(EmulatorCuaProvider::default()));
+        if let Ok(docker_provider) = DockerCuaProvider::connect_local() {
+            sb_mgr.register_provider(Arc::new(docker_provider));
+        }
         let sandboxes = Arc::new(sb_mgr);
 
         let resolver = Arc::new(RegistryHarnessResolver::new(emulator_mode));
@@ -204,6 +207,7 @@ pub struct HealthResponse {
         api::mark_notification_read,
         api::workspace_events,
         api::system_harnesses,
+        api::system_sandboxes,
     ),
     components(schemas(
         HealthResponse,
@@ -238,6 +242,8 @@ pub struct HealthResponse {
         kbots_core::SandboxKind,
         kbots_core::SandboxState,
         kbots_core::SandboxHealth,
+        kbots_sandbox::SandboxSystemProbe,
+        kbots_sandbox::SandboxStatusSummary,
         kbots_core::IntegrationKind,
     ))
 )]
@@ -380,6 +386,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(api::workspace_events))
         // System Probes
         .route("/api/system/harnesses", get(api::system_harnesses))
+        .route("/api/system/sandboxes", get(api::system_sandboxes))
         .fallback(spa_fallback)
         .with_state(state)
         .layer(TraceLayer::new_for_http())

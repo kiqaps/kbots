@@ -653,7 +653,7 @@ pub async fn workspace_events(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-// ---------- System Harnesses Probe ----------
+// ---------- System Harnesses & Sandboxes Probes ----------
 
 #[utoipa::path(
     get,
@@ -666,4 +666,16 @@ pub async fn system_harnesses(
     _auth: AuthContext,
 ) -> ApiResult<Json<Vec<HarnessAvailability>>> {
     Ok(Json(state.turns.probe_harnesses().await))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/system/sandboxes",
+    tag = "system",
+    responses((status = 200, body = kbots_sandbox::SandboxSystemProbe))
+)]
+pub async fn system_sandboxes(
+    _auth: AuthContext,
+) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
+    Ok(Json(kbots_sandbox::DockerCuaProvider::probe_system().await))
 }
