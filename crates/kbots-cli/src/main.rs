@@ -91,12 +91,15 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         }
         Commands::Emulators { port_base } => {
-            tracing::info!(port_base, "starting kbots emulators");
-            println!(
-                "{{\"status\":\"pending_m0_4\",\"port_base\":{}}}",
-                port_base
+            let cluster = kbots_emulators::EmulatorCluster::spawn_with_port_base(port_base).await?;
+            let summary = serde_json::to_string_pretty(&cluster.info())?;
+            println!("{summary}");
+            tracing::info!(
+                port_base,
+                "kbots emulator cluster running (press Ctrl-C to stop)"
             );
             let _ = tokio::signal::ctrl_c().await;
+            cluster.shutdown();
         }
         Commands::Openapi => {
             println!("{}", kbots_server::openapi_json());

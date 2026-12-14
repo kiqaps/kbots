@@ -14,6 +14,7 @@ kbots-core.workspace = true
 kbots-db.workspace = true
 kbots-emulators.workspace = true
 kbots-server.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -1347,6 +1347,7 @@ dependencies = [
  "kbots-db",
  "kbots-emulators",
  "kbots-server",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
