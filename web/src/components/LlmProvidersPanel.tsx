@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -12,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Star,
   Trash2,
   Unplug,
@@ -67,6 +68,17 @@ export function LlmProvidersPanel() {
     queryFn: async () => (await api.GET("/api/providers")).data ?? [],
   });
 
+  const workspaceSettingsQuery = useQuery({
+    queryKey: ["workspace", "settings"],
+    queryFn: async () => (await api.GET("/api/workspace/settings")).data ?? null,
+  });
+
+  const [titleProviderId, setTitleProviderId] = useState("");
+  const [titleModel, setTitleModel] = useState("");
+  const [titleSaving, setTitleSaving] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [titleSavedMsg, setTitleSavedMsg] = useState<string | null>(null);
+
   const [actionError, setActionError] = useState<string | null>(null);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, ProviderProbeResult>>({});
@@ -108,6 +120,71 @@ export function LlmProvidersPanel() {
   const [countdownSecs, setCountdownSecs] = useState<number>(0);
 
   const providers = providersQuery.data ?? [];
+  const usableProviders = useMemo(
+    () => providers.filter((p) => p.enabled && (p.kind === "openai_compatible" || p.oauth_connected)),
+    [providers],
+  );
+  const savedTitleProviderId = workspaceSettingsQuery.data?.thread_title_provider_id ?? "";
+  const savedTitleModel = workspaceSettingsQuery.data?.thread_title_model ?? "";
+  const savedTitleProvider = usableProviders.find((p) => p.id === savedTitleProviderId) ?? null;
+  const hasValidTitleConfig = Boolean(savedTitleProvider && savedTitleModel.trim());
+
+  useEffect(() => {
+    if (!workspaceSettingsQuery.data) return;
+    const nextPid =
+      usableProviders.find((p) => p.id === workspaceSettingsQuery.data?.thread_title_provider_id)
+        ?.id ??
+      usableProviders.find((p) => p.is_default)?.id ??
+      usableProviders[0]?.id ??
+      "";
+    setTitleProviderId(nextPid);
+    setTitleModel(workspaceSettingsQuery.data.thread_title_model ?? "");
+  }, [workspaceSettingsQuery.data, usableProviders]);
+
+  const handleDiscoverTitleModels = useCallback(async (): Promise<ProviderProbeResult | null> => {
+    if (!titleProviderId) return null;
+    const { data, error } = await api.POST("/api/providers/discover-models", {
+      body: { provider_id: titleProviderId },
+    });
+    if (error || !data) {
+      throw new Error(await extractErrorMessage(error, "Failed to discover models"));
+    }
+    return data;
+  }, [titleProviderId]);
+
+  async function handleSaveThreadTitleSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setTitleError(null);
+    setTitleSavedMsg(null);
+    if (!titleProviderId) {
+      setTitleError("Select an enabled LLM provider first.");
+      return;
+    }
+    if (!titleModel.trim()) {
+      setTitleError("Select or enter a model ID for thread title generation.");
+      return;
+    }
+    setTitleSaving(true);
+    try {
+      const { error } = await api.PUT("/api/workspace/settings", {
+        body: {
+          thread_title_provider_id: titleProviderId,
+          thread_title_model: titleModel.trim(),
+        },
+      });
+      if (error) {
+        setTitleError(
+          await extractErrorMessage(error, "Failed to save thread title generation model"),
+        );
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
+      await qc.invalidateQueries({ queryKey: ["auth", "status"] });
+      setTitleSavedMsg("Thread title generation model updated.");
+    } finally {
+      setTitleSaving(false);
+    }
+  }
 
   function openCreateCompatible() {
     setEditingProvider(null);
@@ -269,6 +346,7 @@ export function LlmProvidersPanel() {
       }
       setDialogOpen(false);
       await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
       await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
     } finally {
       setSaving(false);
@@ -323,6 +401,7 @@ export function LlmProvidersPanel() {
         return;
       }
       await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
       await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
     } finally {
       setBusyId(null);
@@ -341,6 +420,7 @@ export function LlmProvidersPanel() {
         return;
       }
       await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
       await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
     } finally {
       setBusyId(null);
@@ -491,7 +571,8 @@ export function LlmProvidersPanel() {
   }
 
   return (
-    <Card data-testid="llm-providers-section">
+    <div className="space-y-4">
+      <Card data-testid="llm-providers-section">
       <CardHeader className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 space-y-0">
         <div>
           <CardTitle className="flex items-center gap-2">
@@ -1178,6 +1259,136 @@ export function LlmProvidersPanel() {
           </div>
         </DialogContent>
       </Dialog>
-    </Card>
+      </Card>
+
+      <Card data-testid="thread-title-settings-card">
+        <CardHeader className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 space-y-0">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Sparkles className="h-4 w-4" />
+              Thread Title Generation
+            </CardTitle>
+            <CardDescription>
+              Model used to automatically generate concise titles for new chat threads from the
+              first user message.
+            </CardDescription>
+          </div>
+          <Badge variant={hasValidTitleConfig ? "success" : "warning"} className="shrink-0">
+            {hasValidTitleConfig ? "Configured" : "Selection Required"}
+          </Badge>
+        </CardHeader>
+
+        <CardContent className="space-y-3">
+          {hasValidTitleConfig && savedTitleProvider ? (
+            <div
+              className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground flex flex-wrap items-center gap-2"
+              data-testid="thread-title-current-config"
+            >
+              <span>Active:</span>
+              <span className="font-medium text-foreground">{savedTitleProvider.name}</span>
+              <code className="rounded bg-background border px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                {savedTitleModel}
+              </code>
+            </div>
+          ) : null}
+
+          {usableProviders.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Add and enable at least one LLM provider above before selecting a thread title
+              generation model.
+            </p>
+          ) : (
+            <form
+              onSubmit={handleSaveThreadTitleSettings}
+              noValidate
+              className="space-y-3"
+              data-testid="thread-title-settings-form"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+                <div className="space-y-1">
+                  <label
+                    className="text-xs font-medium text-muted-foreground"
+                    htmlFor="thread-title-provider"
+                  >
+                    Provider *
+                  </label>
+                  <Select
+                    id="thread-title-provider"
+                    data-testid="thread-title-provider-select"
+                    value={titleProviderId}
+                    onChange={(e) => {
+                      setTitleProviderId(e.target.value);
+                      setTitleSavedMsg(null);
+                      setTitleError(null);
+                    }}
+                    required
+                  >
+                    {usableProviders.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} (
+                        {p.kind === "openai_oauth" ? "OpenAI OAuth" : "OpenAI-Compatible"})
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+
+                <ModelSelectorField
+                  id="thread-title-model"
+                  label="Model"
+                  value={titleModel}
+                  onChange={(v) => {
+                    setTitleModel(v);
+                    setTitleSavedMsg(null);
+                    setTitleError(null);
+                  }}
+                  placeholder="gpt-4o-mini"
+                  selectPlaceholder="Select a model for thread titles..."
+                  required
+                  autoSelectFirst={false}
+                  onDiscover={handleDiscoverTitleModels}
+                  discoverDisabled={!titleProviderId}
+                  resetKey={titleProviderId}
+                  inputTestId="thread-title-model-input"
+                  selectTestId="thread-title-model-select"
+                  discoverButtonTestId="thread-title-discover-btn"
+                />
+              </div>
+
+              {titleError ? (
+                <p className="text-xs text-destructive" role="alert">
+                  {titleError}
+                </p>
+              ) : null}
+              {titleSavedMsg ? (
+                <p
+                  className="text-xs text-emerald-600 dark:text-emerald-400"
+                  data-testid="thread-title-saved-msg"
+                >
+                  {titleSavedMsg}
+                </p>
+              ) : null}
+
+              <div className="flex justify-end">
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={titleSaving}
+                  data-testid="save-thread-title-model-btn"
+                >
+                  {titleSaving ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    "Save Thread Title Model"
+                  )}
+                </Button>
+              </div>
+            </form>
+          )}
+        </CardContent>
+      </Card>
+    </div>
   );
 }

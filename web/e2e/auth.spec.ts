@@ -91,6 +91,20 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   await expect(page.getByTestId("model-discovery-status")).toContainText("3 models available");
   await modelDropdown.selectOption("gpt-4o");
   await expect(modelDropdown).toHaveValue("gpt-4o");
+
+  // Thread Title Generation model is required: submitting without selecting one stays on /setup with an alert
+  const titleModelDropdown = page.getByTestId("onboarding-title-model-select");
+  await expect(titleModelDropdown).toBeVisible();
+  await expect(titleModelDropdown).toHaveValue("");
+  await page.getByTestId("onboarding-complete-btn").click();
+  await expect(page).toHaveURL(/\/setup$/);
+  await expect(page.getByTestId("onboarding-form-error")).toContainText(
+    "Select at least one model to generate thread titles",
+  );
+
+  // Select a dedicated model for generating thread titles and complete onboarding
+  await titleModelDropdown.selectOption("gpt-4o-mini");
+  await expect(titleModelDropdown).toHaveValue("gpt-4o-mini");
   await assertNoHorizontalOverflow(page);
 
   const llmSetupShot = await captureVerificationScreenshot(page, testInfo, "auth-onboarding-llm");
@@ -102,7 +116,7 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   await expect(page.getByTestId("theme-toggle-btn")).toBeVisible();
   await assertNoHorizontalOverflow(page);
 
-  // 4. Owner navigates to System Settings -> verifies saved LLM provider, tests OAuth model discovery dropdown & creates member
+  // 4. Owner navigates to System Settings -> verifies saved LLM provider & thread title model, tests OAuth model discovery dropdown & creates member
   if (isMobile) {
     await page.getByTestId("mobile-tab-settings").click();
     await page.getByTestId("mobile-settings-system").click();
@@ -114,6 +128,18 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   await expect(page.getByTestId("llm-providers-section")).toBeVisible();
   await expect(page.getByTestId("llm-providers-list")).toContainText("Acme OpenAI");
   await expect(page.getByTestId("llm-providers-list")).toContainText("gpt-4o");
+
+  // Verify Thread Title Generation settings card displays the onboarding selection and allows updating it
+  await expect(page.getByTestId("thread-title-settings-card")).toBeVisible();
+  await expect(page.getByTestId("thread-title-current-config")).toContainText("Acme OpenAI");
+  await expect(page.getByTestId("thread-title-current-config")).toContainText("gpt-4o-mini");
+  await page.getByTestId("thread-title-discover-btn").click();
+  const settingsTitleModelSelect = page.getByTestId("thread-title-model-select");
+  await expect(settingsTitleModelSelect).toBeVisible();
+  await settingsTitleModelSelect.selectOption("gpt-5.4-mini");
+  await page.getByTestId("save-thread-title-model-btn").click();
+  await expect(page.getByTestId("thread-title-saved-msg")).toBeVisible();
+  await expect(page.getByTestId("thread-title-current-config")).toContainText("gpt-5.4-mini");
 
   // Verify OpenAI OAuth Device Code flow auto-discovers models and presents dropdown in System Settings
   let oauthUpdatedModel: string | null = null;

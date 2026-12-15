@@ -495,6 +495,117 @@ pub async fn list_thread_messages(
     Ok(Json(msgs))
 }
 
+fn is_placeholder_thread_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("new chat")
+        || trimmed.eq_ignore_ascii_case("new thread")
+        || trimmed.eq_ignore_ascii_case("untitled thread")
+}
+
+fn spawn_thread_title_generation(
+    state: Arc<AppState>,
+    workspace_id: String,
+    thread_id: String,
+    trigger_message_id: String,
+    user_content: String,
+) {
+    tokio::spawn(async move {
+        let ws = match repos::get_workspace(&state.db, &workspace_id).await {
+            Ok(w) => w,
+            Err(err) => {
+                tracing::warn!(
+                    target: "kbots_server::chat",
+                    workspace_id = %workspace_id,
+                    thread_id = %thread_id,
+                    error = %err,
+                    "skipping thread title generation: failed to load workspace"
+                );
+                return;
+            }
+        };
+
+        let (Some(provider_id), Some(model_name)) = (
+            ws.thread_title_provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            ws.thread_title_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) else {
+            return;
+        };
+
+        let cipher = Arc::new(state.cipher.clone());
+        let generated = match kbots_harness::generate_thread_title(
+            &state.db,
+            &cipher,
+            &state.oauth,
+            &workspace_id,
+            provider_id,
+            model_name,
+            &user_content,
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            Ok(title) => title,
+            Err(err) => {
+                tracing::warn!(
+                    target: "kbots_server::chat",
+                    workspace_id = %workspace_id,
+                    thread_id = %thread_id,
+                    provider_id = %provider_id,
+                    model = %model_name,
+                    error = %err,
+                    "automatic thread title generation failed"
+                );
+                return;
+            }
+        };
+
+        // Re-check thread before updating so manual renames or deletions are respected.
+        let current = match repos::get_thread(&state.db, &workspace_id, &thread_id).await {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        if !is_placeholder_thread_title(&current.title) {
+            return;
+        }
+
+        match repos::update_thread_title(&state.db, &workspace_id, &thread_id, &generated).await {
+            Ok(_) => {
+                let hub = state.turns.get_or_create_stream(&thread_id).await;
+                hub.publish(
+                    "thread_title_updated",
+                    &thread_id,
+                    &trigger_message_id,
+                    serde_json::json!({ "title": generated }),
+                )
+                .await;
+                tracing::info!(
+                    target: "kbots_server::chat",
+                    workspace_id = %workspace_id,
+                    thread_id = %thread_id,
+                    title = %generated,
+                    "generated thread title automatically"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "kbots_server::chat",
+                    workspace_id = %workspace_id,
+                    thread_id = %thread_id,
+                    error = %err,
+                    "failed to persist generated thread title"
+                );
+            }
+        }
+    });
+}
+
 #[utoipa::path(
     post,
     path = "/api/threads/{id}/messages",
@@ -518,6 +629,10 @@ pub async fn send_thread_message(
     let thread = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
     let bot = repos::get_bot(&state.db, &auth.workspace_id, &thread.bot_id).await?;
 
+    let should_generate_title = thread.origin == "chat"
+        && is_placeholder_thread_title(&thread.title)
+        && repos::count_thread_user_messages(&state.db, &auth.workspace_id, &id).await? == 0;
+
     let (user_message, assistant_message, _join) = state
         .turns
         .start_chat_turn(
@@ -529,6 +644,16 @@ pub async fn send_thread_message(
             Duration::from_secs(300),
         )
         .await?;
+
+    if should_generate_title {
+        spawn_thread_title_generation(
+            state.clone(),
+            auth.workspace_id.clone(),
+            thread.id.clone(),
+            user_message.id.clone(),
+            req.content.clone(),
+        );
+    }
 
     Ok((
         StatusCode::CREATED,

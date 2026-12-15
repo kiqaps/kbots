@@ -7,6 +7,10 @@ pub struct WorkspaceRow {
     pub id: String,
     pub name: String,
     pub slug: String,
+    #[sqlx(default)]
+    pub thread_title_provider_id: Option<String>,
+    #[sqlx(default)]
+    pub thread_title_model: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
