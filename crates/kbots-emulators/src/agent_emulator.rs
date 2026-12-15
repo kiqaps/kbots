@@ -29,6 +29,9 @@ pub enum Directive {
     SimulateError {
         msg: String,
     },
+    SimulateReply {
+        text: String,
+    },
     HostToolProbe,
 }
 
@@ -111,6 +114,25 @@ fn parse_single_directive(inner: &str) -> Option<Directive> {
                     .unwrap_or("simulated agent error")
                     .to_string();
                 Some(Directive::SimulateError { msg })
+            }
+            "reply" => {
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let rendered = match args.get("mention").and_then(|v| v.as_str()) {
+                    Some(handle) if !handle.trim().is_empty() => {
+                        let clean = handle.trim().trim_start_matches('@');
+                        if text.is_empty() {
+                            format!("@{clean}")
+                        } else {
+                            format!("@{clean} {text}")
+                        }
+                    }
+                    _ => text,
+                };
+                Some(Directive::SimulateReply { text: rendered })
             }
             "host_tool_probe" => Some(Directive::HostToolProbe),
             _ => None,
@@ -547,6 +569,11 @@ pub async fn execute_deterministic_turn(
                     })
                     .await;
                 return Err(CoreError::Harness(msg));
+            }
+            Directive::SimulateReply { text } => {
+                let line = format!("{text}\n");
+                full_text.push_str(&line);
+                let _ = tx.send(AgentStreamEvent::TextDelta { text: line }).await;
             }
             Directive::Call { server, tool, args } => {
                 let summary = execute_call_directive(&server, &tool, args, mcp_servers, tx).await?;

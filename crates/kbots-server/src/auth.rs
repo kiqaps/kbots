@@ -584,7 +584,69 @@ pub async fn delete_api_token(
 pub struct CreateWorkspaceUserRequest {
     pub email: String,
     pub display_name: String,
+    pub handle: Option<String>,
     pub role: Option<String>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateMyProfileRequest {
+    pub display_name: Option<String>,
+    pub handle: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceMemberSummary {
+    pub id: String,
+    pub display_name: String,
+    pub handle: String,
+    pub role: String,
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/auth/me",
+    tag = "auth",
+    request_body = UpdateMyProfileRequest,
+    responses((status = 200, body = PublicUser), (status = 400), (status = 409))
+)]
+pub async fn update_my_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<UpdateMyProfileRequest>,
+) -> ApiResult<Json<PublicUser>> {
+    let updated = repos::update_user_profile(
+        &state.db,
+        &auth.workspace_id,
+        &auth.user_id,
+        req.display_name.as_deref(),
+        req.handle.as_deref(),
+    )
+    .await?;
+    Ok(Json(PublicUser::from(updated)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/workspace/members",
+    tag = "workspace",
+    responses((status = 200, body = [WorkspaceMemberSummary]))
+)]
+pub async fn list_workspace_members(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<WorkspaceMemberSummary>>> {
+    let users = repos::list_workspace_users(&state.db, &auth.workspace_id).await?;
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|u| WorkspaceMemberSummary {
+                id: u.id,
+                display_name: u.display_name,
+                handle: u.handle,
+                role: u.role,
+            })
+            .collect(),
+    ))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -628,11 +690,12 @@ pub async fn create_workspace_user(
     }
     let initial_password = generate_random_token("kbp_", 12);
     let pw_hash = hash_password(&initial_password)?;
-    let user = repos::create_user(
+    let user = repos::create_user_with_handle(
         &state.db,
         &auth.workspace_id,
         req.email.trim(),
         req.display_name.trim(),
+        req.handle.as_deref(),
         &pw_hash,
         role,
     )

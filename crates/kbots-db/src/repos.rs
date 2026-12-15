@@ -20,6 +20,9 @@ fn map_sqlx_err(err: sqlx::Error) -> CoreError {
     }
 }
 
+pub const RESERVED_HANDLES: &[&str] = &["all"];
+const MAX_HANDLE_LEN: usize = 48;
+
 pub fn slugify(input: &str) -> String {
     let mut s = String::new();
     let mut prev_dash = false;
@@ -38,6 +41,187 @@ pub fn slugify(input: &str) -> String {
     } else {
         trimmed
     }
+}
+
+/// Normalizes arbitrary text into a clean handle candidate (`[a-z0-9][a-z0-9_-]*`, max 48 chars).
+/// Returns `None` if no usable alphanumeric characters exist or if it equals a reserved handle.
+pub fn normalize_handle_candidate(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_start_matches('@');
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if matches!(ch, '_' | '-') {
+            if !out.is_empty() && !prev_sep {
+                out.push(ch);
+                prev_sep = true;
+            }
+        } else if !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let mut clean = out.trim_matches(|c| c == '-' || c == '_').to_string();
+    if clean.len() > MAX_HANDLE_LEN {
+        clean.truncate(MAX_HANDLE_LEN);
+        clean = clean.trim_matches(|c| c == '-' || c == '_').to_string();
+    }
+    if clean.is_empty()
+        || !clean
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || RESERVED_HANDLES.contains(&clean.as_str())
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Validates an explicitly provided handle from a user or API caller.
+pub fn validate_explicit_handle(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "handle cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_HANDLE_LEN {
+        return Err(CoreError::InvalidInput(format!(
+            "handle must be at most {MAX_HANDLE_LEN} characters"
+        )));
+    }
+    if RESERVED_HANDLES.contains(&trimmed.as_str()) {
+        return Err(CoreError::InvalidInput(format!(
+            "handle '@{trimmed}' is reserved"
+        )));
+    }
+    let mut bytes = trimmed.bytes();
+    let first_ok = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest_ok =
+        bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !first_ok || !rest_ok {
+        return Err(CoreError::InvalidInput(
+            "handle must start with a letter or digit and contain only lowercase letters, digits, '-' or '_'".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+async fn is_handle_taken<'e, E>(
+    exec: E,
+    workspace_id: &str,
+    handle: &str,
+    exclude_bot_id: Option<&str>,
+    exclude_user_id: Option<&str>,
+) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite> + Copy,
+{
+    let (bot_cnt,): (i64,) = match exclude_bot_id {
+        Some(bid) => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM bots WHERE workspace_id = ? AND LOWER(slug) = LOWER(?) AND id != ?",
+            )
+            .bind(workspace_id)
+            .bind(handle)
+            .bind(bid)
+            .fetch_one(exec)
+            .await
+            .map_err(map_sqlx_err)?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM bots WHERE workspace_id = ? AND LOWER(slug) = LOWER(?)",
+            )
+            .bind(workspace_id)
+            .bind(handle)
+            .fetch_one(exec)
+            .await
+            .map_err(map_sqlx_err)?
+        }
+    };
+    if bot_cnt > 0 {
+        return Ok(true);
+    }
+
+    let user_res: std::result::Result<(i64,), sqlx::Error> = match exclude_user_id {
+        Some(uid) => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM users WHERE workspace_id = ? AND LOWER(handle) = LOWER(?) AND id != ?",
+            )
+            .bind(workspace_id)
+            .bind(handle)
+            .bind(uid)
+            .fetch_one(exec)
+            .await
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT COUNT(*) FROM users WHERE workspace_id = ? AND LOWER(handle) = LOWER(?)",
+            )
+            .bind(workspace_id)
+            .bind(handle)
+            .fetch_one(exec)
+            .await
+        }
+    };
+    let user_cnt = match user_res {
+        Ok((cnt,)) => cnt,
+        Err(sqlx::Error::Database(ref db_err))
+            if db_err.message().contains("no such column: handle") =>
+        {
+            0
+        }
+        Err(e) => return Err(map_sqlx_err(e)),
+    };
+    Ok(user_cnt > 0)
+}
+
+pub async fn allocate_unique_handle(
+    pool: &DbPool,
+    workspace_id: &str,
+    desired: &str,
+    fallback_prefix: &str,
+    exclude_bot_id: Option<&str>,
+    exclude_user_id: Option<&str>,
+) -> Result<String> {
+    let base = normalize_handle_candidate(desired)
+        .or_else(|| normalize_handle_candidate(fallback_prefix))
+        .unwrap_or_else(|| "member".to_string());
+    if !is_handle_taken(pool, workspace_id, &base, exclude_bot_id, exclude_user_id).await? {
+        return Ok(base);
+    }
+    for n in 2..=1000u32 {
+        let suffix = format!("-{n}");
+        let max_base = MAX_HANDLE_LEN.saturating_sub(suffix.len());
+        let mut prefix = base.clone();
+        if prefix.len() > max_base {
+            prefix.truncate(max_base);
+            prefix = prefix.trim_matches(|c| c == '-' || c == '_').to_string();
+        }
+        let candidate = format!("{prefix}{suffix}");
+        if !is_handle_taken(
+            pool,
+            workspace_id,
+            &candidate,
+            exclude_bot_id,
+            exclude_user_id,
+        )
+        .await?
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!(
+        "{}-{}",
+        base.chars().take(30).collect::<String>(),
+        &new_id()[..6]
+    ))
 }
 
 // ---------- Identity, Workspaces & Auth ----------
@@ -93,20 +277,46 @@ pub async fn setup_initial_owner(
 
         let user_id = new_id();
         let email_norm = email.trim().to_lowercase();
-        sqlx::query(
-            "INSERT INTO users (id, workspace_id, email, display_name, password_hash, role, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'owner', ?, ?)",
+        let email_local = email_norm.split('@').next().unwrap_or("owner");
+        let handle = normalize_handle_candidate(display_name)
+            .or_else(|| normalize_handle_candidate(email_local))
+            .unwrap_or_else(|| "owner".to_string());
+        let insert_with_handle = sqlx::query(
+            "INSERT INTO users (id, workspace_id, email, display_name, handle, password_hash, role, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'owner', ?, ?)",
         )
         .bind(&user_id)
         .bind(&ws_id)
         .bind(&email_norm)
         .bind(display_name)
+        .bind(&handle)
         .bind(password_hash)
         .bind(&now)
         .bind(&now)
         .execute(&mut *conn)
-        .await
-        .map_err(map_sqlx_err)?;
+        .await;
+        match insert_with_handle {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(ref db_err))
+                if db_err.message().contains("no column named handle") =>
+            {
+                sqlx::query(
+                    "INSERT INTO users (id, workspace_id, email, display_name, password_hash, role, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, 'owner', ?, ?)",
+                )
+                .bind(&user_id)
+                .bind(&ws_id)
+                .bind(&email_norm)
+                .bind(display_name)
+                .bind(password_hash)
+                .bind(&now)
+                .bind(&now)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+            Err(e) => return Err(map_sqlx_err(e)),
+        }
 
         let ws = WorkspaceRow {
             id: ws_id.clone(),
@@ -122,6 +332,7 @@ pub async fn setup_initial_owner(
             workspace_id: ws_id,
             email: email_norm,
             display_name: display_name.to_string(),
+            handle,
             password_hash: password_hash.to_string(),
             role: "owner".to_string(),
             created_at: now.clone(),
@@ -251,17 +462,59 @@ pub async fn create_user(
     password_hash: &str,
     role: &str,
 ) -> Result<UserRow> {
+    create_user_with_handle(
+        pool,
+        workspace_id,
+        email,
+        display_name,
+        None,
+        password_hash,
+        role,
+    )
+    .await
+}
+
+pub async fn create_user_with_handle(
+    pool: &DbPool,
+    workspace_id: &str,
+    email: &str,
+    display_name: &str,
+    explicit_handle: Option<&str>,
+    password_hash: &str,
+    role: &str,
+) -> Result<UserRow> {
     let now = now_rfc3339();
     let id = new_id();
     let email_norm = email.trim().to_lowercase();
+    let handle = match explicit_handle.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let valid = validate_explicit_handle(raw)?;
+            if is_handle_taken(pool, workspace_id, &valid, None, None).await? {
+                return Err(CoreError::Conflict(format!(
+                    "handle '@{valid}' is already in use in this workspace"
+                )));
+            }
+            valid
+        }
+        None => {
+            let email_local = email_norm.split('@').next().unwrap_or("user");
+            let seed = if display_name.trim().is_empty() {
+                email_local
+            } else {
+                display_name
+            };
+            allocate_unique_handle(pool, workspace_id, seed, "user", None, None).await?
+        }
+    };
     sqlx::query(
-        "INSERT INTO users (id, workspace_id, email, display_name, password_hash, role, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO users (id, workspace_id, email, display_name, handle, password_hash, role, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(workspace_id)
     .bind(&email_norm)
     .bind(display_name)
+    .bind(&handle)
     .bind(password_hash)
     .bind(role)
     .bind(&now)
@@ -274,11 +527,53 @@ pub async fn create_user(
         workspace_id: workspace_id.to_string(),
         email: email_norm,
         display_name: display_name.to_string(),
+        handle,
         password_hash: password_hash.to_string(),
         role: role.to_string(),
         created_at: now.clone(),
         updated_at: now,
     })
+}
+
+pub async fn update_user_profile(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    display_name: Option<&str>,
+    handle: Option<&str>,
+) -> Result<UserRow> {
+    let mut user = get_user_in_workspace(pool, workspace_id, user_id).await?;
+    if let Some(dn) = display_name {
+        let trimmed = dn.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "display_name cannot be empty".to_string(),
+            ));
+        }
+        user.display_name = trimmed.to_string();
+    }
+    if let Some(raw_handle) = handle {
+        let valid = validate_explicit_handle(raw_handle)?;
+        if is_handle_taken(pool, workspace_id, &valid, None, Some(user_id)).await? {
+            return Err(CoreError::Conflict(format!(
+                "handle '@{valid}' is already in use in this workspace"
+            )));
+        }
+        user.handle = valid;
+    }
+    user.updated_at = now_rfc3339();
+    sqlx::query(
+        "UPDATE users SET display_name = ?, handle = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+    )
+    .bind(&user.display_name)
+    .bind(&user.handle)
+    .bind(&user.updated_at)
+    .bind(workspace_id)
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(user)
 }
 
 pub async fn find_user_by_email(pool: &DbPool, email: &str) -> Result<Option<UserRow>> {
@@ -486,10 +781,31 @@ pub struct CreateBotParams<'a> {
 }
 
 pub async fn create_bot(pool: &DbPool, params: CreateBotParams<'_>) -> Result<BotRow> {
+    create_bot_with_slug(pool, params, None).await
+}
+
+pub async fn create_bot_with_slug(
+    pool: &DbPool,
+    params: CreateBotParams<'_>,
+    explicit_slug: Option<&str>,
+) -> Result<BotRow> {
     let id = new_id();
     let now = now_rfc3339();
-    let base_slug = slugify(params.name);
-    let slug = format!("{base_slug}-{}", &id[id.len().saturating_sub(4)..]);
+    let slug = match explicit_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let valid = validate_explicit_handle(raw)?;
+            if is_handle_taken(pool, params.workspace_id, &valid, None, None).await? {
+                return Err(CoreError::Conflict(format!(
+                    "handle '@{valid}' is already in use in this workspace"
+                )));
+            }
+            valid
+        }
+        None => {
+            allocate_unique_handle(pool, params.workspace_id, params.name, "bot", None, None)
+                .await?
+        }
+    };
     sqlx::query(
         "INSERT INTO bots (id, workspace_id, name, slug, description, system_prompt, harness_type, harness_model, harness_config_json, sandbox_provider, sandbox_config_json, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
@@ -533,6 +849,7 @@ pub async fn get_bot(pool: &DbPool, workspace_id: &str, bot_id: &str) -> Result<
 #[derive(Default)]
 pub struct UpdateBotParams {
     pub name: Option<String>,
+    pub slug: Option<String>,
     pub description: Option<String>,
     pub system_prompt: Option<String>,
     pub harness_type: Option<String>,
@@ -552,6 +869,15 @@ pub async fn update_bot(
     let mut bot = get_bot(pool, workspace_id, bot_id).await?;
     if let Some(v) = patch.name {
         bot.name = v;
+    }
+    if let Some(raw_slug) = patch.slug {
+        let valid = validate_explicit_handle(&raw_slug)?;
+        if is_handle_taken(pool, workspace_id, &valid, Some(bot_id), None).await? {
+            return Err(CoreError::Conflict(format!(
+                "handle '@{valid}' is already in use in this workspace"
+            )));
+        }
+        bot.slug = valid;
     }
     if let Some(v) = patch.description {
         bot.description = v;
@@ -579,10 +905,11 @@ pub async fn update_bot(
     }
     bot.updated_at = now_rfc3339();
     sqlx::query(
-        "UPDATE bots SET name=?, description=?, system_prompt=?, harness_type=?, harness_model=?, harness_config_json=?, sandbox_provider=?, sandbox_config_json=?, status=?, updated_at=?
+        "UPDATE bots SET name=?, slug=?, description=?, system_prompt=?, harness_type=?, harness_model=?, harness_config_json=?, sandbox_provider=?, sandbox_config_json=?, status=?, updated_at=?
          WHERE workspace_id = ? AND id = ?",
     )
     .bind(&bot.name)
+    .bind(&bot.slug)
     .bind(&bot.description)
     .bind(&bot.system_prompt)
     .bind(&bot.harness_type)
@@ -611,6 +938,346 @@ pub async fn delete_bot(pool: &DbPool, workspace_id: &str, bot_id: &str) -> Resu
         return Err(CoreError::NotFound("bot not found".to_string()));
     }
     Ok(())
+}
+
+// ---------- Teams ----------
+
+pub struct CreateTeamParams<'a> {
+    pub workspace_id: &'a str,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub system_prompt: &'a str,
+    pub bot_ids: &'a [String],
+}
+
+#[derive(Default)]
+pub struct UpdateTeamParams {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub system_prompt: Option<String>,
+    pub bot_ids: Option<Vec<String>>,
+}
+
+async fn allocate_unique_team_slug(
+    pool: &DbPool,
+    workspace_id: &str,
+    name: &str,
+) -> Result<String> {
+    let base = slugify(name);
+    let (exists,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM teams WHERE workspace_id = ? AND slug = ?")
+            .bind(workspace_id)
+            .bind(&base)
+            .fetch_one(pool)
+            .await
+            .map_err(map_sqlx_err)?;
+    if exists == 0 {
+        return Ok(base);
+    }
+    for n in 2..=1000u32 {
+        let candidate = format!("{base}-{n}");
+        let (cnt,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM teams WHERE workspace_id = ? AND slug = ?")
+                .bind(workspace_id)
+                .bind(&candidate)
+                .fetch_one(pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        if cnt == 0 {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base}-{}", &new_id()[..6]))
+}
+
+pub async fn create_team(pool: &DbPool, params: CreateTeamParams<'_>) -> Result<TeamRow> {
+    if params.name.trim().is_empty() {
+        return Err(CoreError::InvalidInput("team name is required".to_string()));
+    }
+    if params.bot_ids.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "a team must include at least one bot".to_string(),
+        ));
+    }
+    // Validate all bots belong to this workspace (dedup preserving order)
+    let mut unique_bots = Vec::new();
+    for bid in params.bot_ids {
+        if !unique_bots.contains(bid) {
+            let _ = get_bot(pool, params.workspace_id, bid).await?;
+            unique_bots.push(bid.clone());
+        }
+    }
+
+    let id = new_id();
+    let now = now_rfc3339();
+    let slug = allocate_unique_team_slug(pool, params.workspace_id, params.name).await?;
+
+    let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
+    sqlx::query(
+        "INSERT INTO teams (id, workspace_id, name, slug, description, system_prompt, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(params.workspace_id)
+    .bind(params.name.trim())
+    .bind(&slug)
+    .bind(params.description)
+    .bind(params.system_prompt)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    for bid in &unique_bots {
+        sqlx::query("INSERT OR IGNORE INTO team_bots (team_id, bot_id, added_at) VALUES (?, ?, ?)")
+            .bind(&id)
+            .bind(bid)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+    }
+    tx.commit().await.map_err(map_sqlx_err)?;
+
+    get_team(pool, params.workspace_id, &id).await
+}
+
+pub async fn list_teams(pool: &DbPool, workspace_id: &str) -> Result<Vec<TeamRow>> {
+    sqlx::query_as("SELECT * FROM teams WHERE workspace_id = ? ORDER BY created_at ASC")
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+pub async fn get_team(pool: &DbPool, workspace_id: &str, team_id: &str) -> Result<TeamRow> {
+    sqlx::query_as("SELECT * FROM teams WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(team_id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+pub async fn list_team_bots(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+) -> Result<Vec<BotRow>> {
+    sqlx::query_as(
+        "SELECT b.*
+         FROM bots b
+         INNER JOIN team_bots tb ON tb.bot_id = b.id
+         INNER JOIN teams t ON t.id = tb.team_id
+         WHERE t.workspace_id = ? AND tb.team_id = ?
+         ORDER BY tb.added_at ASC, b.created_at ASC",
+    )
+    .bind(workspace_id)
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+pub async fn update_team(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+    patch: UpdateTeamParams,
+) -> Result<TeamRow> {
+    let mut team = get_team(pool, workspace_id, team_id).await?;
+    if let Some(name) = patch.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "team name cannot be empty".to_string(),
+            ));
+        }
+        team.name = trimmed.to_string();
+    }
+    if let Some(desc) = patch.description {
+        team.description = desc;
+    }
+    if let Some(sp) = patch.system_prompt {
+        team.system_prompt = sp;
+    }
+
+    let validated_bots = if let Some(bot_ids) = patch.bot_ids {
+        if bot_ids.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "a team must include at least one bot".to_string(),
+            ));
+        }
+        let mut unique = Vec::new();
+        for bid in bot_ids {
+            if !unique.contains(&bid) {
+                let _ = get_bot(pool, workspace_id, &bid).await?;
+                unique.push(bid);
+            }
+        }
+        Some(unique)
+    } else {
+        None
+    };
+
+    team.updated_at = now_rfc3339();
+    let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
+    sqlx::query(
+        "UPDATE teams SET name = ?, description = ?, system_prompt = ?, updated_at = ?
+         WHERE workspace_id = ? AND id = ?",
+    )
+    .bind(&team.name)
+    .bind(&team.description)
+    .bind(&team.system_prompt)
+    .bind(&team.updated_at)
+    .bind(workspace_id)
+    .bind(team_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    if let Some(bot_ids) = validated_bots {
+        sqlx::query("DELETE FROM team_bots WHERE team_id = ?")
+            .bind(team_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        for bid in &bot_ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO team_bots (team_id, bot_id, added_at) VALUES (?, ?, ?)",
+            )
+            .bind(team_id)
+            .bind(bid)
+            .bind(&team.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+    }
+    tx.commit().await.map_err(map_sqlx_err)?;
+    Ok(team)
+}
+
+pub async fn add_bot_to_team(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+    bot_id: &str,
+) -> Result<()> {
+    let _ = get_team(pool, workspace_id, team_id).await?;
+    let _ = get_bot(pool, workspace_id, bot_id).await?;
+    let now = now_rfc3339();
+    sqlx::query("INSERT OR IGNORE INTO team_bots (team_id, bot_id, added_at) VALUES (?, ?, ?)")
+        .bind(team_id)
+        .bind(bot_id)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    let _ = sqlx::query("UPDATE teams SET updated_at = ? WHERE workspace_id = ? AND id = ?")
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(team_id)
+        .execute(pool)
+        .await;
+    Ok(())
+}
+
+pub async fn remove_bot_from_team(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+    bot_id: &str,
+) -> Result<()> {
+    let _ = get_team(pool, workspace_id, team_id).await?;
+    let now = now_rfc3339();
+    sqlx::query("DELETE FROM team_bots WHERE team_id = ? AND bot_id = ?")
+        .bind(team_id)
+        .bind(bot_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    let _ = sqlx::query("UPDATE teams SET updated_at = ? WHERE workspace_id = ? AND id = ?")
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(team_id)
+        .execute(pool)
+        .await;
+    Ok(())
+}
+
+pub async fn delete_team(pool: &DbPool, workspace_id: &str, team_id: &str) -> Result<()> {
+    let res = sqlx::query("DELETE FROM teams WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(team_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    if res.rows_affected() == 0 {
+        return Err(CoreError::NotFound("team not found".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn create_team_thread(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+    title: &str,
+    origin: &str,
+    created_by_user_id: Option<&str>,
+) -> Result<ThreadRow> {
+    let _ = get_team(pool, workspace_id, team_id).await?;
+    let id = new_id();
+    let now = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO threads (id, workspace_id, bot_id, team_id, title, origin, created_by_user_id, created_at, updated_at)
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(workspace_id)
+    .bind(team_id)
+    .bind(title)
+    .bind(origin)
+    .bind(created_by_user_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    get_thread(pool, workspace_id, &id).await
+}
+
+pub async fn list_team_threads(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+) -> Result<Vec<ThreadRow>> {
+    sqlx::query_as(
+        "SELECT * FROM threads WHERE workspace_id = ? AND team_id = ? AND archived_at IS NULL ORDER BY updated_at DESC",
+    )
+    .bind(workspace_id)
+    .bind(team_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+pub async fn list_team_thread_ids(
+    pool: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM threads WHERE workspace_id = ? AND team_id = ?")
+            .bind(workspace_id)
+            .bind(team_id)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_err)?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 // ---------- Threads & Messages ----------
@@ -936,15 +1603,43 @@ pub async fn create_notification(
     body: &str,
     level: &str,
 ) -> Result<NotificationRow> {
+    create_targeted_notification(
+        pool,
+        workspace_id,
+        None,
+        bot_id,
+        None,
+        thread_id,
+        title,
+        body,
+        level,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_targeted_notification(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: Option<&str>,
+    bot_id: Option<&str>,
+    team_id: Option<&str>,
+    thread_id: Option<&str>,
+    title: &str,
+    body: &str,
+    level: &str,
+) -> Result<NotificationRow> {
     let id = new_id();
     let now = now_rfc3339();
     sqlx::query(
-        "INSERT INTO notifications (id, workspace_id, bot_id, thread_id, title, body, level, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO notifications (id, workspace_id, user_id, bot_id, team_id, thread_id, title, body, level, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(workspace_id)
+    .bind(user_id)
     .bind(bot_id)
+    .bind(team_id)
     .bind(thread_id)
     .bind(title)
     .bind(body)
@@ -976,6 +1671,25 @@ pub async fn list_notifications(
     .map_err(map_sqlx_err)
 }
 
+pub async fn list_notifications_for_user(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    limit: i64,
+) -> Result<Vec<NotificationRow>> {
+    sqlx::query_as(
+        "SELECT * FROM notifications
+         WHERE workspace_id = ? AND (user_id IS NULL OR user_id = ?)
+         ORDER BY created_at DESC LIMIT ?",
+    )
+    .bind(workspace_id)
+    .bind(user_id)
+    .bind(limit.clamp(1, 200))
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
 pub async fn mark_notification_read(
     pool: &DbPool,
     workspace_id: &str,
@@ -988,6 +1702,36 @@ pub async fn mark_notification_read(
     .bind(&now)
     .bind(workspace_id)
     .bind(notification_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    if res.rows_affected() == 0 {
+        return Err(CoreError::NotFound("notification not found".to_string()));
+    }
+    sqlx::query_as("SELECT * FROM notifications WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(notification_id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+pub async fn mark_notification_read_for_user(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    notification_id: &str,
+) -> Result<NotificationRow> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE notifications
+         SET read_at = COALESCE(read_at, ?)
+         WHERE workspace_id = ? AND id = ? AND (user_id IS NULL OR user_id = ?)",
+    )
+    .bind(&now)
+    .bind(workspace_id)
+    .bind(notification_id)
+    .bind(user_id)
     .execute(pool)
     .await
     .map_err(map_sqlx_err)?;
@@ -1146,7 +1890,7 @@ pub async fn create_routine(pool: &DbPool, p: CreateRoutineParams<'_>) -> Result
     let _ = get_bot(pool, p.workspace_id, p.bot_id).await?;
     if let Some(tid) = p.target_thread_id {
         let th = get_thread(pool, p.workspace_id, tid).await?;
-        if th.bot_id != p.bot_id {
+        if th.bot_id.as_deref() != Some(p.bot_id) {
             return Err(CoreError::InvalidInput(
                 "target_thread_id must belong to the same bot".to_string(),
             ));
@@ -1236,7 +1980,7 @@ pub async fn update_routine(
     if let Some(tid_opt) = target_thread_id {
         if let Some(tid) = tid_opt {
             let th = get_thread(pool, workspace_id, tid).await?;
-            if th.bot_id != r.bot_id {
+            if th.bot_id.as_deref() != Some(r.bot_id.as_str()) {
                 return Err(CoreError::InvalidInput(
                     "target_thread_id must belong to the same bot".to_string(),
                 ));
@@ -2872,5 +3616,208 @@ mod llm_provider_tests {
 
         delete_llm_provider(&pool, &ws.id, &p2.id).await.unwrap();
         assert!(get_llm_provider(&pool, &ws.id, &p2.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn teams_handles_team_threads_and_targeted_notifications() {
+        let pool = crate::connect_and_migrate(&crate::DbConfig::in_memory())
+            .await
+            .unwrap();
+        let (ws, owner) =
+            setup_initial_owner(&pool, "Acme", "alice@acme.test", "Alice Silva", "hash")
+                .await
+                .unwrap();
+        assert_eq!(owner.handle, "alice-silva");
+
+        let member = create_user_with_handle(
+            &pool,
+            &ws.id,
+            "bob@acme.test",
+            "Bob",
+            None,
+            "hash2",
+            "member",
+        )
+        .await
+        .unwrap();
+        assert_eq!(member.handle, "bob");
+
+        // Handle collision across users and bots is avoided automatically
+        let bot_bob = create_bot(
+            &pool,
+            CreateBotParams {
+                workspace_id: &ws.id,
+                name: "Bob",
+                description: "Builder",
+                system_prompt: "",
+                harness_type: "emulator",
+                harness_model: None,
+                harness_config_json: "{}",
+                sandbox_provider: "none",
+                sandbox_config_json: "{}",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bot_bob.slug, "bob-2");
+
+        // Reserved handle rejected
+        assert!(validate_explicit_handle("all").is_err());
+        assert!(
+            update_user_profile(&pool, &ws.id, &member.id, None, Some("all"))
+                .await
+                .is_err()
+        );
+        // Cross-table collision rejected on explicit update
+        assert!(
+            update_user_profile(&pool, &ws.id, &member.id, None, Some("bob-2"))
+                .await
+                .is_err()
+        );
+
+        let bot_rev = create_bot_with_slug(
+            &pool,
+            CreateBotParams {
+                workspace_id: &ws.id,
+                name: "Code Reviewer",
+                description: "Reviews PRs",
+                system_prompt: "",
+                harness_type: "emulator",
+                harness_model: None,
+                harness_config_json: "{}",
+                sandbox_provider: "none",
+                sandbox_config_json: "{}",
+            },
+            Some("reviewer"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bot_rev.slug, "reviewer");
+
+        // Team creation requires >= 1 bot
+        assert!(
+            create_team(
+                &pool,
+                CreateTeamParams {
+                    workspace_id: &ws.id,
+                    name: "Empty",
+                    description: "",
+                    system_prompt: "",
+                    bot_ids: &[],
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        let team = create_team(
+            &pool,
+            CreateTeamParams {
+                workspace_id: &ws.id,
+                name: "Engineering",
+                description: "Core eng team",
+                system_prompt: "Collaborate carefully",
+                bot_ids: &[bot_bob.id.clone(), bot_rev.id.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(team.slug, "engineering");
+        let members = list_team_bots(&pool, &ws.id, &team.id).await.unwrap();
+        assert_eq!(members.len(), 2);
+
+        // Team thread
+        let thread =
+            create_team_thread(&pool, &ws.id, &team.id, "Sprint 1", "chat", Some(&owner.id))
+                .await
+                .unwrap();
+        assert_eq!(thread.team_id.as_deref(), Some(team.id.as_str()));
+        assert_eq!(thread.bot_id, None);
+        assert_eq!(
+            list_team_threads(&pool, &ws.id, &team.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Routines reject team threads as targets
+        assert!(
+            create_routine(
+                &pool,
+                CreateRoutineParams {
+                    workspace_id: &ws.id,
+                    bot_id: &bot_bob.id,
+                    name: "Bad",
+                    prompt: "Hi",
+                    trigger_type: "cron",
+                    cron_expr: Some("0 * * * *"),
+                    timezone: "UTC",
+                    run_at: None,
+                    encrypted_webhook_secret_blob: None,
+                    target_thread_id: Some(&thread.id),
+                    enabled: true,
+                    timeout_secs: 60,
+                    next_run_at: None,
+                    created_by: "user",
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // Targeted notification visibility
+        let _n_bob = create_targeted_notification(
+            &pool,
+            &ws.id,
+            Some(&member.id),
+            Some(&bot_rev.id),
+            Some(&team.id),
+            Some(&thread.id),
+            "Mentioned by Reviewer",
+            "Hey @bob",
+            "info",
+        )
+        .await
+        .unwrap();
+        let _n_global = create_notification(
+            &pool,
+            &ws.id,
+            Some(&bot_bob.id),
+            None,
+            "Global",
+            "Hi",
+            "info",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list_notifications_for_user(&pool, &ws.id, &owner.id, 20)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_notifications_for_user(&pool, &ws.id, &member.id, 20)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Deleting a bot preserves team & team threads
+        delete_bot(&pool, &ws.id, &bot_bob.id).await.unwrap();
+        assert_eq!(
+            list_team_bots(&pool, &ws.id, &team.id).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            list_team_threads(&pool, &ws.id, &team.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

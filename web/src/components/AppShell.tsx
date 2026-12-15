@@ -5,6 +5,7 @@ import {
   BookOpen,
   Brain,
   Clock,
+  FolderOpen,
   LogOut,
   Menu,
   MessageSquare,
@@ -20,12 +21,14 @@ import {
   Settings,
   Sun,
   Trash2,
+  Users,
 } from "lucide-react";
 import {
   api,
   extractErrorMessage,
   type AuthStatusResponse,
   type BotResponse,
+  type TeamResponse,
   type ThreadRow,
 } from "@/api/client";
 import { BotFormDialog } from "@/components/BotFormDialog";
@@ -36,6 +39,8 @@ import { ComputerPanel } from "@/components/ComputerPanel";
 import { MemoryPanel } from "@/components/MemoryPanel";
 import { NotificationsPopover } from "@/components/NotificationsPopover";
 import { RoutinesPanel } from "@/components/RoutinesPanel";
+import { TeamFormDialog } from "@/components/TeamFormDialog";
+import { TeamFilesPanel, TeamMembersPanel } from "@/components/TeamPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -53,6 +58,7 @@ import { SkillsPage } from "@/pages/SkillsPage";
 import { SystemSettingsPage, type SystemSettingsTab } from "@/pages/SystemSettingsPage";
 
 type RightTab = "computer" | "routines" | "memory" | "skills";
+type TeamRightTab = "members" | "files";
 type MobileTab = "chat" | "computer" | "routines" | "settings";
 
 function SandboxDot({ status, provider }: { status?: string; provider?: string }) {
@@ -86,6 +92,8 @@ function SandboxDot({ status, provider }: { status?: string; provider?: string }
 interface WorkspaceShellProps {
   auth: AuthStatusResponse;
   routeBotId?: string;
+  routeTeamId?: string;
+  routeThreadId?: string;
   settingsView?: "integrations" | "skills" | "system" | null;
   systemSettingsTab?: SystemSettingsTab;
   initialSkillId?: string;
@@ -108,6 +116,8 @@ function useIsDesktop(): boolean {
 export function WorkspaceShell({
   auth,
   routeBotId,
+  routeTeamId,
+  routeThreadId,
   settingsView = null,
   systemSettingsTab,
   initialSkillId,
@@ -121,20 +131,30 @@ export function WorkspaceShell({
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<RightTab>("computer");
+  const [teamRightTab, setTeamRightTab] = useState<TeamRightTab>("members");
   const [mobileTab, setMobileTab] = useState<MobileTab>(settingsView ? "settings" : "chat");
   const [mobileRoutinesSubtab, setMobileRoutinesSubtab] = useState<"routines" | "memory" | "skills">(
     "routines",
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(routeThreadId ?? null);
   const [botDialogOpen, setBotDialogOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotResponse | null>(null);
   const [confirmDeleteBot, setConfirmDeleteBot] = useState<BotResponse | null>(null);
   const [deletingBotId, setDeletingBotId] = useState<string | null>(null);
   const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
+  const [teamDialogOpen, setTeamDialogOpen] = useState(false);
+  const [editingTeam, setEditingTeam] = useState<TeamResponse | null>(null);
+  const [confirmDeleteTeam, setConfirmDeleteTeam] = useState<TeamResponse | null>(null);
+  const [deletingTeamId, setDeletingTeamId] = useState<string | null>(null);
+  const [deleteTeamError, setDeleteTeamError] = useState<string | null>(null);
   const [confirmDeleteThread, setConfirmDeleteThread] = useState<ThreadRow | null>(null);
   const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
   const [deleteThreadError, setDeleteThreadError] = useState<string | null>(null);
+  const [mentionInsertion, setMentionInsertion] = useState<{
+    handle: string;
+    nonce: number;
+  } | null>(null);
 
   const healthQuery = useQuery({
     queryKey: ["health"],
@@ -154,20 +174,57 @@ export function WorkspaceShell({
     refetchInterval: 5000,
   });
 
-  const bots = botsQuery.data ?? [];
-  const activeBot: BotResponse | null =
-    (routeBotId ? bots.find((b) => b.id === routeBotId) : null) ?? bots[0] ?? null;
+  const teamsQuery = useQuery({
+    queryKey: ["teams"],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/api/teams");
+      if (error) throw error;
+      return data ?? [];
+    },
+    refetchInterval: 5000,
+  });
 
-  // Sync mobileTab when route changes to settings vs bot
+  const workspaceMembersQuery = useQuery({
+    queryKey: ["workspace", "members"],
+    queryFn: async () => {
+      const { data } = await api.GET("/api/workspace/members");
+      return data ?? [];
+    },
+  });
+
+  const bots = botsQuery.data ?? [];
+  const teams = teamsQuery.data ?? [];
+  const workspaceMembers = workspaceMembersQuery.data ?? [];
+
+  const isTeamView = Boolean(routeTeamId);
+  const activeTeam: TeamResponse | null = routeTeamId
+    ? teams.find((t) => t.id === routeTeamId) ?? null
+    : null;
+  const activeBot: BotResponse | null = isTeamView
+    ? null
+    : (routeBotId ? bots.find((b) => b.id === routeBotId) : null) ?? bots[0] ?? null;
+
+  // Sync selectedThreadId when navigating directly to a thread URL (e.g. via notification deep-link)
+  useEffect(() => {
+    if (routeThreadId) {
+      setSelectedThreadId(routeThreadId);
+    }
+  }, [routeThreadId]);
+
+  // Sync mobileTab when route changes to settings vs bot/team
   useEffect(() => {
     if (settingsView) {
       setMobileTab("settings");
-    } else if (location.pathname.startsWith("/bots/") || location.pathname === "/") {
+    } else if (
+      location.pathname.startsWith("/bots/") ||
+      location.pathname.startsWith("/teams/") ||
+      location.pathname === "/"
+    ) {
       setMobileTab((prev) => (prev === "settings" ? "chat" : prev));
     }
   }, [settingsView, location.pathname]);
 
-  const threadsQuery = useQuery({
+  const botThreadsQuery = useQuery({
     queryKey: ["threads", activeBot?.id],
     enabled: Boolean(activeBot?.id) && deletingBotId !== activeBot?.id,
     queryFn: async ({ signal }) => {
@@ -181,24 +238,69 @@ export function WorkspaceShell({
     refetchInterval: 5000,
   });
 
-  const threads = threadsQuery.data ?? [];
+  const teamThreadsQuery = useQuery({
+    queryKey: ["team-threads", activeTeam?.id],
+    enabled: Boolean(activeTeam?.id) && deletingTeamId !== activeTeam?.id,
+    queryFn: async ({ signal }) => {
+      const { data, error } = await api.GET("/api/teams/{id}/threads", {
+        params: { path: { id: activeTeam!.id } },
+        signal,
+      });
+      if (error) throw error;
+      return data ?? [];
+    },
+    refetchInterval: 5000,
+  });
 
-  // Select first thread when switching bots or when threads load
+  const threads = activeTeam ? (teamThreadsQuery.data ?? []) : (botThreadsQuery.data ?? []);
+
+  // Select first thread when switching bots/teams or when threads load (respecting routeThreadId)
   useEffect(() => {
-    if (!activeBot) {
+    if (!activeBot && !activeTeam) {
       setSelectedThreadId(null);
+      return;
+    }
+    if (routeThreadId && threads.some((t) => t.id === routeThreadId)) {
+      if (selectedThreadId !== routeThreadId) {
+        setSelectedThreadId(routeThreadId);
+      }
       return;
     }
     if (selectedThreadId && threads.some((t) => t.id === selectedThreadId)) {
       return;
     }
-    setSelectedThreadId(threads[0]?.id ?? null);
-  }, [activeBot?.id, threads, selectedThreadId]);
+    if (!routeThreadId) {
+      setSelectedThreadId(threads[0]?.id ?? null);
+    }
+  }, [activeBot?.id, activeTeam?.id, threads, selectedThreadId, routeThreadId]);
 
   const activeThread: ThreadRow | null =
-    threads.find((t) => t.id === selectedThreadId) ?? threads[0] ?? null;
+    threads.find((t) => t.id === selectedThreadId) ??
+    (routeThreadId ? threads.find((t) => t.id === routeThreadId) : null) ??
+    threads[0] ??
+    null;
 
   async function handleCreateThread(): Promise<ThreadRow | null> {
+    if (activeTeam) {
+      const { data, error } = await api.POST("/api/teams/{id}/threads", {
+        params: { path: { id: activeTeam.id } },
+        body: { title: "New Chat" },
+      });
+      if (error || !data) return null;
+      qc.setQueryData<ThreadRow[]>(["team-threads", activeTeam.id], (prev) => [
+        data,
+        ...(prev ?? []).filter((t) => t.id !== data.id),
+      ]);
+      setSelectedThreadId(data.id);
+      void navigate({
+        to: "/teams/$teamId/threads/$threadId",
+        params: { teamId: activeTeam.id, threadId: data.id },
+      });
+      setMobileTab("chat");
+      setDrawerOpen(false);
+      void qc.invalidateQueries({ queryKey: ["team-threads", activeTeam.id] });
+      return data;
+    }
     if (!activeBot) return null;
     const { data, error } = await api.POST("/api/bots/{id}/threads", {
       params: { path: { id: activeBot.id } },
@@ -211,7 +313,10 @@ export function WorkspaceShell({
     ]);
     setSelectedThreadId(data.id);
     if (settingsView) {
-      void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+      void navigate({
+        to: "/bots/$botId/threads/$threadId",
+        params: { botId: activeBot.id, threadId: data.id },
+      });
     }
     setMobileTab("chat");
     setDrawerOpen(false);
@@ -226,13 +331,51 @@ export function WorkspaceShell({
     void navigate({ to: "/bots/$botId", params: { botId: bot.id } });
   }
 
+  function handleSelectTeam(team: TeamResponse) {
+    setSelectedThreadId(null);
+    setMobileTab("chat");
+    setDrawerOpen(false);
+    void navigate({ to: "/teams/$teamId", params: { teamId: team.id } });
+  }
+
   function handleSelectThread(threadId: string) {
     setSelectedThreadId(threadId);
     setMobileTab("chat");
     setDrawerOpen(false);
-    if (settingsView && activeBot) {
-      void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
+    if (activeTeam) {
+      void navigate({
+        to: "/teams/$teamId/threads/$threadId",
+        params: { teamId: activeTeam.id, threadId },
+      });
+    } else if (activeBot) {
+      void navigate({
+        to: "/bots/$botId/threads/$threadId",
+        params: { botId: activeBot.id, threadId },
+      });
     }
+  }
+
+  function handleMentionHandle(handle: string) {
+    setMentionInsertion({ handle, nonce: Date.now() });
+    setMobileTab("chat");
+  }
+
+  function openNewTeam() {
+    setEditingTeam(null);
+    setTeamDialogOpen(true);
+    setDrawerOpen(false);
+  }
+
+  function openEditTeam(team: TeamResponse) {
+    setEditingTeam(team);
+    setTeamDialogOpen(true);
+    setDrawerOpen(false);
+  }
+
+  function requestDeleteTeam(team: TeamResponse) {
+    setDeleteTeamError(null);
+    setConfirmDeleteTeam(team);
+    setDrawerOpen(false);
   }
 
   async function handleLogout() {
@@ -326,10 +469,70 @@ export function WorkspaceShell({
     }
   }
 
+  async function handleConfirmDeleteTeam() {
+    if (!confirmDeleteTeam || deletingTeamId) return;
+    const target = confirmDeleteTeam;
+    setDeleteTeamError(null);
+    setDeletingTeamId(target.id);
+    try {
+      await qc.cancelQueries({ queryKey: ["team-threads", target.id] });
+      const cachedThreads = qc.getQueryData<ThreadRow[]>(["team-threads", target.id]) ?? [];
+      for (const t of cachedThreads) {
+        await qc.cancelQueries({ queryKey: ["threads", t.id] });
+      }
+      const { error } = await api.DELETE("/api/teams/{id}", {
+        params: { path: { id: target.id } },
+      });
+      if (error) {
+        setDeleteTeamError(await extractErrorMessage(error, "Failed to delete team"));
+        return;
+      }
+      const remainingTeams = (qc.getQueryData<TeamResponse[]>(["teams"]) ?? teams).filter(
+        (t) => t.id !== target.id,
+      );
+      qc.setQueryData<TeamResponse[]>(["teams"], remainingTeams);
+      qc.removeQueries({ queryKey: ["team-threads", target.id] });
+      qc.removeQueries({ queryKey: ["teams", target.id] });
+      for (const t of cachedThreads) {
+        qc.removeQueries({ queryKey: ["threads", t.id] });
+      }
+      if (editingTeam?.id === target.id) {
+        setTeamDialogOpen(false);
+        setEditingTeam(null);
+      }
+      if (activeTeam?.id === target.id || routeTeamId === target.id) {
+        setSelectedThreadId(null);
+        if (!settingsView) {
+          if (remainingTeams.length > 0) {
+            void navigate({
+              to: "/teams/$teamId",
+              params: { teamId: remainingTeams[0].id },
+              replace: true,
+            });
+          } else if (bots.length > 0) {
+            void navigate({
+              to: "/bots/$botId",
+              params: { botId: bots[0].id },
+              replace: true,
+            });
+          } else {
+            void navigate({ to: "/", replace: true });
+          }
+        }
+      }
+      setConfirmDeleteTeam(null);
+      void qc.invalidateQueries({ queryKey: ["teams"] });
+      void qc.invalidateQueries({ queryKey: ["notifications"] });
+    } finally {
+      setDeletingTeamId(null);
+    }
+  }
+
   async function handleConfirmDeleteThread() {
     if (!confirmDeleteThread || deletingThreadId) return;
     const target = confirmDeleteThread;
     const botId = target.bot_id;
+    const teamId = target.team_id;
     setDeleteThreadError(null);
     setDeletingThreadId(target.id);
     try {
@@ -343,17 +546,32 @@ export function WorkspaceShell({
         return;
       }
 
+      const listKey = teamId ? ["team-threads", teamId] : ["threads", botId];
       const remainingThreads = (
-        qc.getQueryData<ThreadRow[]>(["threads", botId]) ?? threads
+        qc.getQueryData<ThreadRow[]>(listKey) ?? threads
       ).filter((t) => t.id !== target.id);
-      qc.setQueryData<ThreadRow[]>(["threads", botId], remainingThreads);
+      qc.setQueryData<ThreadRow[]>(listKey, remainingThreads);
       qc.removeQueries({ queryKey: ["threads", target.id] });
 
       if (selectedThreadId === target.id) {
-        setSelectedThreadId(remainingThreads[0]?.id ?? null);
+        const nextThreadId = remainingThreads[0]?.id ?? null;
+        setSelectedThreadId(nextThreadId);
+        if (teamId) {
+          if (nextThreadId) {
+            void navigate({
+              to: "/teams/$teamId/threads/$threadId",
+              params: { teamId, threadId: nextThreadId },
+              replace: true,
+            });
+          } else {
+            void navigate({ to: "/teams/$teamId", params: { teamId }, replace: true });
+          }
+        } else if (botId && routeThreadId === target.id) {
+          void navigate({ to: "/bots/$botId", params: { botId }, replace: true });
+        }
       }
       setConfirmDeleteThread(null);
-      void qc.invalidateQueries({ queryKey: ["threads", botId] });
+      void qc.invalidateQueries({ queryKey: listKey });
       void qc.invalidateQueries({ queryKey: ["notifications"] });
     } finally {
       setDeletingThreadId(null);
@@ -508,8 +726,113 @@ export function WorkspaceShell({
           </div>
         </div>
 
+        {/* Teams Section */}
+        <div className="space-y-1.5 border-t pt-2.5">
+          {!isCollapsed ? (
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Teams
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-1.5 text-xs"
+                data-testid={isDrawer ? "drawer-new-team-btn" : "new-team-btn"}
+                onClick={openNewTeam}
+                disabled={bots.length === 0}
+                title={bots.length === 0 ? "Create a bot first" : "Create a new team"}
+              >
+                <Plus className="h-3.5 w-3.5 mr-0.5" />
+                New
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="w-full h-8"
+              onClick={openNewTeam}
+              disabled={bots.length === 0}
+              title="New Team"
+            >
+              <Users className="h-4 w-4" />
+            </Button>
+          )}
+
+          <div className="space-y-0.5 max-h-36 overflow-y-auto">
+            {teams.map((t) => {
+              const isActive = !settingsView && activeTeam?.id === t.id;
+              return (
+                <div
+                  key={t.id}
+                  className={`group flex items-center gap-1.5 rounded-md py-1.5 text-sm transition-colors ${
+                    isCollapsed ? "justify-center px-1" : "px-2"
+                  } ${
+                    isActive
+                      ? "bg-accent text-accent-foreground font-medium"
+                      : "hover:bg-accent/60 text-foreground"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    className={`flex flex-1 items-center gap-2 min-w-0 cursor-pointer ${
+                      isCollapsed ? "justify-center" : "text-left"
+                    }`}
+                    onClick={() => handleSelectTeam(t)}
+                    title={isCollapsed ? t.name : undefined}
+                    data-testid={`team-item-${t.id}`}
+                  >
+                    <Users className="h-3.5 w-3.5 shrink-0 text-primary" />
+                    {!isCollapsed ? (
+                      <>
+                        <span className="truncate">{t.name}</span>
+                        <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">
+                          {t.bots.length}
+                        </Badge>
+                      </>
+                    ) : null}
+                  </button>
+                  {!isCollapsed ? (
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`Edit ${t.name}`}
+                        title={`Edit ${t.name}`}
+                        data-testid={
+                          isDrawer ? `drawer-edit-team-btn-${t.id}` : `edit-team-btn-${t.id}`
+                        }
+                        className="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-background/60 cursor-pointer"
+                        onClick={() => openEditTeam(t)}
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete ${t.name}`}
+                        title={`Delete ${t.name}`}
+                        data-testid={
+                          isDrawer ? `drawer-delete-team-btn-${t.id}` : `delete-team-btn-${t.id}`
+                        }
+                        className="opacity-60 hover:opacity-100 hover:text-destructive p-0.5 rounded hover:bg-background/60 cursor-pointer"
+                        onClick={() => requestDeleteTeam(t)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+            {teams.length === 0 && !isCollapsed ? (
+              <p className="px-2 py-1 text-xs text-muted-foreground">No teams yet.</p>
+            ) : null}
+          </div>
+        </div>
+
         {/* Threads Section */}
-        {activeBot && !isCollapsed ? (
+        {(activeBot || activeTeam) && !isCollapsed ? (
           <div className="flex-1 min-h-0 flex flex-col space-y-1.5 border-t pt-2.5">
             <div className="flex items-center justify-between px-1">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -741,6 +1064,16 @@ export function WorkspaceShell({
                     ? "Skills"
                     : "System Settings"}
               </span>
+            ) : activeTeam ? (
+              <div className="flex items-center gap-2 min-w-0">
+                <Users className="h-4 w-4 text-primary shrink-0" />
+                <span className="font-semibold text-sm truncate" data-testid="active-team-name">
+                  {activeTeam.name}
+                </span>
+                <Badge variant="outline" className="hidden sm:inline-flex text-[10px]">
+                  {activeTeam.bots.length} {activeTeam.bots.length === 1 ? "bot" : "bots"}
+                </Badge>
+              </div>
             ) : activeBot ? (
               <div className="flex items-center gap-2 min-w-0">
                 <SandboxDot status={activeBot.sandbox_state} provider={activeBot.sandbox_provider} />
@@ -757,7 +1090,7 @@ export function WorkspaceShell({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {!settingsView && activeBot ? (
+            {!settingsView && (activeBot || activeTeam) ? (
               <Button
                 type="button"
                 variant="outline"
@@ -774,7 +1107,7 @@ export function WorkspaceShell({
                 ) : (
                   <>
                     <PanelRightOpen className="h-3.5 w-3.5 mr-1" />
-                    Computer &amp; Tools
+                    {activeTeam ? "Members & Files" : "Computer & Tools"}
                   </>
                 )}
               </Button>
@@ -811,6 +1144,72 @@ export function WorkspaceShell({
             <div className="flex-1 overflow-y-auto">
               <SystemSettingsPage auth={auth} tab={systemSettingsTab} />
             </div>
+          ) : activeTeam ? (
+            <>
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+                <ChatPanel
+                  team={activeTeam}
+                  allBots={bots}
+                  workspaceMembers={workspaceMembers}
+                  thread={activeThread}
+                  onCreateThread={handleCreateThread}
+                  onDeleteThread={requestDeleteThread}
+                  suspendStream={
+                    deletingTeamId === activeTeam.id ||
+                    (Boolean(activeThread?.id) && deletingThreadId === activeThread?.id)
+                  }
+                  onOpenSystemSettings={openSystemSettings}
+                  mentionInsertion={mentionInsertion}
+                />
+              </div>
+
+              {rightOpen ? (
+                <section
+                  className="w-[40%] max-w-[560px] min-w-[340px] border-l flex flex-col min-h-0 bg-card/20"
+                  data-testid="desktop-team-right-pane"
+                >
+                  <div className="border-b px-2 py-1.5 flex items-center gap-1 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={teamRightTab === "members" ? "secondary" : "ghost"}
+                      className="h-7 text-xs flex-1"
+                      data-testid="right-tab-members"
+                      onClick={() => setTeamRightTab("members")}
+                    >
+                      <Users className="h-3.5 w-3.5 mr-1" />
+                      Members ({activeTeam.bots.length})
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={teamRightTab === "files" ? "secondary" : "ghost"}
+                      className="h-7 text-xs flex-1"
+                      data-testid="right-tab-files"
+                      onClick={() => setTeamRightTab("files")}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 mr-1" />
+                      Files
+                    </Button>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-hidden">
+                    {teamRightTab === "members" ? (
+                      <TeamMembersPanel
+                        team={activeTeam}
+                        allBots={bots}
+                        onMentionHandle={handleMentionHandle}
+                        onOpenBot={(botId) =>
+                          void navigate({ to: "/bots/$botId", params: { botId } })
+                        }
+                        onEditTeam={openEditTeam}
+                      />
+                    ) : (
+                      <TeamFilesPanel teamId={activeTeam.id} />
+                    )}
+                  </div>
+                </section>
+              ) : null}
+            </>
           ) : !activeBot ? (
             emptyBotCard
           ) : (
@@ -957,6 +1356,33 @@ export function WorkspaceShell({
                 )}
               </div>
             </div>
+          ) : activeTeam ? (
+            mobileTab === "chat" ? (
+              <ChatPanel
+                team={activeTeam}
+                allBots={bots}
+                workspaceMembers={workspaceMembers}
+                thread={activeThread}
+                onCreateThread={handleCreateThread}
+                onDeleteThread={requestDeleteThread}
+                suspendStream={
+                  deletingTeamId === activeTeam.id ||
+                  (Boolean(activeThread?.id) && deletingThreadId === activeThread?.id)
+                }
+                onOpenSystemSettings={openSystemSettings}
+                mentionInsertion={mentionInsertion}
+              />
+            ) : mobileTab === "computer" ? (
+              <TeamMembersPanel
+                team={activeTeam}
+                allBots={bots}
+                onMentionHandle={handleMentionHandle}
+                onOpenBot={(botId) => void navigate({ to: "/bots/$botId", params: { botId } })}
+                onEditTeam={openEditTeam}
+              />
+            ) : (
+              <TeamFilesPanel teamId={activeTeam.id} />
+            )
           ) : !activeBot ? (
             emptyBotCard
           ) : mobileTab === "chat" ? (
@@ -1047,7 +1473,9 @@ export function WorkspaceShell({
             onClick={() => {
               setMobileTab("chat");
               if (settingsView) {
-                if (activeBot) {
+                if (activeTeam) {
+                  void navigate({ to: "/teams/$teamId", params: { teamId: activeTeam.id } });
+                } else if (activeBot) {
                   void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
                 } else {
                   void navigate({ to: "/" });
@@ -1070,7 +1498,9 @@ export function WorkspaceShell({
             onClick={() => {
               setMobileTab("computer");
               if (settingsView) {
-                if (activeBot) {
+                if (activeTeam) {
+                  void navigate({ to: "/teams/$teamId", params: { teamId: activeTeam.id } });
+                } else if (activeBot) {
                   void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
                 } else {
                   void navigate({ to: "/" });
@@ -1083,8 +1513,17 @@ export function WorkspaceShell({
                 : "text-muted-foreground"
             }`}
           >
-            <Monitor className="h-4 w-4" />
-            <span>Computer</span>
+            {activeTeam ? (
+              <>
+                <Users className="h-4 w-4" />
+                <span>Members</span>
+              </>
+            ) : (
+              <>
+                <Monitor className="h-4 w-4" />
+                <span>Computer</span>
+              </>
+            )}
           </button>
 
           <button
@@ -1093,7 +1532,9 @@ export function WorkspaceShell({
             onClick={() => {
               setMobileTab("routines");
               if (settingsView) {
-                if (activeBot) {
+                if (activeTeam) {
+                  void navigate({ to: "/teams/$teamId", params: { teamId: activeTeam.id } });
+                } else if (activeBot) {
                   void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
                 } else {
                   void navigate({ to: "/" });
@@ -1106,8 +1547,17 @@ export function WorkspaceShell({
                 : "text-muted-foreground"
             }`}
           >
-            <Clock className="h-4 w-4" />
-            <span>Routines</span>
+            {activeTeam ? (
+              <>
+                <FolderOpen className="h-4 w-4" />
+                <span>Files</span>
+              </>
+            ) : (
+              <>
+                <Clock className="h-4 w-4" />
+                <span>Routines</span>
+              </>
+            )}
           </button>
 
           <button
@@ -1152,6 +1602,67 @@ export function WorkspaceShell({
           setMobileTab("chat");
         }}
       />
+
+      {/* Team Create / Edit Modal */}
+      <TeamFormDialog
+        open={teamDialogOpen}
+        onOpenChange={setTeamDialogOpen}
+        bots={bots}
+        editingTeam={editingTeam}
+        onDeleteTeam={requestDeleteTeam}
+        onSaved={(saved) => {
+          void navigate({ to: "/teams/$teamId", params: { teamId: saved.id } });
+          setMobileTab("chat");
+        }}
+      />
+
+      {/* Confirm Delete Team Modal */}
+      <Dialog
+        open={Boolean(confirmDeleteTeam)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deletingTeamId) {
+            setConfirmDeleteTeam(null);
+            setDeleteTeamError(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md" data-testid="delete-team-dialog">
+          <DialogHeader>
+            <DialogTitle>Delete team &ldquo;{confirmDeleteTeam?.name}&rdquo;?</DialogTitle>
+            <DialogDescription>
+              This permanently deletes the team, all of its shared threads and messages, and the
+              team&apos;s shared file workspace. Member bots themselves are not deleted.
+            </DialogDescription>
+          </DialogHeader>
+          {deleteTeamError ? (
+            <p className="text-xs text-destructive mb-3" role="alert">
+              {deleteTeamError}
+            </p>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={Boolean(deletingTeamId)}
+              onClick={() => {
+                setConfirmDeleteTeam(null);
+                setDeleteTeamError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={Boolean(deletingTeamId)}
+              data-testid="confirm-delete-team-btn"
+              onClick={() => void handleConfirmDeleteTeam()}
+            >
+              {deletingTeamId ? "Deleting..." : "Delete Team"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Confirm Delete Bot Modal */}
       <Dialog

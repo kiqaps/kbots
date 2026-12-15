@@ -39,6 +39,8 @@ pub struct InternalMcpTokenClaims {
     pub sandbox_available: bool,
     #[serde(default)]
     pub turn_id: Option<String>,
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 pub fn mint_internal_mcp_token(
@@ -79,6 +81,29 @@ pub fn mint_internal_mcp_token_for_turn(
     ttl: Duration,
     sandbox_available: bool,
 ) -> Result<String> {
+    mint_internal_mcp_token_for_team_turn(
+        cipher,
+        workspace_id,
+        bot_id,
+        thread_id,
+        None,
+        turn_id,
+        ttl,
+        sandbox_available,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mint_internal_mcp_token_for_team_turn(
+    cipher: &SecretCipher,
+    workspace_id: &str,
+    bot_id: &str,
+    thread_id: &str,
+    team_id: Option<&str>,
+    turn_id: Option<&str>,
+    ttl: Duration,
+    sandbox_available: bool,
+) -> Result<String> {
     let claims = InternalMcpTokenClaims {
         workspace_id: workspace_id.to_string(),
         bot_id: bot_id.to_string(),
@@ -86,6 +111,7 @@ pub fn mint_internal_mcp_token_for_turn(
         exp_unix: Utc::now().timestamp() + (ttl.as_secs() as i64).max(1),
         sandbox_available,
         turn_id: turn_id.map(String::from),
+        team_id: team_id.map(String::from),
     };
     let val = serde_json::to_value(&claims).map_err(|e| CoreError::Crypto(e.to_string()))?;
     let blob = cipher.encrypt_json(&val)?;
@@ -314,6 +340,94 @@ pub async fn handle_internal_mcp(
                         }
                     }),
                 ]);
+            }
+            if claims.team_id.is_some() {
+                tools.extend([
+                    json!({
+                        "name": "team_file_list",
+                        "description": "List files and directories inside this team's shared workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Optional relative directory path inside the team workspace (default: root)" }
+                            }
+                        }
+                    }),
+                    json!({
+                        "name": "team_file_read",
+                        "description": "Read a text file from this team's shared workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path inside the team workspace" }
+                            },
+                            "required": ["path"]
+                        }
+                    }),
+                    json!({
+                        "name": "team_file_write",
+                        "description": "Create or overwrite a text file in this team's shared workspace (parent directories are created automatically)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file path inside the team workspace" },
+                                "content": { "type": "string", "description": "File content to write" }
+                            },
+                            "required": ["path", "content"]
+                        }
+                    }),
+                    json!({
+                        "name": "team_file_delete",
+                        "description": "Delete a file or directory from this team's shared workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Relative file or directory path inside the team workspace" }
+                            },
+                            "required": ["path"]
+                        }
+                    }),
+                    json!({
+                        "name": "team_file_move",
+                        "description": "Move or rename a file or directory inside this team's shared workspace",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "from": { "type": "string", "description": "Current relative path inside the team workspace" },
+                                "to": { "type": "string", "description": "New relative path inside the team workspace" }
+                            },
+                            "required": ["from", "to"]
+                        }
+                    }),
+                ]);
+                if include_sandbox_tools {
+                    tools.extend([
+                        json!({
+                            "name": "team_file_push_from_sandbox",
+                            "description": "Copy a file (text or binary) from this bot's Computer (/home/cua/workspace) into the team's shared workspace",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "sandbox_path": { "type": "string", "description": "Relative file path inside /home/cua/workspace" },
+                                    "team_path": { "type": "string", "description": "Destination relative file path inside the team shared workspace" }
+                                },
+                                "required": ["sandbox_path", "team_path"]
+                            }
+                        }),
+                        json!({
+                            "name": "team_file_pull_to_sandbox",
+                            "description": "Copy a file (text or binary) from the team's shared workspace into this bot's Computer (/home/cua/workspace)",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "team_path": { "type": "string", "description": "Source relative file path inside the team shared workspace" },
+                                    "sandbox_path": { "type": "string", "description": "Destination relative file path inside /home/cua/workspace" }
+                                },
+                                "required": ["team_path", "sandbox_path"]
+                            }
+                        }),
+                    ]);
+                }
             }
             tools.extend([
                 json!({
@@ -627,6 +741,8 @@ async fn dispatch_internal_tool(
             | "sandbox_file_read"
             | "sandbox_file_write"
             | "sandbox_file_delete"
+            | "team_file_push_from_sandbox"
+            | "team_file_pull_to_sandbox"
     );
     if is_sandbox_tool {
         if !claims.sandbox_available {
@@ -1013,6 +1129,223 @@ async fn dispatch_internal_tool(
             Ok(res.format_mcp_output())
         }
 
+        // ---------- Team Shared Workspace Tools ----------
+        "team_file_list" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_list is only available inside a team thread".to_string(),
+                )
+            })?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let entries = tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.list_files(&path)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("team_file_list task failed: {e}")))??;
+            Ok(serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string()))
+        }
+        "team_file_read" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_read is only available inside a team thread".to_string(),
+                )
+            })?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("team_file_read requires 'path'".to_string())
+                })?
+                .to_string();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.read_file(&path)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("team_file_read task failed: {e}")))??;
+            Ok(String::from_utf8_lossy(&bytes).to_string())
+        }
+        "team_file_write" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_write is only available inside a team thread".to_string(),
+                )
+            })?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("team_file_write requires 'path'".to_string())
+                })?
+                .to_string();
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("team_file_write requires 'content'".to_string())
+                })?
+                .to_string();
+            let len = content.len();
+            let path_msg = path.clone();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.write_file(&path, content.as_bytes())
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("team_file_write task failed: {e}")))??;
+            Ok(format!(
+                "wrote {len} bytes to team workspace path {path_msg}"
+            ))
+        }
+        "team_file_delete" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_delete is only available inside a team thread".to_string(),
+                )
+            })?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("team_file_delete requires 'path'".to_string())
+                })?
+                .to_string();
+            let path_msg = path.clone();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.delete_path(&path)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("team_file_delete task failed: {e}")))??;
+            Ok(format!("deleted team workspace path {path_msg}"))
+        }
+        "team_file_move" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_move is only available inside a team thread".to_string(),
+                )
+            })?;
+            let from = args
+                .get("from")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("team_file_move requires 'from'".to_string())
+                })?
+                .to_string();
+            let to = args
+                .get("to")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CoreError::InvalidInput("team_file_move requires 'to'".to_string()))?
+                .to_string();
+            let msg = format!("moved {from} to {to}");
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.move_path(&from, &to)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("team_file_move task failed: {e}")))??;
+            Ok(msg)
+        }
+        "team_file_push_from_sandbox" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_push_from_sandbox is only available inside a team thread"
+                        .to_string(),
+                )
+            })?;
+            let sandbox_path = args
+                .get("sandbox_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "team_file_push_from_sandbox requires 'sandbox_path'".to_string(),
+                    )
+                })?;
+            let team_path = args
+                .get("team_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "team_file_push_from_sandbox requires 'team_path'".to_string(),
+                    )
+                })?
+                .to_string();
+            let bytes = state.sandboxes.read_file(ws, bot, sandbox_path).await?;
+            let len = bytes.len();
+            let team_path_msg = team_path.clone();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.write_file(&team_path, &bytes)
+            })
+            .await
+            .map_err(|e| {
+                CoreError::Internal(format!("team_file_push_from_sandbox task failed: {e}"))
+            })??;
+            Ok(format!(
+                "copied {len} bytes from sandbox '{sandbox_path}' to team workspace '{team_path_msg}'"
+            ))
+        }
+        "team_file_pull_to_sandbox" => {
+            let team_id = claims.team_id.clone().ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "team_file_pull_to_sandbox is only available inside a team thread".to_string(),
+                )
+            })?;
+            let team_path = args
+                .get("team_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "team_file_pull_to_sandbox requires 'team_path'".to_string(),
+                    )
+                })?
+                .to_string();
+            let sandbox_path = args
+                .get("sandbox_path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "team_file_pull_to_sandbox requires 'sandbox_path'".to_string(),
+                    )
+                })?;
+            let team_path_msg = team_path.clone();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let tws = workspaces.ensure_team_workspace(&ws_owned, &team_id)?;
+                tws.read_file(&team_path)
+            })
+            .await
+            .map_err(|e| {
+                CoreError::Internal(format!("team_file_pull_to_sandbox task failed: {e}"))
+            })??;
+            let len = bytes.len();
+            state
+                .sandboxes
+                .write_file(ws, bot, sandbox_path, &bytes)
+                .await?;
+            Ok(format!(
+                "copied {len} bytes from team workspace '{team_path_msg}' to sandbox '{sandbox_path}'"
+            ))
+        }
+
         // ---------- Agent Skills ----------
         "activate_skill" => {
             let skill_name = args
@@ -1117,10 +1450,12 @@ async fn dispatch_internal_tool(
                     "level must be 'info', 'warning', or 'error'".to_string(),
                 ));
             }
-            let notif = repos::create_notification(
+            let notif = repos::create_targeted_notification(
                 &state.db,
                 ws,
+                None,
                 Some(bot),
+                claims.team_id.as_deref(),
                 Some(&claims.thread_id),
                 title,
                 body,

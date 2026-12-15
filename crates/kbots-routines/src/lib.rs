@@ -4,8 +4,9 @@ pub mod scheduler;
 
 pub use internal_mcp::{
     ComputerUnavailableNotifier, InternalMcpState, InternalMcpTokenClaims, handle_internal_mcp,
-    mint_internal_mcp_token, mint_internal_mcp_token_for_turn,
-    mint_internal_mcp_token_with_capabilities, verify_internal_mcp_token,
+    mint_internal_mcp_token, mint_internal_mcp_token_for_team_turn,
+    mint_internal_mcp_token_for_turn, mint_internal_mcp_token_with_capabilities,
+    verify_internal_mcp_token,
 };
 pub use schedule::{
     compute_initial_next_run_at, compute_next_cron_utc, sanitize_webhook_headers,

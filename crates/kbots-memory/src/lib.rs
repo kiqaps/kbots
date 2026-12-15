@@ -19,4 +19,6 @@ pub use skills::{
     validate_skill_file_content, validate_skill_frontmatter, validate_skill_name,
     validate_skill_resource_path,
 };
-pub use workspace::{BotWorkspace, BotWorkspaceManager, validate_path_segment};
+pub use workspace::{
+    BotWorkspace, BotWorkspaceManager, MAX_TEAM_FILE_BYTES, TeamWorkspace, validate_path_segment,
+};

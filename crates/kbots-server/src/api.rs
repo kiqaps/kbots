@@ -43,7 +43,7 @@ pub struct BotResponse {
     pub updated_at: String,
 }
 
-async fn to_bot_response(state: &AppState, bot: BotRow) -> BotResponse {
+pub(crate) async fn to_bot_response(state: &AppState, bot: BotRow) -> BotResponse {
     let sb_state = if !state.sandboxes.is_kind_enabled(&bot.sandbox_provider) {
         SandboxState::Disabled.as_str().to_string()
     } else {
@@ -79,6 +79,7 @@ async fn to_bot_response(state: &AppState, bot: BotRow) -> BotResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateBotRequest {
     pub name: String,
+    pub slug: Option<String>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -101,6 +102,7 @@ where
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateBotRequest {
     pub name: Option<String>,
+    pub slug: Option<String>,
     pub description: Option<String>,
     pub system_prompt: Option<String>,
     pub harness_type: Option<String>,
@@ -212,7 +214,7 @@ pub async fn create_bot(
         serde_json::to_string(&req.sandbox_config.unwrap_or_else(|| serde_json::json!({})))
             .unwrap_or_else(|_| "{}".to_string());
 
-    let bot = repos::create_bot(
+    let bot = repos::create_bot_with_slug(
         &state.db,
         CreateBotParams {
             workspace_id: &auth.workspace_id,
@@ -225,6 +227,7 @@ pub async fn create_bot(
             sandbox_provider: req.sandbox_provider.as_deref().unwrap_or(default_sandbox),
             sandbox_config_json: &sandbox_cfg_str,
         },
+        req.slug.as_deref(),
     )
     .await?;
 
@@ -323,6 +326,7 @@ pub async fn update_bot(
         &id,
         UpdateBotParams {
             name: req.name,
+            slug: req.slug,
             description: req.description,
             system_prompt: req.system_prompt,
             harness_type: req.harness_type,
@@ -408,7 +412,9 @@ pub struct SendMessageRequest {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SendMessageResponse {
     pub user_message: MessageRow,
-    pub assistant_message: MessageRow,
+    pub assistant_message: Option<MessageRow>,
+    #[serde(default)]
+    pub assistant_messages: Vec<MessageRow>,
 }
 
 #[utoipa::path(
@@ -663,23 +669,42 @@ pub async fn send_thread_message(
         return Err(ApiError::bad_request("message content is required"));
     }
     let thread = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
-    let bot = repos::get_bot(&state.db, &auth.workspace_id, &thread.bot_id).await?;
 
     let should_generate_title = thread.origin == "chat"
         && is_placeholder_thread_title(&thread.title)
         && repos::count_thread_user_messages(&state.db, &auth.workspace_id, &id).await? == 0;
 
-    let (user_message, assistant_message, _join) = state
-        .turns
-        .start_chat_turn(
-            &auth.workspace_id,
-            &thread,
-            &bot,
-            Some(&auth.user_id),
-            &req.content,
-            Duration::from_secs(300),
-        )
-        .await?;
+    let (user_message, assistant_messages) = if let Some(ref team_id) = thread.team_id {
+        state
+            .turns
+            .start_team_message(
+                &auth.workspace_id,
+                &thread,
+                team_id,
+                Some(&auth.user_id),
+                &req.content,
+                Duration::from_secs(300),
+            )
+            .await?
+    } else {
+        let bot_id = thread
+            .bot_id
+            .as_deref()
+            .ok_or_else(|| ApiError::internal("thread has neither bot_id nor team_id"))?;
+        let bot = repos::get_bot(&state.db, &auth.workspace_id, bot_id).await?;
+        let (user_msg, assistant_msg, _join) = state
+            .turns
+            .start_chat_turn(
+                &auth.workspace_id,
+                &thread,
+                &bot,
+                Some(&auth.user_id),
+                &req.content,
+                Duration::from_secs(300),
+            )
+            .await?;
+        (user_msg, vec![assistant_msg])
+    };
 
     if should_generate_title {
         spawn_thread_title_generation(
@@ -691,11 +716,13 @@ pub async fn send_thread_message(
         );
     }
 
+    let assistant_message = assistant_messages.first().cloned();
     Ok((
         StatusCode::CREATED,
         Json(SendMessageResponse {
             user_message,
             assistant_message,
+            assistant_messages,
         }),
     ))
 }
@@ -806,20 +833,37 @@ pub async fn stream_thread(
     Ok(resp)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CancelThreadQuery {
+    pub message_id: Option<String>,
+}
+
 #[utoipa::path(
     post,
     path = "/api/threads/{id}/cancel",
     tag = "threads",
-    params(("id" = String, Path, description = "Thread ID")),
+    params(
+        ("id" = String, Path, description = "Thread ID"),
+        ("message_id" = Option<String>, Query, description = "Optional specific assistant message ID to cancel")
+    ),
     responses((status = 200, description = "Cancellation requested"))
 )]
 pub async fn cancel_thread_turn(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
     Path(id): Path<String>,
+    Query(q): Query<CancelThreadQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let _ = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
-    let cancelled = state.turns.cancel_thread_turn(&id).await;
+    let cancelled = match q
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(msg_id) => state.turns.cancel_thread_message_turn(&id, msg_id).await,
+        None => state.turns.cancel_thread_turn(&id).await,
+    };
     Ok(Json(serde_json::json!({ "cancelled": cancelled })))
 }
 
@@ -1013,7 +1057,8 @@ pub async fn list_notifications(
     State(state): State<Arc<AppState>>,
     auth: AuthContext,
 ) -> ApiResult<Json<Vec<NotificationRow>>> {
-    let rows = repos::list_notifications(&state.db, &auth.workspace_id, 50).await?;
+    let rows = repos::list_notifications_for_user(&state.db, &auth.workspace_id, &auth.user_id, 50)
+        .await?;
     Ok(Json(rows))
 }
 
@@ -1029,7 +1074,9 @@ pub async fn mark_notification_read(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> ApiResult<Json<NotificationRow>> {
-    let row = repos::mark_notification_read(&state.db, &auth.workspace_id, &id).await?;
+    let row =
+        repos::mark_notification_read_for_user(&state.db, &auth.workspace_id, &auth.user_id, &id)
+            .await?;
     Ok(Json(row))
 }
 
@@ -1046,6 +1093,7 @@ pub async fn workspace_events(
     let mut rx = state.turns.subscribe_notifications();
     let shutdown = state.shutdown.clone();
     let ws_id = auth.workspace_id;
+    let user_id = auth.user_id;
     let stream = async_stream::stream! {
         loop {
             tokio::select! {
@@ -1054,7 +1102,10 @@ pub async fn workspace_events(
                 res = rx.recv() => {
                     match res {
                         Ok(notif) => {
-                            if notif.workspace_id == ws_id {
+                            let visible = notif.workspace_id == ws_id
+                                && (notif.user_id.is_none()
+                                    || notif.user_id.as_deref() == Some(user_id.as_str()));
+                            if visible {
                                 let payload = serde_json::to_string(&notif).unwrap_or_else(|_| "{}".to_string());
                                 yield Ok(Event::default().id(notif.id).event("notification").data(payload));
                             }
