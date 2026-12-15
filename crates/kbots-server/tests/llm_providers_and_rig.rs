@@ -1618,7 +1618,7 @@ async fn automatic_thread_title_generation_uses_configured_model_and_emits_sse()
     assert_eq!(send_resp.status(), StatusCode::CREATED);
 
     let mut updated_title = String::new();
-    for _ in 0..40 {
+    for _ in 0..100 {
         let th = read_json(
             app.clone()
                 .oneshot(
@@ -1636,18 +1636,47 @@ async fn automatic_thread_title_generation_uses_configured_model_and_emits_sse()
             updated_title = t;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(updated_title, "Kubernetes Pod Crash Investigation");
 
+    // `spawn_thread_title_generation` persists the title to SQLite before publishing
+    // `thread_title_updated` to the stream hub, so wait for the event via replay or
+    // the live broadcast receiver rather than assuming publish has already completed.
     let hub = state.turns.get_or_create_stream(thread_id).await;
-    let (replay, _rx) = hub.subscribe(None).await;
+    let (replay, mut rx) = hub.subscribe(None).await;
+    let is_expected_title_event = |ev: &kbots_server::chat::SequencedSseEvent| {
+        ev.event == "thread_title_updated"
+            && ev.data["title"] == "Kubernetes Pod Crash Investigation"
+    };
+    let mut saw_title_event = replay.iter().any(is_expected_title_event);
+    if !saw_title_event {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_title_event {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    if is_expected_title_event(&ev) {
+                        saw_title_event = true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let (latest_replay, _) = hub.subscribe(None).await;
+                    if latest_replay.iter().any(is_expected_title_event) {
+                        saw_title_event = true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+    }
+    let (final_replay, _) = hub.subscribe(None).await;
     assert!(
-        replay.iter().any(|ev| {
-            ev.event == "thread_title_updated"
-                && ev.data["title"] == "Kubernetes Pod Crash Investigation"
-        }),
-        "expected thread_title_updated SSE event in replay, got: {replay:?}"
+        saw_title_event && final_replay.iter().any(is_expected_title_event),
+        "expected thread_title_updated SSE event in replay, got: {final_replay:?}"
     );
     assert!(
         seen_models
