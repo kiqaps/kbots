@@ -1,0 +1,13 @@
+[package]
+name = "kbots-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+kbots-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+utoipa.workspace = true

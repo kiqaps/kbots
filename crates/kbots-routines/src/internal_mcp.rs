@@ -14,6 +14,7 @@ use kbots_core::{
 };
 use kbots_db::repos::{self, CreateRoutineParams};
 use kbots_db::{DbPool, NotificationRow};
+use kbots_memory::BotWorkspaceManager;
 use kbots_sandbox::SandboxManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,6 +127,7 @@ pub struct InternalMcpState {
     pub cipher: SecretCipher,
     pub sandboxes: Arc<SandboxManager>,
     pub scheduler: Arc<RoutineScheduler>,
+    pub workspaces: Arc<BotWorkspaceManager>,
     pub broadcast_notification: NotificationBroadcaster,
     pub on_computer_unavailable: Option<ComputerUnavailableNotifier>,
     sessions: Mutex<BTreeSet<String>>,
@@ -137,6 +139,7 @@ impl InternalMcpState {
         cipher: SecretCipher,
         sandboxes: Arc<SandboxManager>,
         scheduler: Arc<RoutineScheduler>,
+        workspaces: Arc<BotWorkspaceManager>,
         broadcast_notification: NotificationBroadcaster,
     ) -> Self {
         Self {
@@ -144,6 +147,7 @@ impl InternalMcpState {
             cipher,
             sandboxes,
             scheduler,
+            workspaces,
             broadcast_notification,
             on_computer_unavailable: None,
             sessions: Mutex::new(BTreeSet::new()),
@@ -359,49 +363,58 @@ pub async fn handle_internal_mcp(
                     }
                 }),
                 json!({
-                    "name": "memory_write",
-                    "description": "Upsert a durable bot memory entry (FTS5 indexed)",
+                    "name": "memory_note",
+                    "description": "Append a single-line permanent memory (<= ENTRY_CHARS UTF-8 bytes) to this bot's OptMem log; returns #id plus any pending nap compression prompt",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "key": { "type": "string", "description": "Unique memory key" },
-                            "content": { "type": "string", "description": "Memory text content" },
-                            "tags": { "type": "string", "description": "Optional comma-separated tags" }
+                            "text": { "type": "string", "description": "Single-line UTF-8 memory text within the bot's ENTRY_CHARS byte limit" }
                         },
-                        "required": ["key", "content"]
+                        "required": ["text"]
                     }
                 }),
                 json!({
-                    "name": "memory_read",
-                    "description": "Read a bot memory entry by key",
+                    "name": "memory_nap",
+                    "description": "Submit a one-line summary for the next pending aligned OptMem block '<lo>-<hi>', or call with no arguments to inspect the next pending compression prompt",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "key": { "type": "string", "description": "Memory key to read" }
-                        },
-                        "required": ["key"]
-                    }
-                }),
-                json!({
-                    "name": "memory_search",
-                    "description": "Full-text FTS5 search across this bot's memories",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string", "description": "Search query" },
-                            "limit": { "type": "integer", "description": "Maximum number of entries to return (default 20)" }
+                            "block_id": { "type": "string", "description": "Aligned inclusive block id like '0-1' or '16-31'" },
+                            "summary": { "type": "string", "description": "Single-line summary within ENTRY_CHARS UTF-8 bytes" }
                         }
                     }
                 }),
                 json!({
-                    "name": "memory_delete",
-                    "description": "Delete a bot memory entry by key",
+                    "name": "memory_recall",
+                    "description": "Case-insensitive regex search streaming this bot's OptMem LOG.txt, returning the newest matches within PART_CHARS",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "key": { "type": "string", "description": "Memory key to delete" }
+                            "regex": { "type": "string", "description": "Case-insensitive regular expression to search across all memories" }
                         },
-                        "required": ["key"]
+                        "required": ["regex"]
+                    }
+                }),
+                json!({
+                    "name": "memory_zoom",
+                    "description": "Open an aligned OptMem summary block '<lo>-<hi>' into its two halves (child summaries or raw memories)",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "block_id": { "type": "string", "description": "Aligned inclusive block id like '0-3' or '16-31'" }
+                        },
+                        "required": ["block_id"]
+                    }
+                }),
+                json!({
+                    "name": "memory_forget",
+                    "description": "Drop a degraded OptMem summary '<lo>-<hi>' and all ancestor summaries built on top of it (raw memories are never deleted), returning the next nap prompt",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "block_id": { "type": "string", "description": "Aligned inclusive block id like '0-1' or '0-15'" }
+                        },
+                        "required": ["block_id"]
                     }
                 }),
                 json!({
@@ -807,45 +820,100 @@ async fn dispatch_internal_tool(
             Ok(format!("deleted routine {routine_id}"))
         }
 
-        // ---------- Memory Tools ----------
-        "memory_write" => {
-            let key = args.get("key").and_then(|v| v.as_str()).ok_or_else(|| {
-                CoreError::InvalidInput("memory_write requires 'key'".to_string())
-            })?;
-            let content = args
-                .get("content")
+        // ---------- OptMem Memory Tools ----------
+        "memory_note" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CoreError::InvalidInput("memory_note requires 'text'".to_string()))?
+                .to_string();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
+                store.note(&text)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("memory_note task failed: {e}")))??;
+            Ok(res.format_mcp_output())
+        }
+        "memory_nap" => {
+            let block_id = args
+                .get("block_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
+                store.nap(block_id.as_deref(), summary.as_deref())
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("memory_nap task failed: {e}")))??;
+            Ok(res.format_mcp_output())
+        }
+        "memory_recall" => {
+            let regex = args
+                .get("regex")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    CoreError::InvalidInput("memory_write requires 'content'".to_string())
-                })?;
-            let tags_json = args
-                .get("tags")
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "[]".to_string());
-            let row =
-                repos::upsert_bot_memory(&state.db, ws, bot, key, content, &tags_json).await?;
-            Ok(serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string()))
+                    CoreError::InvalidInput("memory_recall requires 'regex'".to_string())
+                })?
+                .to_string();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
+                store.recall(&regex)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("memory_recall task failed: {e}")))??;
+            Ok(res.format_mcp_output())
         }
-        "memory_read" => {
-            let key = args
-                .get("key")
+        "memory_zoom" => {
+            let block_id = args
+                .get("block_id")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| CoreError::InvalidInput("memory_read requires 'key'".to_string()))?;
-            let row = repos::get_bot_memory(&state.db, ws, bot, key).await?;
-            Ok(serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string()))
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("memory_zoom requires 'block_id'".to_string())
+                })?
+                .to_string();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
+                store.zoom(&block_id)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("memory_zoom task failed: {e}")))??;
+            Ok(res.format_mcp_output())
         }
-        "memory_search" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
-            let rows = repos::search_bot_memories_fts(&state.db, ws, bot, query, limit).await?;
-            Ok(serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string()))
-        }
-        "memory_delete" => {
-            let key = args.get("key").and_then(|v| v.as_str()).ok_or_else(|| {
-                CoreError::InvalidInput("memory_delete requires 'key'".to_string())
-            })?;
-            repos::delete_bot_memory(&state.db, ws, bot, key).await?;
-            Ok(format!("deleted memory '{key}'"))
+        "memory_forget" => {
+            let block_id = args
+                .get("block_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("memory_forget requires 'block_id'".to_string())
+                })?
+                .to_string();
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
+                store.forget(&block_id)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("memory_forget task failed: {e}")))??;
+            Ok(res.format_mcp_output())
         }
 
         // ---------- Notifications ----------

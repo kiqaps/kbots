@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/kbots-core",
     "crates/kbots-db",
+    "crates/kbots-memory",
     "crates/kbots-harness",
     "crates/kbots-sandbox",
     "crates/kbots-routines",
@@ -41,6 +42,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
 mime_guess = "2.0"
 rand = "0.8"
+regex = "1.11"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form", "rustls", "stream"] }
 rig = { version = "0.47.2", default-features = false, features = ["agent", "reqwest", "rustls", "rmcp", "derive"] }
 rmcp = { version = "3.14", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
@@ -67,6 +69,7 @@ url = "2.5"
 
 kbots-core = { path = "crates/kbots-core" }
 kbots-db = { path = "crates/kbots-db" }
+kbots-memory = { path = "crates/kbots-memory" }
 kbots-harness = { path = "crates/kbots-harness" }
 kbots-sandbox = { path = "crates/kbots-sandbox" }
 kbots-routines = { path = "crates/kbots-routines" }

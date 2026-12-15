@@ -38,9 +38,9 @@ test("chat: streaming markdown, MCP tool calls, cancel turn, memory & notificati
   await page.goto("/");
   await createBotViaUi(page, isMobile, botName);
 
-  // Send prompt that invokes internal MCP tools (memory_write + notify_user)
+  // Send prompt that invokes internal MCP tools (memory_note + notify_user)
   const alertTitle = `Deploy Alert ${tag}`;
-  const prompt = `Save memory [call:kbots.memory_write key="release_tag" content="kbots-v1-ready"] and notify [call:kbots.notify_user title="${alertTitle}" body="All systems nominal"]`;
+  const prompt = `Save memory [call:kbots.memory_note text="release_tag: kbots-v1-ready"] and notify [call:kbots.notify_user title="${alertTitle}" body="All systems nominal"]`;
   await page.getByTestId("chat-input").fill(prompt);
   await page.getByTestId("chat-send-btn").click();
 
@@ -61,21 +61,90 @@ test("chat: streaming markdown, MCP tool calls, cancel turn, memory & notificati
   await page.getByTestId("chat-stop-btn").click();
   await expect(page.getByTestId("msg-cancelled-badge")).toBeVisible({ timeout: 15_000 });
 
-  // Verify Memory panel shows bot-saved memory + UI memory creation
+  // Verify OptMem Memory panel: wake view, add note with byte counter, nap/zoom/forget, config & regex recall
   if (isMobile) {
     await page.getByTestId("mobile-tab-routines").click();
     await page.getByTestId("mobile-subtab-memory").click();
   } else {
     await page.getByTestId("right-tab-memory").click();
   }
-  await expect(page.getByTestId("memory-list")).toContainText("release_tag", {
+  await expect(page.getByTestId("memory-total-count")).toContainText("1 memory", {
     timeout: 10_000,
   });
-  await expect(page.getByTestId("memory-list")).toContainText("kbots-v1-ready");
+  await expect(page.getByTestId("memory-list")).toContainText("release_tag: kbots-v1-ready");
 
-  // Search memory
-  await page.getByTestId("memory-search-input").fill("kbots-v1-ready");
-  await expect(page.getByTestId("memory-list")).toContainText("release_tag");
+  // Append a second memory via UI form and check live UTF-8 byte counter + pending compression count
+  await page.getByTestId("memory-note-input").fill("deploy_env: staging verified");
+  await expect(page.getByTestId("memory-byte-counter")).toContainText("28 / 280 B");
+  await page.getByTestId("memory-note-submit").click();
+  await expect(page.getByTestId("memory-total-count")).toContainText("2 memories", {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("memory-pending-count")).toContainText("1 pending");
+  await expect(page.getByTestId("memory-list")).toContainText("deploy_env: staging verified");
+
+  // Compress block 0-1 via inline memory_nap from chat, then inspect summary zoom & forget in UI
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-chat").click();
+  }
+  await page
+    .getByTestId("chat-input")
+    .fill(
+      'Compress [call:kbots.memory_nap block_id="0-1" summary="Release v1 ready and staging verified"]',
+    );
+  await page.getByTestId("chat-send-btn").click();
+  await expect(page.getByTestId("chat-msg-assistant").last()).toContainText("0-1 saved.", {
+    timeout: 20_000,
+  });
+  await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });
+
+  if (isMobile) {
+    await page.getByTestId("mobile-tab-routines").click();
+    await page.getByTestId("mobile-subtab-memory").click();
+  }
+  await expect(page.getByTestId("memory-pending-count")).toContainText("0 pending", {
+    timeout: 10_000,
+  });
+
+  // Lower WAKE_LINES=1 in Config so #0-1 renders as a collapsible summary node
+  await page.getByTestId("memory-config-toggle").click();
+  await expect(page.getByTestId("memory-config-panel")).toBeVisible();
+  await page.getByTestId("memory-config-wake-lines").fill("1");
+  await page.getByTestId("memory-config-save-btn").click();
+
+  await expect(page.getByTestId("memory-summary-0-1")).toContainText(
+    "Release v1 ready and staging verified",
+    { timeout: 10_000 },
+  );
+
+  // Zoom into #0-1 to see both raw memories
+  await page.getByTestId("memory-zoom-0-1").click();
+  await expect(page.getByTestId("memory-zoom-children-0-1")).toContainText(
+    "release_tag: kbots-v1-ready",
+    { timeout: 10_000 },
+  );
+  await expect(page.getByTestId("memory-zoom-children-0-1")).toContainText(
+    "deploy_env: staging verified",
+  );
+
+  // Forget summary #0-1 -> pending compression returns while raw memories remain searchable
+  await page.getByTestId("memory-forget-0-1").click();
+  await expect(page.getByTestId("memory-pending-count")).toContainText("1 pending", {
+    timeout: 10_000,
+  });
+
+  // Reset config back to defaults
+  await page.getByTestId("memory-config-reset-btn").click();
+  await expect(page.getByTestId("memory-config-wake-lines")).toHaveValue("96", {
+    timeout: 10_000,
+  });
+
+  // Regex recall search (case-insensitive)
+  await page.getByTestId("memory-search-input").fill("KBOTS-V1");
+  await expect(page.getByTestId("memory-recall-meta")).toContainText("1 match", {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("memory-list")).toContainText("release_tag: kbots-v1-ready");
   await page.getByTestId("memory-search-input").fill("");
 
   // Verify Notifications popover received notify_user
@@ -608,10 +677,10 @@ test("optional computer: bot with Computer disabled chats, saves memory, and ren
 
   await expect(page.getByTestId("active-bot-name")).toHaveText(botName);
 
-  // Chat turn & memory_write succeed without Computer
+  // Chat turn & memory_note succeed without Computer
   await page
     .getByTestId("chat-input")
-    .fill('Save note [call:kbots.memory_write key="no_computer_key" content="works_without_sandbox"]');
+    .fill('Save note [call:kbots.memory_note text="no_computer_key: works_without_sandbox"]');
   await page.getByTestId("chat-send-btn").click();
   await expect(page.getByTestId("tool-call-card").first()).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });

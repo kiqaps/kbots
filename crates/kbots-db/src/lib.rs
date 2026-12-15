@@ -154,57 +154,15 @@ mod tests {
         assert!(repos::get_bot(&pool, &ws_b.id, &bot_a.id).await.is_err());
         assert!(repos::delete_bot(&pool, &ws_b.id, &bot_a.id).await.is_err());
 
-        // FTS5 insert, update, search, delete
-        repos::upsert_bot_memory(
-            &pool,
-            &ws_a.id,
-            &bot_a.id,
-            "deploy_guide",
-            "Use cargo build release for kbots",
-            "[\"ops\"]",
-        )
-        .await
-        .unwrap();
-        let hits = repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "cargo release", 10)
-            .await
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].key, "deploy_guide");
-
-        // Update triggers FTS reindex
-        repos::upsert_bot_memory(
-            &pool,
-            &ws_a.id,
-            &bot_a.id,
-            "deploy_guide",
-            "Updated kubernetes helm chart",
-            "[\"ops\"]",
-        )
-        .await
-        .unwrap();
+        // Legacy SQLite bot_memories / FTS5 tables & triggers are dropped by migration 0004
+        let remaining: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM sqlite_master WHERE name LIKE 'bot_memories%'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert!(
-            repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "cargo", 10)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "kubernetes", 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Delete removes from FTS
-        repos::delete_bot_memory(&pool, &ws_a.id, &bot_a.id, "deploy_guide")
-            .await
-            .unwrap();
-        assert!(
-            repos::search_bot_memories_fts(&pool, &ws_a.id, &bot_a.id, "kubernetes", 10)
-                .await
-                .unwrap()
-                .is_empty()
+            remaining.is_empty(),
+            "expected legacy bot_memories objects to be dropped, found: {remaining:?}"
         );
     }
 }

@@ -133,11 +133,13 @@ async fn mcp_pool_compliance_disambiguation_headers_is_error_and_stdio_lifecycle
         db.clone(),
         Arc::new(NoopRoutineExecutor),
     ));
+    let workspaces = Arc::new(kbots_memory::BotWorkspaceManager::new_temp().unwrap());
     let internal_state = Arc::new(InternalMcpState::new(
         db.clone(),
         cipher.clone(),
         sandboxes,
         scheduler,
+        workspaces,
         Arc::new(|_| {}),
     ));
     let internal_token = mint_internal_mcp_token(
@@ -298,7 +300,13 @@ for line in sys.stdin:
     .unwrap();
 
     // Verify all expected namespaced tools exist & collide cleanly
-    assert!(pool.tool_origins.contains_key("kbots__memory_write"));
+    assert!(pool.tool_origins.contains_key("kbots__memory_note"));
+    assert!(pool.tool_origins.contains_key("kbots__memory_nap"));
+    assert!(pool.tool_origins.contains_key("kbots__memory_recall"));
+    assert!(pool.tool_origins.contains_key("kbots__memory_zoom"));
+    assert!(pool.tool_origins.contains_key("kbots__memory_forget"));
+    assert!(!pool.tool_origins.contains_key("kbots__memory_wake"));
+    assert!(!pool.tool_origins.contains_key("kbots__memory_write"));
     assert!(pool.tool_origins.contains_key("cua__click"));
     assert!(
         pool.tool_origins

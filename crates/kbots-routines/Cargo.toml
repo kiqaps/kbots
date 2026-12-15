@@ -15,6 +15,7 @@ hex.workspace = true
 hmac.workspace = true
 kbots-core.workspace = true
 kbots-db.workspace = true
+kbots-memory.workspace = true
 kbots-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true

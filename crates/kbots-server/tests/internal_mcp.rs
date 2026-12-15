@@ -81,11 +81,11 @@ async fn internal_mcp_sandbox_routines_memory_notifications_and_bot_isolation() 
     assert_eq!(sse_resp.status().as_u16(), 200);
     let mut sse_stream = sse_resp.bytes_stream();
 
-    // 1. Prompt Bot A to run sandbox_exec, routines_create, memory_write, and notify_user via /mcp/internal
+    // 1. Prompt Bot A to run sandbox_exec, routines_create, memory_note, and notify_user via /mcp/internal
     let prompt1 = concat!(
         r#"[call:kbots.sandbox_exec cmd="echo hi_from_mcp"] "#,
         r#"[call:kbots.routines_create name="Morning Brief" prompt="Summarize news" trigger_type="cron" cron_expr="0 8 * * *" timezone="UTC"] "#,
-        r#"[call:kbots.memory_write key="stack" content="Uses Rust Axum and SQLite FTS5"] "#,
+        r#"[call:kbots.memory_note text="Uses Rust Axum and native OptMem"] "#,
         r#"[call:kbots.notify_user title="Setup Ready" body="All internal MCP tools verified" level="info"]"#
     );
     let send1 = http
@@ -150,7 +150,7 @@ async fn internal_mcp_sandbox_routines_memory_notifications_and_bot_isolation() 
     assert_eq!(routines_a[0]["created_by"], "bot");
     let routine_a_id = routines_a[0]["id"].as_str().unwrap().to_string();
 
-    // 2. Thread 2 on Bot A searches persisted FTS5 memory written in Thread 1!
+    // 2. Thread 2 on Bot A recalls persisted OptMem memory written in Thread 1!
     let th2: Value = http
         .post(format!("{base}/api/bots/{bot_a_id}/threads"))
         .json(&json!({ "title": "Thread 2" }))
@@ -163,7 +163,7 @@ async fn internal_mcp_sandbox_routines_memory_notifications_and_bot_isolation() 
     let th2_id = th2["id"].as_str().unwrap().to_string();
 
     http.post(format!("{base}/api/threads/{th2_id}/messages"))
-        .json(&json!({ "content": r#"[call:kbots.memory_search query="SQLite"]"# }))
+        .json(&json!({ "content": r#"[call:kbots.memory_recall regex="optmem"]"# }))
         .send()
         .await
         .unwrap();
@@ -185,7 +185,7 @@ async fn internal_mcp_sandbox_routines_memory_notifications_and_bot_isolation() 
         asst2["content"]
             .as_str()
             .unwrap()
-            .contains("Uses Rust Axum and SQLite FTS5")
+            .contains("Uses Rust Axum and native OptMem")
     );
 
     // 3. Security isolation:
@@ -213,12 +213,12 @@ async fn internal_mcp_sandbox_routines_memory_notifications_and_bot_isolation() 
     let mut mcp_b = StreamableHttpMcpClient::new(format!("{base}/mcp/internal"), hdrs_b).unwrap();
     mcp_b.initialize().await.unwrap();
 
-    // Bot B memory_search finds 0 of Bot A's memories
+    // Bot B memory_recall finds 0 of Bot A's memories
     let search_b = mcp_b
-        .call_tool("memory_search", json!({ "query": "SQLite" }))
+        .call_tool("memory_recall", json!({ "regex": "optmem" }))
         .await
         .unwrap();
-    assert_eq!(search_b["content"][0]["text"], "[]");
+    assert_eq!(search_b["content"][0]["text"], "No match.");
 
     // Bot B attempting to delete Bot A's routine is returned as an MCP CallToolResult error
     let del_a_by_b = mcp_b

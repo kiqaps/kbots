@@ -185,35 +185,44 @@ async fn chat_streaming_sse_reconnect_conflict_cancel_memories_and_recovery() {
         .unwrap();
     assert_eq!(cancelled_msg["status"], "cancelled");
 
-    // 4. Bot Memories REST CRUD + FTS5 search
-    let put_mem = http
-        .put(format!("{base}/api/bots/{bot_id}/memories/runbook"))
+    // 4. Bot OptMem Memory REST note + wake + regex recall
+    let post_note = http
+        .post(format!("{base}/api/bots/{bot_id}/memory/notes"))
         .json(&json!({
-            "content": "Always check prometheus latency before failover",
-            "tags": ["sre", "ops"]
+            "text": "runbook: Always check prometheus latency before failover"
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(put_mem.status().as_u16(), 200);
+    assert_eq!(post_note.status().as_u16(), 201);
 
-    let found: Vec<Value> = http
-        .get(format!("{base}/api/bots/{bot_id}/memories?q=prometheus"))
+    let wake: Value = http
+        .get(format!("{base}/api/bots/{bot_id}/memory"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0]["key"], "runbook");
+    assert_eq!(wake["total_memories"], 1);
 
-    let del_mem = http
-        .delete(format!("{base}/api/bots/{bot_id}/memories/runbook"))
+    let found: Value = http
+        .get(format!(
+            "{base}/api/bots/{bot_id}/memory/recall?q=prometheus"
+        ))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(del_mem.status().as_u16(), 204);
+    assert_eq!(found["total_hits"], 1);
+    assert!(
+        found["matches"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("prometheus latency")
+    );
 
     // 5. Notifications persistence + mark read + harnesses probe
     let ws_id = bot["workspace_id"].as_str().unwrap();

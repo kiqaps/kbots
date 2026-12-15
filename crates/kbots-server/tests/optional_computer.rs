@@ -164,8 +164,13 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
     assert!(!tool_names.contains(&"sandbox_file_read"));
     assert!(!tool_names.contains(&"sandbox_file_write"));
     assert!(!tool_names.contains(&"sandbox_file_delete"));
-    assert!(tool_names.contains(&"memory_write"));
-    assert!(tool_names.contains(&"memory_search"));
+    assert!(tool_names.contains(&"memory_note"));
+    assert!(tool_names.contains(&"memory_nap"));
+    assert!(tool_names.contains(&"memory_recall"));
+    assert!(tool_names.contains(&"memory_zoom"));
+    assert!(tool_names.contains(&"memory_forget"));
+    assert!(!tool_names.contains(&"memory_wake"));
+    assert!(!tool_names.contains(&"memory_write"));
     assert!(tool_names.contains(&"routines_create"));
     assert!(tool_names.contains(&"notify_user"));
 
@@ -175,7 +180,7 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
         .unwrap();
     assert_eq!(exec_res["isError"], true);
 
-    // 5. Chat turn with memory_write, routines_create, and notify_user succeeds without any sandbox
+    // 5. Chat turn with memory_note, routines_create, and notify_user succeeds without any sandbox
     let th: Value = http
         .post(format!("{base}/api/bots/{bot_id}/threads"))
         .json(&json!({ "title": "Chat Without Computer" }))
@@ -188,7 +193,7 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
     let th_id = th["id"].as_str().unwrap().to_string();
 
     let prompt = concat!(
-        r#"[call:kbots.memory_write key="mode" content="computer_disabled_ok"] "#,
+        r#"[call:kbots.memory_note text="mode: computer_disabled_ok"] "#,
         r#"[call:kbots.routines_create name="Heartbeat" prompt="Say heartbeat ok" trigger_type="cron" cron_expr="0 9 * * *" timezone="UTC"] "#,
         r#"[call:kbots.notify_user title="No Computer Needed" body="Everything works" level="info"]"#
     );
@@ -203,18 +208,21 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
     let asst = wait_for_assistant_done(&http, &base, &th_id).await;
     assert_eq!(asst["status"], "completed", "unexpected message: {asst}");
 
-    let memories: Vec<Value> = http
-        .get(format!("{base}/api/bots/{bot_id}/memories"))
+    let wake: Value = http
+        .get(format!("{base}/api/bots/{bot_id}/memory"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
+    assert_eq!(wake["total_memories"], 1);
     assert!(
-        memories
+        wake["items"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|m| m["key"] == "mode" && m["content"] == "computer_disabled_ok")
+            .any(|m| m["kind"] == "memory" && m["text"] == "mode: computer_disabled_ok")
     );
 
     let routines: Vec<Value> = http
@@ -350,7 +358,7 @@ async fn docker_cua_unavailable_degrades_gracefully_without_blocking_chat_or_rou
     let plain_send = http
         .post(format!("{base}/api/threads/{th_id}/messages"))
         .json(&json!({
-            "content": r#"Hello! [call:kbots.memory_write key="lazy_no_docker" content="skipped_computer_boot"]"#
+            "content": r#"Hello! [call:kbots.memory_note text="lazy_no_docker: skipped_computer_boot"]"#
         }))
         .send()
         .await
@@ -384,7 +392,7 @@ async fn docker_cua_unavailable_degrades_gracefully_without_blocking_chat_or_rou
     let send = http
         .post(format!("{base}/api/threads/{th_id}/messages"))
         .json(&json!({
-            "content": r#"[call:cua.get_desktop_state] [call:kbots.memory_write key="degraded" content="chat_works_without_docker"]"#
+            "content": r#"[call:cua.get_desktop_state] [call:kbots.memory_note text="degraded: chat_works_without_docker"]"#
         }))
         .send()
         .await
@@ -422,8 +430,8 @@ async fn docker_cua_unavailable_degrades_gracefully_without_blocking_chat_or_rou
     );
 
     // Memory tool still worked via /mcp/internal
-    let memories: Vec<Value> = http
-        .get(format!("{base}/api/bots/{bot_id}/memories"))
+    let wake: Value = http
+        .get(format!("{base}/api/bots/{bot_id}/memory"))
         .send()
         .await
         .unwrap()
@@ -431,9 +439,11 @@ async fn docker_cua_unavailable_degrades_gracefully_without_blocking_chat_or_rou
         .await
         .unwrap();
     assert!(
-        memories
+        wake["items"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|m| m["key"] == "degraded" && m["content"] == "chat_works_without_docker")
+            .any(|m| m["kind"] == "memory" && m["text"] == "degraded: chat_works_without_docker")
     );
 
     // Sandbox status surfaces the Docker error for ComputerPanel diagnostics

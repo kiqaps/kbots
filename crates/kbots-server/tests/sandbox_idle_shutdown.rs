@@ -172,7 +172,7 @@ async fn lazy_wake_on_demand_and_idle_shutdown_preserves_workspace() {
 
     for prompt in [
         "Hello! Just a plain text chat turn.",
-        r#"Save memory [call:kbots.memory_write key="sleep_check" content="no_computer_needed"]"#,
+        r#"Save memory [call:kbots.memory_note text="sleep_check: no_computer_needed"]"#,
     ] {
         let resp = http
             .post(format!("{base}/api/threads/{th_id}/messages"))

@@ -189,8 +189,8 @@ async fn spawn_mock_openai_server(state: MockOpenAiServerState) -> String {
                 let chunks = if let Some(tool_msg) = tool_result_msg {
                     let tool_content = tool_msg["content"].as_str().unwrap_or("");
                     assert!(
-                        tool_content.contains("rig_e2e") || tool_content.contains("ok") || tool_content.contains("saved"),
-                        "expected internal memory_write output in follow-up turn, got: {tool_content}"
+                        tool_content.contains("Saved as #"),
+                        "expected internal memory_note output in follow-up turn, got: {tool_content}"
                     );
                     vec![
                         format!(
@@ -211,7 +211,7 @@ async fn spawn_mock_openai_server(state: MockOpenAiServerState) -> String {
                         ),
                         format!(
                             "data: {}\n\n",
-                            json!({"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-mock","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_mem_1","type":"function","function":{"name":"kbots__memory_write","arguments":"{\"key\":\"rig_e2e\",\"content\":\"saved_via_rig\"}"}}]},"finish_reason":null}]})
+                            json!({"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-mock","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_mem_1","type":"function","function":{"name":"kbots__memory_note","arguments":"{\"text\":\"rig_e2e: saved_via_rig\"}"}}]},"finish_reason":null}]})
                         ),
                         format!(
                             "data: {}\n\n",
@@ -1029,8 +1029,8 @@ async fn rig_end_to_end_chat_mcp_tools_metrics_thinking_and_routine_run() {
     );
     assert!(
         sse_buf.contains("\"server_name\":\"kbots\"")
-            && sse_buf.contains("\"tool_name\":\"memory_write\""),
-        "expected exact kbots/memory_write attribution in SSE: {sse_buf}"
+            && sse_buf.contains("\"tool_name\":\"memory_note\""),
+        "expected exact kbots/memory_note attribution in SSE: {sse_buf}"
     );
     assert!(
         sse_buf.contains("event: tool_call_result"),
@@ -1050,19 +1050,22 @@ async fn rig_end_to_end_chat_mcp_tools_metrics_thinking_and_routine_run() {
     );
 
     // 4. Verify memory persisted by real `/mcp/internal` call
-    let memories: Vec<Value> = http
-        .get(format!("{base}/api/bots/{bot_id}/memories"))
+    let wake: Value = http
+        .get(format!("{base}/api/bots/{bot_id}/memory"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
+    assert_eq!(wake["total_memories"], 1);
     assert!(
-        memories
+        wake["items"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|m| m["key"] == "rig_e2e" && m["content"] == "saved_via_rig"),
-        "expected rig_e2e memory saved via internal MCP, got: {memories:?}"
+            .any(|m| m["kind"] == "memory" && m["text"] == "rig_e2e: saved_via_rig"),
+        "expected rig_e2e memory saved via internal MCP, got: {wake:?}"
     );
 
     // 5. Verify persisted assistant message has full text, thinking_content, and token counts

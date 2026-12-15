@@ -164,14 +164,14 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/bots/{id}/memories": {
+    "/api/bots/{id}/memory": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get: operations["list_bot_memories"];
+        get: operations["get_bot_memory"];
         put?: never;
         post?: never;
         delete?: never;
@@ -180,7 +180,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/bots/{id}/memories/{key}": {
+    "/api/bots/{id}/memory/config": {
         parameters: {
             query?: never;
             header?: never;
@@ -188,9 +188,73 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        put: operations["upsert_bot_memory"];
+        put: operations["update_bot_memory_config"];
         post?: never;
-        delete: operations["delete_bot_memory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/bots/{id}/memory/notes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_bot_memory_note"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/bots/{id}/memory/recall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["recall_bot_memory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/bots/{id}/memory/summaries/{block_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["forget_bot_memory_summary"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/bots/{id}/memory/zoom/{block_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["zoom_bot_memory"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -956,16 +1020,6 @@ export interface components {
             user?: null | components["schemas"]["PublicUser"];
             workspace?: null | components["schemas"]["WorkspaceRow"];
         };
-        BotMemoryRow: {
-            bot_id: string;
-            content: string;
-            created_at: string;
-            id: string;
-            key: string;
-            tags_json: string;
-            updated_at: string;
-            workspace_id: string;
-        };
         BotResponse: {
             created_at: string;
             description: string;
@@ -1025,6 +1079,9 @@ export interface components {
             is_default?: boolean;
             kind: components["schemas"]["LlmProviderKind"];
             name: string;
+        };
+        CreateMemoryNoteRequest: {
+            text: string;
         };
         CreateRoutineRequest: {
             cron_expr?: string | null;
@@ -1117,6 +1174,11 @@ export interface components {
             path: string;
             /** Format: int64 */
             size: number;
+        };
+        ForgetResult: {
+            forgotten_blocks: string[];
+            next_pending?: null | components["schemas"]["PendingCompression"];
+            pending_compressions: number;
         };
         HarnessAvailability: {
             available: boolean;
@@ -1238,6 +1300,11 @@ export interface components {
             email: string;
             password: string;
         };
+        MemoryEntry: {
+            date: string;
+            id: number;
+            text: string;
+        };
         MessageRow: {
             bot_id?: string | null;
             completed_at?: string | null;
@@ -1257,6 +1324,11 @@ export interface components {
             tool_events_json: string;
             workspace_id: string;
         };
+        NoteResult: {
+            entry: components["schemas"]["MemoryEntry"];
+            next_pending?: null | components["schemas"]["PendingCompression"];
+            pending_compressions: number;
+        };
         NotificationRow: {
             body: string;
             bot_id?: string | null;
@@ -1273,6 +1345,34 @@ export interface components {
          * @enum {string}
          */
         OpenAiApiMode: "chat" | "responses";
+        OptMemConfig: {
+            entry_chars: number;
+            entry_chars_default: number;
+            max_entry_chars: number;
+            overrides: {
+                [key: string]: number;
+            };
+            part_chars: number;
+            part_chars_default: number;
+            part_lines: number;
+            part_lines_default: number;
+            wake_lines: number;
+            wake_lines_default: number;
+        };
+        OptMemConfigUpdate: {
+            entry_chars?: number | null;
+            part_chars?: number | null;
+            part_lines?: number | null;
+            wake_lines?: number | null;
+        };
+        PendingCompression: {
+            block_id: string;
+            hi_inclusive: number;
+            lo: number;
+            prompt: string;
+            remaining_after: number;
+            size: number;
+        };
         PollDeviceAuthRequest: {
             session_id: string;
         };
@@ -1300,6 +1400,12 @@ export interface components {
             id: string;
             role: string;
             workspace_id: string;
+        };
+        RecallResult: {
+            matches: components["schemas"]["MemoryEntry"][];
+            query: string;
+            total_hits: number;
+            truncated: boolean;
         };
         /** @description Per-bot configuration stored inside `bots.harness_config_json` for `HarnessKind::Rig`. */
         RigBotHarnessConfig: {
@@ -1507,9 +1613,28 @@ export interface components {
         UpdateThreadRequest: {
             title: string;
         };
-        UpsertMemoryRequest: {
-            content: string;
-            tags?: string[];
+        WakeItem: {
+            date: string;
+            id: number;
+            /** @enum {string} */
+            kind: "memory";
+            text: string;
+        } | {
+            block_id: string;
+            hi_inclusive: number;
+            /** @enum {string} */
+            kind: "summary";
+            lo: number;
+            pending: boolean;
+            size: number;
+            summary?: string | null;
+        };
+        WakeView: {
+            config: components["schemas"]["OptMemConfig"];
+            items: components["schemas"]["WakeItem"][];
+            next_pending?: null | components["schemas"]["PendingCompression"];
+            pending_compressions: number;
+            total_memories: number;
         };
         WorkspaceRow: {
             created_at: string;
@@ -1517,6 +1642,13 @@ export interface components {
             name: string;
             slug: string;
             updated_at: string;
+        };
+        ZoomResult: {
+            block_id: string;
+            children: components["schemas"]["WakeItem"][];
+            hi_inclusive: number;
+            lo: number;
+            size: number;
         };
     };
     responses: never;
@@ -1894,7 +2026,7 @@ export interface operations {
             };
         };
     };
-    list_bot_memories: {
+    get_bot_memory: {
         parameters: {
             query?: never;
             header?: never;
@@ -1911,26 +2043,30 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["BotMemoryRow"][];
+                    "application/json": components["schemas"]["WakeView"];
                 };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
-    upsert_bot_memory: {
+    update_bot_memory_config: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 /** @description Bot ID */
                 id: string;
-                /** @description Memory key */
-                key: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["UpsertMemoryRequest"];
+                "application/json": components["schemas"]["OptMemConfigUpdate"];
             };
         };
         responses: {
@@ -1939,26 +2075,157 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["BotMemoryRow"];
+                    "application/json": components["schemas"]["OptMemConfig"];
                 };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
-    delete_bot_memory: {
+    create_bot_memory_note: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 /** @description Bot ID */
                 id: string;
-                /** @description Memory key */
-                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateMemoryNoteRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoteResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    recall_bot_memory: {
+        parameters: {
+            query: {
+                /** @description Case-insensitive regex query */
+                q: string;
+            };
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            204: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecallResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    forget_bot_memory_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+                /** @description Aligned inclusive block ID (e.g. '0-1' or '0-15') */
+                block_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForgetResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    zoom_bot_memory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+                /** @description Aligned inclusive block ID (e.g. '0-1' or '16-31') */
+                block_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoomResult"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
