@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -24,6 +24,7 @@ import {
   type StartDeviceAuthResponse,
   extractErrorMessage,
 } from "@/api/client";
+import { ModelSelectorField } from "@/components/ModelSelectorField";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -100,6 +101,9 @@ export function LlmProvidersPanel() {
     "idle" | "pending" | "connected" | "expired" | "error"
   >("idle");
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [deviceConnectedProvider, setDeviceConnectedProvider] =
+    useState<LlmProviderResponse | null>(null);
+  const [deviceSavingModel, setDeviceSavingModel] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [countdownSecs, setCountdownSecs] = useState<number>(0);
 
@@ -146,6 +150,62 @@ export function LlmProvidersPanel() {
       originOf(formBaseUrl) &&
       originOf(formBaseUrl) !== originOf(editingProvider.base_url),
   );
+
+  const handleDiscoverInDialog = useCallback(async (): Promise<ProviderProbeResult | null> => {
+    if (editingProvider?.kind === "openai_oauth") {
+      const { data, error } = await api.POST("/api/providers/discover-models", {
+        body: { provider_id: editingProvider.id },
+      });
+      if (error || !data) {
+        throw new Error(await extractErrorMessage(error, "Failed to discover models"));
+      }
+      return data;
+    }
+
+    const headersRecord: Record<string, string> = {};
+    for (const r of headerRows) {
+      const k = r.key.trim();
+      if (k) {
+        headersRecord[k] = r.value;
+      }
+    }
+
+    const { data, error } = await api.POST("/api/providers/discover-models", {
+      body: {
+        provider_id: editingProvider?.id ?? undefined,
+        base_url: formBaseUrl.trim(),
+        api_mode: formApiMode,
+        api_key: formApiKey.trim() || undefined,
+        custom_headers: replaceHeaders ? headersRecord : undefined,
+        clear_api_key: clearApiKey,
+        clear_custom_headers: clearCustomHeaders,
+      },
+    });
+    if (error || !data) {
+      throw new Error(await extractErrorMessage(error, "Failed to discover models"));
+    }
+    return data;
+  }, [
+    editingProvider,
+    headerRows,
+    formBaseUrl,
+    formApiMode,
+    formApiKey,
+    replaceHeaders,
+    clearApiKey,
+    clearCustomHeaders,
+  ]);
+
+  const handleDiscoverConnectedOAuth = useCallback(async (): Promise<ProviderProbeResult | null> => {
+    if (!deviceConnectedProvider) return null;
+    const { data, error } = await api.POST("/api/providers/discover-models", {
+      body: { provider_id: deviceConnectedProvider.id },
+    });
+    if (error || !data) {
+      throw new Error(await extractErrorMessage(error, "Failed to discover models"));
+    }
+    return data;
+  }, [deviceConnectedProvider]);
 
   async function handleSaveProvider(e: React.FormEvent) {
     e.preventDefault();
@@ -293,6 +353,7 @@ export function LlmProvidersPanel() {
     setDeviceDefaultModel(reconnectProvider?.default_model ?? "");
     setDeviceIsDefault(reconnectProvider?.is_default ?? providers.length === 0);
     setDeviceSession(null);
+    setDeviceConnectedProvider(null);
     setDeviceStatus("idle");
     setDeviceError(null);
     setCopiedCode(false);
@@ -372,6 +433,10 @@ export function LlmProvidersPanel() {
         }
         if (data.status === "connected") {
           setDeviceStatus("connected");
+          if (data.provider) {
+            setDeviceConnectedProvider(data.provider);
+            setDeviceDefaultModel(data.provider.default_model ?? "");
+          }
           await qc.invalidateQueries({ queryKey: ["providers"] });
           await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
           return;
@@ -391,6 +456,32 @@ export function LlmProvidersPanel() {
       if (timer) clearTimeout(timer);
     };
   }, [deviceDialogOpen, deviceSession, deviceStatus, qc]);
+
+  async function handleSaveDeviceModel() {
+    if (!deviceConnectedProvider) {
+      setDeviceDialogOpen(false);
+      return;
+    }
+    setDeviceError(null);
+    setDeviceSavingModel(true);
+    try {
+      const { error } = await api.PUT("/api/providers/{id}", {
+        params: { path: { id: deviceConnectedProvider.id } },
+        body: {
+          default_model: deviceDefaultModel.trim(),
+        },
+      });
+      if (error) {
+        setDeviceError(await extractErrorMessage(error, "Failed to update default model"));
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
+      setDeviceDialogOpen(false);
+    } finally {
+      setDeviceSavingModel(false);
+    }
+  }
 
   function handleCopyCode() {
     if (!deviceSession) return;
@@ -730,21 +821,24 @@ export function LlmProvidersPanel() {
               </>
             ) : null}
 
-            <div className="space-y-1">
-              <label
-                className="text-xs font-medium text-muted-foreground"
-                htmlFor="provider-default-model"
-              >
-                Default Model (optional)
-              </label>
-              <Input
-                id="provider-default-model"
-                data-testid="provider-default-model-input"
-                placeholder={editingProvider?.kind === "openai_oauth" ? "gpt-5.4" : "gpt-4o-mini"}
-                value={formDefaultModel}
-                onChange={(e) => setFormDefaultModel(e.target.value)}
-              />
-            </div>
+            <ModelSelectorField
+              id="provider-default-model"
+              label="Default Model (optional)"
+              value={formDefaultModel}
+              onChange={setFormDefaultModel}
+              placeholder={editingProvider?.kind === "openai_oauth" ? "gpt-5.4" : "gpt-4o-mini"}
+              onDiscover={handleDiscoverInDialog}
+              discoverDisabled={
+                editingProvider?.kind === "openai_oauth"
+                  ? !editingProvider.oauth_connected
+                  : !formBaseUrl.trim()
+              }
+              preferredDefault={editingProvider?.default_model ?? null}
+              resetKey={`${dialogOpen ? "open" : "closed"}:${editingProvider?.id ?? "new"}:${formBaseUrl.trim()}`}
+              inputTestId="provider-default-model-input"
+              selectTestId="provider-default-model-select"
+              discoverButtonTestId="provider-discover-models-btn"
+            />
 
             {editingProvider?.kind !== "openai_oauth" ? (
               <>
@@ -1029,15 +1123,39 @@ export function LlmProvidersPanel() {
                 </div>
               </div>
             ) : deviceStatus === "connected" ? (
-              <div className="space-y-3 text-center py-2" data-testid="oauth-device-connected">
-                <CheckCircle2 className="h-8 w-8 text-emerald-500 mx-auto" />
-                <p className="text-sm font-medium">OpenAI Subscription Connected</p>
-                <p className="text-xs text-muted-foreground">
-                  OAuth credentials are encrypted in SQLite and ready for Rig agent turns.
-                </p>
-                <Button type="button" onClick={() => setDeviceDialogOpen(false)}>
-                  Done
-                </Button>
+              <div className="space-y-3 py-1" data-testid="oauth-device-connected">
+                <div className="text-center space-y-1">
+                  <CheckCircle2 className="h-8 w-8 text-emerald-500 mx-auto" />
+                  <p className="text-sm font-medium">OpenAI Subscription Connected</p>
+                  <p className="text-xs text-muted-foreground">
+                    OAuth credentials are encrypted in SQLite and ready for Rig agent turns.
+                  </p>
+                </div>
+                {deviceConnectedProvider ? (
+                  <ModelSelectorField
+                    id="oauth-connected-model"
+                    label="Default Model"
+                    value={deviceDefaultModel}
+                    onChange={setDeviceDefaultModel}
+                    placeholder="gpt-5.4"
+                    onDiscover={handleDiscoverConnectedOAuth}
+                    preferredDefault={deviceConnectedProvider.default_model}
+                    autoDiscoverKey={deviceConnectedProvider.id}
+                    inputTestId="oauth-connected-model-input"
+                    selectTestId="oauth-connected-model-select"
+                    discoverButtonTestId="oauth-discover-models-btn"
+                  />
+                ) : null}
+                <div className="flex justify-end gap-2 pt-1">
+                  <Button
+                    type="button"
+                    disabled={deviceSavingModel}
+                    onClick={() => void handleSaveDeviceModel()}
+                    data-testid="oauth-connected-done-btn"
+                  >
+                    {deviceSavingModel ? "Saving..." : "Save & Done"}
+                  </Button>
+                </div>
               </div>
             ) : (
               <div className="space-y-3 text-center py-2">

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createRootRoute,
@@ -26,7 +26,9 @@ function RootLayout() {
       void navigate({ to: "/setup", replace: true });
     } else if (!auth.needs_setup && !auth.authenticated && p !== "/login") {
       void navigate({ to: "/login", replace: true });
-    } else if (auth.authenticated && (p === "/login" || p === "/setup")) {
+    } else if (auth.authenticated && auth.needs_llm_setup && p !== "/setup") {
+      void navigate({ to: "/setup", replace: true });
+    } else if (auth.authenticated && !auth.needs_llm_setup && p === "/login") {
       void navigate({ to: "/", replace: true });
     }
   }, [auth, location.pathname, navigate]);
@@ -53,10 +55,26 @@ function RootLayout() {
 function SetupRouteComponent() {
   const qc = useQueryClient();
   const navigate = useNavigate();
+  const { data: auth } = useAuthStatus();
+  const [holdRedirect, setHoldRedirect] = useState(false);
+
+  useEffect(() => {
+    if (!auth) return;
+    if (!auth.needs_setup && !auth.needs_llm_setup && auth.authenticated && !holdRedirect) {
+      void navigate({ to: "/", replace: true });
+    }
+  }, [auth, holdRedirect, navigate]);
+
+  if (!auth) return null;
+  if (!auth.needs_setup && !auth.authenticated) return null;
+
   return (
     <SetupPage
-      onComplete={() => {
-        void qc.invalidateQueries({ queryKey: ["auth", "status"] });
+      auth={auth}
+      onHoldRedirectChange={setHoldRedirect}
+      onComplete={async () => {
+        setHoldRedirect(false);
+        await qc.refetchQueries({ queryKey: ["auth", "status"] });
         void navigate({ to: "/", replace: true });
       }}
     />
@@ -68,9 +86,10 @@ function LoginRouteComponent() {
   const navigate = useNavigate();
   return (
     <LoginPage
-      onComplete={() => {
-        void qc.invalidateQueries({ queryKey: ["auth", "status"] });
-        void navigate({ to: "/", replace: true });
+      onComplete={async () => {
+        await qc.refetchQueries({ queryKey: ["auth", "status"] });
+        const status = qc.getQueryData<{ needs_llm_setup?: boolean }>(["auth", "status"]);
+        void navigate({ to: status?.needs_llm_setup ? "/setup" : "/", replace: true });
       }}
     />
   );
@@ -78,26 +97,26 @@ function LoginRouteComponent() {
 
 function HomeRouteComponent() {
   const { data: auth } = useAuthStatus();
-  if (!auth?.authenticated) return null;
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
   return <WorkspaceShell auth={auth} />;
 }
 
 function BotRouteComponent() {
   const { data: auth } = useAuthStatus();
   const { botId } = botRoute.useParams();
-  if (!auth?.authenticated) return null;
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
   return <WorkspaceShell auth={auth} routeBotId={botId} />;
 }
 
 function IntegrationsRouteComponent() {
   const { data: auth } = useAuthStatus();
-  if (!auth?.authenticated) return null;
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
   return <WorkspaceShell auth={auth} settingsView="integrations" />;
 }
 
 function SystemSettingsRouteComponent() {
   const { data: auth } = useAuthStatus();
-  if (!auth?.authenticated) return null;
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
   return <WorkspaceShell auth={auth} settingsView="system" />;
 }
 

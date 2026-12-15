@@ -335,3 +335,193 @@ async fn full_local_auth_member_onboarding_tokens_and_rbac() {
         .unwrap();
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn onboarding_requires_first_llm_provider_for_owner_until_configured() {
+    let (app, _state, _dir) = test_app(false).await;
+
+    // 1. Fresh DB: both needs_setup and needs_llm_setup are true
+    let initial_status: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/auth/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(initial_status["needs_setup"], true);
+    assert_eq!(initial_status["needs_llm_setup"], true);
+    assert_eq!(initial_status["authenticated"], false);
+
+    // 2. After owner setup: needs_setup flips false, needs_llm_setup stays true
+    let setup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "workspace_name": "Onboarding Workspace",
+                        "email": "admin@kbots.test",
+                        "display_name": "Admin",
+                        "password": "owner-password-123"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup_resp.status(), StatusCode::CREATED);
+    let owner_cookie = extract_session_cookie(&setup_resp);
+
+    let owner_status_before: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/auth/status")
+                        .header(header::COOKIE, &owner_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owner_status_before["needs_setup"], false);
+    assert_eq!(owner_status_before["needs_llm_setup"], true);
+    assert_eq!(owner_status_before["authenticated"], true);
+
+    // 3. Disabled provider does NOT satisfy first LLM onboarding
+    let create_disabled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::from(
+                    json!({
+                        "kind": "openai_compatible",
+                        "name": "Disabled Provider",
+                        "base_url": "https://api.openai.com/v1",
+                        "default_model": "gpt-4o-mini",
+                        "enabled": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_disabled.status(), StatusCode::CREATED);
+    let disabled_prov: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_disabled.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let prov_id = disabled_prov["id"].as_str().unwrap();
+
+    let status_with_disabled: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/auth/status")
+                        .header(header::COOKIE, &owner_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status_with_disabled["needs_llm_setup"], true);
+
+    // 4. Enabling the provider completes onboarding (needs_llm_setup == false)
+    let enable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/providers/{prov_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::from(json!({ "enabled": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+
+    let owner_status_after: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .header(header::COOKIE, &owner_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owner_status_after["needs_setup"], false);
+    assert_eq!(owner_status_after["needs_llm_setup"], false);
+    assert_eq!(owner_status_after["authenticated"], true);
+
+    // 5. dev_no_auth mode bypasses both needs_setup and needs_llm_setup
+    let (dev_app, _dev_state, _dev_dir) = test_app(true).await;
+    let dev_status: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            dev_app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/auth/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dev_status["needs_setup"], false);
+    assert_eq!(dev_status["needs_llm_setup"], false);
+    assert_eq!(dev_status["authenticated"], true);
+}

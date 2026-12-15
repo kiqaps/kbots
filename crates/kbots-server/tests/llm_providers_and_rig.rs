@@ -586,6 +586,11 @@ async fn provider_rbac_member_reads_redacted_but_mutations_and_oauth_forbidden()
         ),
         (
             "POST",
+            "/api/providers/discover-models".to_string(),
+            json!({ "base_url": "https://api.openai.com/v1" }),
+        ),
+        (
+            "POST",
             "/api/providers/openai-oauth/device/start".to_string(),
             json!({}),
         ),
@@ -869,7 +874,7 @@ async fn openai_oauth_device_code_poll_reconnect_and_disconnect() {
     .await;
     assert_eq!(providers_list.as_array().unwrap().len(), 1);
 
-    // 5. Probe OAuth provider hits Codex /models
+    // 5. Probe OAuth provider hits Codex /models (both /probe and /discover-models)
     let probe_ok = read_json(
         app.clone()
             .oneshot(
@@ -886,6 +891,28 @@ async fn openai_oauth_device_code_poll_reconnect_and_disconnect() {
     assert_eq!(probe_ok["ok"], true);
     assert!(
         probe_ok["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gpt-5.4"))
+    );
+
+    let discover_oauth = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers/discover-models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "provider_id": prov_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(discover_oauth["ok"], true);
+    assert!(
+        discover_oauth["models"]
             .as_array()
             .unwrap()
             .contains(&json!("gpt-5.4"))
@@ -1280,4 +1307,159 @@ async fn structured_log_redaction_and_legacy_acp_migration() {
     assert_eq!(bots.as_array().unwrap().len(), 1);
     assert_eq!(bots[0]["harness_type"], "rig");
     assert_eq!(bots[0]["harness_config"], json!({ "temperature": 0.4 }));
+}
+
+#[tokio::test]
+async fn discover_models_supports_unsaved_credentials_existing_providers_and_adr004() {
+    let mock_state_1 = MockOpenAiServerState::default();
+    let mock_v1 = spawn_mock_openai_server(mock_state_1.clone()).await;
+
+    let mock_state_2 = MockOpenAiServerState::default();
+    let mock_v2 = spawn_mock_openai_server(mock_state_2.clone()).await;
+
+    let (app, _state, _dir) = test_app(true, false, None).await;
+
+    // 1. Missing base_url and provider_id -> 400 Bad Request
+    let bad_req = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_req.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Unsaved OpenAI-compatible discovery sends API key + custom headers and returns sorted models
+    let unsaved_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "base_url": mock_v1,
+                        "api_mode": "chat",
+                        "api_key": "sk-unsaved-discover-key",
+                        "custom_headers": { "X-Discover-Trace": "onboarding-1" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsaved_resp.status(), StatusCode::OK);
+    let unsaved_json = read_json(unsaved_resp).await;
+    assert_eq!(unsaved_json["ok"], true);
+    assert_eq!(unsaved_json["models"], json!(["gpt-4o-mini", "gpt-mock"]));
+    {
+        let hdrs = mock_state_1.models_headers.lock().unwrap();
+        assert_eq!(hdrs.len(), 1);
+        assert_eq!(
+            hdrs[0].get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-unsaved-discover-key")
+        );
+        assert_eq!(
+            hdrs[0]
+                .get("x-discover-trace")
+                .and_then(|v| v.to_str().ok()),
+            Some("onboarding-1")
+        );
+    }
+
+    // 3. Save a provider with encrypted secrets, then discover via provider_id (reuses stored secrets)
+    let created = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "openai_compatible",
+                            "name": "Saved Gateway",
+                            "base_url": mock_v1,
+                            "api_mode": "chat",
+                            "api_key": "sk-stored-secret",
+                            "custom_headers": { "X-Stored-Header": "secret-hdr" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let prov_id = created["id"].as_str().unwrap();
+
+    let saved_discover = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers/discover-models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "provider_id": prov_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(saved_discover["ok"], true);
+    {
+        let hdrs = mock_state_1.models_headers.lock().unwrap();
+        assert_eq!(hdrs.len(), 2);
+        assert_eq!(
+            hdrs[1].get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer sk-stored-secret")
+        );
+        assert_eq!(
+            hdrs[1].get("x-stored-header").and_then(|v| v.to_str().ok()),
+            Some("secret-hdr")
+        );
+    }
+
+    // 4. ADR-004 guardrail: discovering with a DIFFERENT base_url origin must NOT forward stored secrets
+    let changed_origin_discover = read_json(
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": prov_id,
+                        "base_url": mock_v2
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(changed_origin_discover["ok"], true);
+    {
+        let hdrs = mock_state_2.models_headers.lock().unwrap();
+        assert_eq!(hdrs.len(), 1);
+        assert!(
+            hdrs[0].get("authorization").is_none(),
+            "ADR-004 violation: stored API key leaked to new origin during discovery"
+        );
+        assert!(
+            hdrs[0].get("x-stored-header").is_none(),
+            "ADR-004 violation: stored custom header leaked to new origin during discovery"
+        );
+    }
 }

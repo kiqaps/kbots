@@ -612,6 +612,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/providers/discover-models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["discover_provider_models"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/providers/openai-oauth/device/poll": {
         parameters: {
             query?: never;
@@ -1016,6 +1032,7 @@ export interface components {
         AuthStatusResponse: {
             authenticated: boolean;
             dev_no_auth: boolean;
+            needs_llm_setup: boolean;
             needs_setup: boolean;
             user?: null | components["schemas"]["PublicUser"];
             workspace?: null | components["schemas"]["WorkspaceRow"];
@@ -1152,6 +1169,17 @@ export interface components {
         DisconnectProviderResponse: {
             provider: components["schemas"]["LlmProviderResponse"];
             warnings: string[];
+        };
+        DiscoverModelsRequest: {
+            api_key?: string | null;
+            api_mode?: null | components["schemas"]["OpenAiApiMode"];
+            base_url?: string | null;
+            clear_api_key?: boolean;
+            clear_custom_headers?: boolean;
+            custom_headers?: {
+                [key: string]: string;
+            } | null;
+            provider_id?: string | null;
         };
         EmulatorEndpointsResponse: {
             enabled: boolean;
@@ -2986,6 +3014,47 @@ export interface operations {
                 content?: never;
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    discover_provider_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscoverModelsRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderProbeResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
