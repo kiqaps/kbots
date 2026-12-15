@@ -1196,6 +1196,7 @@ export interface components {
                 [key: string]: string;
             } | null;
             provider_id?: string | null;
+            use_default?: boolean;
         };
         EmulatorEndpointsResponse: {
             enabled: boolean;

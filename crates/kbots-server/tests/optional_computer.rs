@@ -481,7 +481,10 @@ async fn non_emulator_mode_defaults_new_bot_to_no_computer() {
 
     let bot: Value = http
         .post(format!("{base}/api/bots"))
-        .json(&json!({ "name": "Default Production Bot" }))
+        .json(&json!({
+            "name": "Default Production Bot",
+            "harness_model": "gpt-4o-mini"
+        }))
         .send()
         .await
         .unwrap()

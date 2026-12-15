@@ -34,6 +34,7 @@ import {
   buildRigHarnessConfig,
   hydrateRigFormState,
 } from "@/lib/harnessConfig";
+import { ModelCombobox } from "@/components/ModelCombobox";
 
 const DEFAULT_PROMPT_WITH_COMPUTER =
   "You are a capable autonomous assistant with a dedicated Linux Computer.";
@@ -112,6 +113,8 @@ export function BotFormDialog({
 
   const initializedKeyRef = useRef<string | null>(null);
   const userTouchedDefaultsRef = useRef(false);
+  const userEditedModelRef = useRef(false);
+  const lastDiscoveryTargetRef = useRef<string | null>(null);
 
   const providersQuery = useQuery({
     queryKey: ["providers"],
@@ -156,6 +159,8 @@ export function BotFormDialog({
     if (!open) {
       initializedKeyRef.current = null;
       userTouchedDefaultsRef.current = false;
+      userEditedModelRef.current = false;
+      lastDiscoveryTargetRef.current = null;
       return;
     }
     const initKey = editingBot ? `edit:${editingBot.id}` : "new";
@@ -174,6 +179,8 @@ export function BotFormDialog({
     }
     initializedKeyRef.current = initKey;
     userTouchedDefaultsRef.current = false;
+    userEditedModelRef.current = Boolean(editingBot?.harness_model?.trim());
+    lastDiscoveryTargetRef.current = null;
 
     if (editingBot) {
       setName(editingBot.name);
@@ -293,6 +300,12 @@ export function BotFormDialog({
     e.preventDefault();
     setError(null);
 
+    const trimmedModel = harnessModel.trim();
+    if (!trimmedModel) {
+      setError("Model is required. Select a discovered model or enter a model ID.");
+      return;
+    }
+
     const harnessConfig = buildRigHarnessConfig(
       {
         providerId,
@@ -334,7 +347,7 @@ export function BotFormDialog({
             description,
             system_prompt: systemPrompt,
             harness_type: submitHarnessType,
-            harness_model: harnessModel.trim() || null,
+            harness_model: trimmedModel,
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
             sandbox_config: baseSandboxConfig,
@@ -351,7 +364,7 @@ export function BotFormDialog({
             name,
             description,
             system_prompt: systemPrompt,
-            harness_model: harnessModel.trim() || undefined,
+            harness_model: trimmedModel,
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
             sandbox_config: baseSandboxConfig,
@@ -382,15 +395,82 @@ export function BotFormDialog({
   }
 
   const providers = providersQuery.data ?? [];
+  const enabledProviders = providers.filter((p) => p.enabled);
   const defaultProvider =
-    providers.find((p) => p.is_default && p.enabled) ??
-    (providers.filter((p) => p.enabled).length === 1
-      ? providers.find((p) => p.enabled)
-      : undefined);
+    enabledProviders.find((p) => p.is_default) ?? enabledProviders[0];
   const effectiveProvider = providerId
     ? providers.find((p) => p.id === providerId)
     : defaultProvider;
   const isOAuthProvider = effectiveProvider?.kind === "openai_oauth";
+
+  const discoveryTargetKey = effectiveProvider?.id
+    ? `provider:${effectiveProvider.id}`
+    : "workspace-default";
+
+  const modelsDiscoveryQuery = useQuery({
+    queryKey: ["providers", "discover-models", discoveryTargetKey],
+    enabled: open && providersQuery.isFetched,
+    staleTime: 60_000,
+    retry: false,
+    queryFn: async () => {
+      const body = effectiveProvider?.id
+        ? { provider_id: effectiveProvider.id }
+        : { use_default: true };
+      const { data, error: apiErr } = await api.POST("/api/providers/discover-models", {
+        body,
+      });
+      if (apiErr || !data) {
+        throw new Error(await extractErrorMessage(apiErr, "Failed to discover models"));
+      }
+      return data;
+    },
+  });
+
+  const discoveredModels = modelsDiscoveryQuery.data?.ok
+    ? modelsDiscoveryQuery.data.models
+    : [];
+
+  useEffect(() => {
+    if (!open || !providersQuery.isFetched) return;
+    if (userEditedModelRef.current) return;
+    if (modelsDiscoveryQuery.isFetching) return;
+
+    const targetChanged = lastDiscoveryTargetRef.current !== discoveryTargetKey;
+    const current = harnessModel.trim();
+    const preferred = effectiveProvider?.default_model?.trim() || "";
+
+    if (discoveredModels.length > 0) {
+      lastDiscoveryTargetRef.current = discoveryTargetKey;
+      if (!current || !discoveredModels.includes(current)) {
+        const nextModel =
+          preferred && discoveredModels.includes(preferred)
+            ? preferred
+            : discoveredModels[0];
+        if (nextModel) {
+          setHarnessModel(nextModel);
+        }
+      }
+      return;
+    }
+
+    if (targetChanged) {
+      lastDiscoveryTargetRef.current = discoveryTargetKey;
+      if (preferred && (!current || !editingBot)) {
+        setHarnessModel(preferred);
+      }
+    }
+  }, [
+    open,
+    editingBot,
+    providerId,
+    providersQuery.isFetched,
+    modelsDiscoveryQuery.isFetching,
+    discoveryTargetKey,
+    discoveredModels,
+    effectiveProvider?.default_model,
+    harnessModel,
+  ]);
+
   const showEmulatorSandbox =
     Boolean(emulatorMode) ||
     Boolean(sandboxesQuery.data?.emulator_available) ||
@@ -480,6 +560,8 @@ export function BotFormDialog({
                     value={providerId}
                     onChange={(e) => {
                       setProviderId(e.target.value);
+                      userEditedModelRef.current = false;
+                      lastDiscoveryTargetRef.current = null;
                       clearProbe();
                     }}
                   >
@@ -487,27 +569,50 @@ export function BotFormDialog({
                       Workspace Default
                       {defaultProvider ? ` (${defaultProvider.name})` : ""}
                     </option>
-                    {providers
-                      .filter((p) => p.enabled)
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.kind === "openai_oauth" ? "OpenAI OAuth" : `OpenAI-Compatible · ${p.api_mode ?? "chat"}`})
-                          {p.is_default ? " ★" : ""}
-                        </option>
-                      ))}
+                    {enabledProviders.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.kind === "openai_oauth" ? "OpenAI OAuth" : `OpenAI-Compatible · ${p.api_mode ?? "chat"}`})
+                        {p.is_default ? " ★" : ""}
+                      </option>
+                    ))}
                   </Select>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-muted-foreground" htmlFor="bot-model">
-                    Model (optional)
-                  </label>
-                  <Input
-                    id="bot-model"
-                    placeholder={effectiveProvider?.default_model ?? "Provider default"}
-                    value={harnessModel}
-                    onChange={(e) => setHarnessModel(e.target.value)}
-                  />
-                </div>
+                <ModelCombobox
+                  id="bot-model"
+                  value={harnessModel}
+                  onChange={(next) => {
+                    setHarnessModel(next);
+                    if (error) setError(null);
+                  }}
+                  onUserEdit={() => {
+                    userEditedModelRef.current = true;
+                  }}
+                  models={discoveredModels}
+                  loading={modelsDiscoveryQuery.isFetching}
+                  required
+                  placeholder={
+                    effectiveProvider?.default_model
+                      ? `Search models (e.g. ${effectiveProvider.default_model})`
+                      : "Search or enter model ID..."
+                  }
+                  onRefresh={() => {
+                    void modelsDiscoveryQuery.refetch();
+                  }}
+                  refreshDisabled={!providersQuery.isFetched}
+                  discoverError={
+                    modelsDiscoveryQuery.isError
+                      ? modelsDiscoveryQuery.error instanceof Error
+                        ? modelsDiscoveryQuery.error.message
+                        : "Failed to discover models"
+                      : null
+                  }
+                  discoverOk={
+                    effectiveProvider ? (modelsDiscoveryQuery.data?.ok ?? null) : null
+                  }
+                  discoverMessage={
+                    effectiveProvider ? (modelsDiscoveryQuery.data?.message ?? null) : null
+                  }
+                />
               </div>
               {providers.length === 0 ? (
                 <p className="text-[11px] text-muted-foreground flex flex-wrap items-center gap-1.5">

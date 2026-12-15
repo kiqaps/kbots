@@ -22,6 +22,7 @@ async function createBotViaUi(page: Page, isMobile: boolean, name: string) {
   await expect(page.locator("#bot-harness")).toHaveCount(0);
   await page.fill("#bot-name", name);
   await page.fill("#bot-desc", "Automated E2E verification bot");
+  await page.fill("#bot-model", "gpt-4o-mini");
   await page.selectOption("#bot-sandbox", "emulator_cua");
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
 
@@ -603,6 +604,7 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   const botName = `RigProviderBot ${tag}`;
 
   const probePayloads: unknown[] = [];
+  const discoverPayloads: Array<{ provider_id?: string; use_default?: boolean }> = [];
 
   await page.route("**/api/system/harnesses", async (route) => {
     await route.fulfill({
@@ -620,6 +622,35 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
     });
   });
 
+  await page.route("**/api/providers/discover-models", async (route) => {
+    const reqJson = (route.request().postDataJSON() ?? {}) as {
+      provider_id?: string;
+      use_default?: boolean;
+    };
+    discoverPayloads.push(reqJson);
+    if (reqJson.provider_id === "prov_oauth_1") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          models: ["gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini"],
+          message: "Connected to ChatGPT Plus (3 models available)",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        models: ["claude-3.5-sonnet", "gpt-4o", "gpt-4o-mini", "o3-mini"],
+        message: "Connected to OpenAI Gateway (4 models available)",
+      }),
+    });
+  });
+
   await page.route("**/api/system/harnesses/probe", async (route) => {
     const reqJson = route.request().postDataJSON();
     probePayloads.push(reqJson);
@@ -634,7 +665,7 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
         version: "0.47.2",
         provider_count: 1,
         configured_providers: ["OpenAI Gateway"],
-        message: "Connected to OpenAI Gateway (gpt-4o-mini)",
+        message: "Connected to OpenAI Gateway (o3-mini)",
       }),
     });
   });
@@ -647,8 +678,35 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await page.selectOption("#bot-sandbox", "emulator_cua");
 
   await expect(page.getByTestId("rig-config-section")).toBeVisible();
+  // Model field is required (not optional) and auto-discovers models for default provider
+  await expect(page.locator('label[for="bot-model"]')).toHaveText("Model *");
+  const modelInput = page.getByTestId("bot-model-combobox");
+  await expect(modelInput).toHaveAttribute("required", "");
+  await expect(modelInput).toHaveValue("gpt-4o-mini");
+  await expect(page.getByTestId("bot-model-count")).toContainText("4 models");
+  expect(discoverPayloads.some((p) => p.provider_id === "prov_compat_1")).toBe(true);
+
+  // Clearing the required model blocks submission
+  await page.getByTestId("bot-model-clear-btn").click();
+  await expect(modelInput).toHaveValue("");
+  await page.getByTestId("bot-form").locator('button[type="submit"]').click();
+  await expect(page.getByTestId("bot-form")).toBeVisible();
+
+  // Filterable combobox shows discovered models and filters as user types
   await page.getByTestId("bot-provider-select").selectOption("prov_compat_1");
-  await page.fill("#bot-model", "gpt-4o-mini");
+  await expect(modelInput).toHaveValue("gpt-4o-mini");
+  await page.getByTestId("bot-model-trigger").click();
+  await expect(page.getByTestId("bot-model-listbox")).toBeVisible();
+  // Opening combobox with pre-selected value still shows all discovered models
+  await expect(page.getByTestId("bot-model-option-claude-3.5-sonnet")).toBeVisible();
+  await expect(page.getByTestId("bot-model-option-o3-mini")).toBeVisible();
+
+  // Typing filters options live, then selecting picks the filtered model
+  await modelInput.fill("o3");
+  await expect(page.getByTestId("bot-model-option-o3-mini")).toBeVisible();
+  await expect(page.getByTestId("bot-model-option-claude-3.5-sonnet")).toHaveCount(0);
+  await page.getByTestId("bot-model-option-o3-mini").click();
+  await expect(modelInput).toHaveValue("o3-mini");
 
   await page.getByTestId("rig-advanced-toggle").click();
   await expect(page.getByTestId("compatible-sampling-fields")).toBeVisible();
@@ -662,7 +720,7 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await expect(page.getByTestId("rig-probe-result")).toContainText("Connected to OpenAI Gateway");
   expect(probePayloads[0]).toEqual({
     provider_id: "prov_compat_1",
-    model: "gpt-4o-mini",
+    model: "o3-mini",
   });
 
   await assertNoHorizontalOverflow(page);
@@ -671,26 +729,37 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
   await expect(page.getByTestId("active-bot-name")).toHaveText(botName);
 
-  // Re-open Edit dialog and verify saved Rig settings hydrate accurately
+  // Re-open Edit dialog and verify saved Rig settings & model hydrate without overwriting
   await openEditBotDialog(page, isMobile, botName);
   await expect(page.getByTestId("bot-provider-select")).toHaveValue("prov_compat_1");
-  await expect(page.locator("#bot-model")).toHaveValue("gpt-4o-mini");
+  await expect(modelInput).toHaveValue("o3-mini");
   await expect(page.getByTestId("bot-reasoning-effort-select")).toHaveValue("medium");
   await expect(page.locator("#bot-max-turns")).toHaveValue("12");
   await expect(page.getByTestId("bot-api-mode-select")).toHaveValue("responses");
   await expect(page.getByTestId("bot-temperature-input")).toHaveValue("0.3");
   await expect(page.getByTestId("bot-max-tokens-input")).toHaveValue("2048");
 
-  // Switching to OpenAI OAuth omits sampling controls & api_mode override
+  // Switching to OpenAI OAuth discovers OAuth models, omits sampling controls & api_mode override
   await page.getByTestId("bot-provider-select").selectOption("prov_oauth_1");
   await expect(page.getByTestId("compatible-sampling-fields")).toHaveCount(0);
   await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
-  await page.fill("#bot-model", "gpt-5.4");
+  await expect(modelInput).toHaveValue("gpt-5.4");
+  await expect(page.getByTestId("bot-model-count")).toContainText("3 models");
+  expect(discoverPayloads.some((p) => p.provider_id === "prov_oauth_1")).toBe(true);
+
+  // Filter OAuth models via combobox and pick gpt-5.3-codex
+  await modelInput.fill("codex");
+  await expect(page.getByTestId("bot-model-option-gpt-5.3-codex")).toBeVisible();
+  await expect(page.getByTestId("bot-model-option-gpt-5.4")).toHaveCount(0);
+  await page.getByTestId("bot-model-option-gpt-5.3-codex").click();
+  await expect(modelInput).toHaveValue("gpt-5.3-codex");
+
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
   await expect(page.getByTestId("bot-form")).toHaveCount(0);
 
   await openEditBotDialog(page, isMobile, botName);
   await expect(page.getByTestId("bot-provider-select")).toHaveValue("prov_oauth_1");
+  await expect(modelInput).toHaveValue("gpt-5.3-codex");
   await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 
@@ -728,6 +797,7 @@ test("optional computer: bot with Computer disabled chats, saves memory, and ren
   await openNewBotDialog(page, isMobile);
   await page.fill("#bot-name", botName);
   await page.fill("#bot-desc", "Bot without Computer sandbox");
+  await page.fill("#bot-model", "gpt-4o-mini");
   await page.selectOption("#bot-sandbox", "none");
   await expect(page.getByTestId("sandbox-disabled-info")).toBeVisible();
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
@@ -774,6 +844,7 @@ test("idle computer lifecycle: starts off, stays off for plain chat, wakes on de
   await openNewBotDialog(page, isMobile);
   await page.fill("#bot-name", botName);
   await page.fill("#bot-desc", "Bot with on-demand idle-shutdown Computer");
+  await page.fill("#bot-model", "gpt-4o-mini");
   await page.selectOption("#bot-sandbox", "emulator_cua");
   await expect(page.getByTestId("bot-sandbox-idle-timeout")).toBeVisible();
   await page.selectOption("#bot-sandbox-idle-timeout", "300");

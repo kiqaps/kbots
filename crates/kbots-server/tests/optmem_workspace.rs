@@ -9,7 +9,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kbots_core::SecretCipher;
-use kbots_db::repos;
+use kbots_db::repos::{self, CreateBotParams};
 use kbots_emulators::StreamableHttpMcpClient;
 use kbots_routines::mint_internal_mcp_token;
 use kbots_server::{AppState, build_router};
@@ -646,23 +646,29 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
         .unwrap();
     assert_eq!(prov.status().as_u16(), 201);
 
-    // Create bot with empty system_prompt and no explicit provider_id/model
-    let bot: Value = http
-        .post(format!("{base}/api/bots"))
-        .json(&json!({
-            "name": "Atlas",
-            "system_prompt": "",
-            "harness_type": "rig",
-            "harness_config": {},
-            "sandbox_provider": "none"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let bot_id = bot["id"].as_str().unwrap().to_string();
+    let prov_json: Value = prov.json().await.unwrap();
+    let ws_id = prov_json["workspace_id"].as_str().unwrap().to_string();
+
+    // Seed a legacy/existing bot directly in SQLite with empty system_prompt and no explicit
+    // provider_id or harness_model so turn hook falls back to the workspace default provider/model
+    // (POST /api/bots requires a non-empty harness_model for newly created non-emulator bots).
+    let bot = repos::create_bot(
+        &state.db,
+        CreateBotParams {
+            workspace_id: &ws_id,
+            name: "Atlas",
+            description: "",
+            system_prompt: "",
+            harness_type: "rig",
+            harness_model: None,
+            harness_config_json: "{}",
+            sandbox_provider: "none",
+            sandbox_config_json: "{}",
+        },
+    )
+    .await
+    .unwrap();
+    let bot_id = bot.id.clone();
 
     let th: Value = http
         .post(format!("{base}/api/bots/{bot_id}/threads"))
@@ -684,10 +690,9 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
     assert_eq!(send.status().as_u16(), 201);
 
     for _ in 0..40 {
-        let msgs =
-            repos::list_thread_messages(&state.db, bot["workspace_id"].as_str().unwrap(), &th_id)
-                .await
-                .unwrap();
+        let msgs = repos::list_thread_messages(&state.db, &ws_id, &th_id)
+            .await
+            .unwrap();
         if let Some(m) = msgs.iter().find(|m| m.sender_type == "assistant")
             && m.status != "streaming"
         {

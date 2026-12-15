@@ -3589,6 +3589,9 @@
               "string",
               "null"
             ]
+          },
+          "use_default": {
+            "type": "boolean"
           }
         }
       },
