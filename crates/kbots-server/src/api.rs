@@ -88,12 +88,21 @@ pub struct CreateBotRequest {
     pub sandbox_config: Option<serde_json::Value>,
 }
 
+fn deserialize_nullable_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateBotRequest {
     pub name: Option<String>,
     pub description: Option<String>,
     pub system_prompt: Option<String>,
     pub harness_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_option")]
     pub harness_model: Option<Option<String>>,
     pub harness_config: Option<serde_json::Value>,
     pub sandbox_provider: Option<String>,
@@ -163,6 +172,15 @@ pub async fn create_bot(
             "invalid harness_type: expected 'rig' or 'emulator'",
         ));
     }
+    let effective_harness = req.harness_type.as_deref().unwrap_or(default_harness);
+    let harness_model = req
+        .harness_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if effective_harness != "emulator" && harness_model.is_none() {
+        return Err(ApiError::bad_request("harness_model is required"));
+    }
     let default_sandbox = if state.emulator_mode {
         "emulator_cua"
     } else {
@@ -185,9 +203,6 @@ pub async fn create_bot(
             "harness_config must be a JSON object",
         ));
     }
-    if let Some(ref sc) = req.sandbox_config {
-        validate_sandbox_config(sc)?;
-    }
     let harness_cfg_str =
         serde_json::to_string(&req.harness_config.unwrap_or_else(|| serde_json::json!({})))
             .unwrap_or_else(|_| "{}".to_string());
@@ -202,8 +217,8 @@ pub async fn create_bot(
             name: req.name.trim(),
             description: &req.description,
             system_prompt: &req.system_prompt,
-            harness_type: req.harness_type.as_deref().unwrap_or(default_harness),
-            harness_model: req.harness_model.as_deref(),
+            harness_type: effective_harness,
+            harness_model,
             harness_config_json: &harness_cfg_str,
             sandbox_provider: req.sandbox_provider.as_deref().unwrap_or(default_sandbox),
             sandbox_config_json: &sandbox_cfg_str,
@@ -278,8 +293,26 @@ pub async fn update_bot(
             "invalid sandbox_provider: expected 'none', 'docker_cua', or 'emulator_cua'",
         ));
     }
-    if let Some(ref sc) = req.sandbox_config {
-        validate_sandbox_config(sc)?;
+    let cleaned_harness_model = req
+        .harness_model
+        .map(|opt| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    if cleaned_harness_model.is_some() || req.harness_type.is_some() {
+        let existing = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
+        let effective_harness = req
+            .harness_type
+            .as_deref()
+            .unwrap_or(&existing.harness_type);
+        let effective_model = match &cleaned_harness_model {
+            Some(opt) => opt.as_deref(),
+            None => existing
+                .harness_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        };
+        if effective_harness != "emulator" && effective_model.is_none() {
+            return Err(ApiError::bad_request("harness_model is required"));
+        }
     }
     let disabling_sandbox = req.sandbox_provider.as_deref() == Some(SandboxKind::None.as_str());
     let bot = repos::update_bot(
@@ -291,7 +324,7 @@ pub async fn update_bot(
             description: req.description,
             system_prompt: req.system_prompt,
             harness_type: req.harness_type,
-            harness_model: req.harness_model,
+            harness_model: cleaned_harness_model,
             harness_config_json: req
                 .harness_config
                 .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())),

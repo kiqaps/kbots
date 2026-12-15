@@ -13,8 +13,9 @@ use kbots_core::{
 use kbots_db::models::LlmProviderRow;
 use kbots_db::repos::{self, CreateLlmProviderParams, UpdateLlmProviderParams};
 use kbots_harness::{
-    DEFAULT_CHATGPT_MODEL, DeviceAuthPollOutcome, ProviderProbeResult, base_url_origin,
-    decrypt_typed_secrets, encrypt_typed_secrets, normalize_base_url, probe_openai_compatible,
+    DEFAULT_CHATGPT_MODEL, DeviceAuthPollOutcome, ProviderProbeResult, ResolvedLlmProvider,
+    base_url_origin, decrypt_typed_secrets, encrypt_typed_secrets, normalize_base_url,
+    probe_openai_compatible, resolve_workspace_provider,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -240,6 +241,8 @@ pub struct UpdateLlmProviderRequest {
 pub struct DiscoverModelsRequest {
     #[serde(default)]
     pub provider_id: Option<String>,
+    #[serde(default)]
+    pub use_default: bool,
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
@@ -613,10 +616,25 @@ pub async fn discover_provider_models(
     auth: AuthContext,
     Json(req): Json<DiscoverModelsRequest>,
 ) -> ApiResult<Json<ProviderProbeResult>> {
-    require_owner(&auth)?;
+    let has_override_fields = clean_opt(req.base_url.clone()).is_some()
+        || req.api_mode.is_some()
+        || clean_opt(req.api_key.clone()).is_some()
+        || req.custom_headers.is_some()
+        || req.clear_api_key
+        || req.clear_custom_headers;
+
+    if has_override_fields {
+        require_owner(&auth)?;
+    }
 
     if let Some(pid) = clean_opt(req.provider_id) {
         let row = repos::get_llm_provider(&state.db, &auth.workspace_id, &pid).await?;
+        if !auth.is_owner() && row.enabled == 0 {
+            return Err(ApiError::bad_request(format!(
+                "LLM provider '{}' is disabled",
+                row.name
+            )));
+        }
         let kind = LlmProviderKind::parse(&row.kind)
             .ok_or_else(|| ApiError::internal("corrupt provider kind"))?;
 
@@ -687,6 +705,42 @@ pub async fn discover_provider_models(
         };
         return Ok(Json(result));
     }
+
+    if req.use_default && !has_override_fields {
+        let resolved =
+            match resolve_workspace_provider(&state.db, &state.cipher, &auth.workspace_id, None)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    return Ok(Json(ProviderProbeResult {
+                        ok: false,
+                        models: Vec::new(),
+                        message: e.to_string(),
+                    }));
+                }
+            };
+
+        let result = match resolved {
+            ResolvedLlmProvider::OpenAiCompatible {
+                config, secrets, ..
+            } => probe_openai_compatible(&config, &secrets, None).await?,
+            ResolvedLlmProvider::OpenAiOAuth {
+                provider_id,
+                workspace_id,
+                ..
+            } => {
+                let cipher = Arc::new(state.cipher.clone());
+                state
+                    .oauth
+                    .probe_oauth_provider(&state.db, &cipher, &workspace_id, &provider_id)
+                    .await?
+            }
+        };
+        return Ok(Json(result));
+    }
+
+    require_owner(&auth)?;
 
     let raw_url = clean_opt(req.base_url).ok_or_else(|| {
         ApiError::bad_request("base_url is required when provider_id is not provided")

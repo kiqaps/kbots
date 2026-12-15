@@ -993,6 +993,7 @@ async fn rig_end_to_end_chat_mcp_tools_metrics_thinking_and_routine_run() {
         .json(&json!({
             "name": "Rig Prod Bot",
             "harness_type": "rig",
+            "harness_model": "gpt-mock",
             "harness_config": { "provider_id": prov_id, "max_turns": 8 },
             "sandbox_provider": "none"
         }))
@@ -1461,5 +1462,224 @@ async fn discover_models_supports_unsaved_credentials_existing_providers_and_adr
             hdrs[0].get("x-stored-header").is_none(),
             "ADR-004 violation: stored custom header leaked to new origin during discovery"
         );
+    }
+}
+
+#[tokio::test]
+async fn rig_bot_requires_harness_model_and_member_can_discover_saved_provider_models() {
+    let mock_state = MockOpenAiServerState::default();
+    let mock_v1 = spawn_mock_openai_server(mock_state).await;
+    let (app, _state, _dir) = test_app(false, false, None).await;
+    let (_ws_id, owner_cookie, member_cookie) = setup_owner_and_member(&app).await;
+
+    // 1. Owner creates an enabled default provider and a disabled provider
+    let enabled_prov = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers")
+                    .header(header::COOKIE, &owner_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "openai_compatible",
+                            "name": "Workspace OpenAI",
+                            "base_url": mock_v1,
+                            "api_mode": "chat",
+                            "default_model": "gpt-4o-mini",
+                            "api_key": "sk-member-discover-secret",
+                            "is_default": true,
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let enabled_prov_id = enabled_prov["id"].as_str().unwrap().to_string();
+
+    let disabled_prov = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers")
+                    .header(header::COOKIE, &owner_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "openai_compatible",
+                            "name": "Disabled OpenAI",
+                            "base_url": mock_v1,
+                            "api_mode": "chat",
+                            "is_default": false,
+                            "enabled": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let disabled_prov_id = disabled_prov["id"].as_str().unwrap().to_string();
+
+    // 2. Member can discover models for an enabled saved provider (without seeing secrets)
+    let member_discover_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::COOKIE, &member_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "provider_id": enabled_prov_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_discover_resp.status(), StatusCode::OK);
+    let member_discover_bytes = axum::body::to_bytes(member_discover_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let member_discover_text = String::from_utf8_lossy(&member_discover_bytes);
+    assert!(!member_discover_text.contains("sk-member-discover-secret"));
+    let member_discover: Value = serde_json::from_slice(&member_discover_bytes).unwrap();
+    assert_eq!(member_discover["ok"], true);
+    assert_eq!(
+        member_discover["models"],
+        json!(["gpt-4o-mini", "gpt-mock"])
+    );
+
+    // 3. Member can discover models for the resolved workspace default provider
+    let member_default_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::COOKIE, &member_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "use_default": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_default_resp.status(), StatusCode::OK);
+    let member_default = read_json(member_default_resp).await;
+    assert_eq!(member_default["ok"], true);
+    assert_eq!(member_default["models"], json!(["gpt-4o-mini", "gpt-mock"]));
+
+    // 4. Member cannot supply base_url override alongside provider_id (403) or discover disabled provider (400)
+    let member_override_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::COOKIE, &member_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": enabled_prov_id,
+                        "base_url": "http://127.0.0.1:19999/v1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_override_resp.status(), StatusCode::FORBIDDEN);
+
+    let member_disabled_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/providers/discover-models")
+                .header(header::COOKIE, &member_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "provider_id": disabled_prov_id }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_disabled_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Creating a Rig bot without harness_model (or blank) fails with 400 Bad Request
+    for bad_body in [
+        json!({ "name": "Missing Model Bot" }),
+        json!({ "name": "Blank Model Bot", "harness_model": "   " }),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bots")
+                    .header(header::COOKIE, &member_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 6. Creating a Rig bot with harness_model succeeds and trims whitespace; PATCH cannot clear it
+    let created_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/bots")
+                .header(header::COOKIE, &member_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Modeled Bot",
+                        "harness_model": "  gpt-4o-mini  ",
+                        "harness_config": { "provider_id": enabled_prov_id }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created_bot = read_json(created_resp).await;
+    assert_eq!(created_bot["harness_model"], "gpt-4o-mini");
+    let bot_id = created_bot["id"].as_str().unwrap();
+
+    for clear_body in [
+        json!({ "harness_model": null }),
+        json!({ "harness_model": "   " }),
+    ] {
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/bots/{bot_id}"))
+                    .header(header::COOKIE, &member_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(clear_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
