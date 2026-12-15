@@ -643,19 +643,26 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 
-  // Verify System Settings renders LLM Providers & Embedded Rig Runtime probe card
+  // Verify System Settings vertical tabs: Runtime & Probes by default, then switch to LLM Providers
   if (isMobile) {
     await page.getByTestId("mobile-tab-settings").click();
     await page.getByTestId("mobile-settings-system").click();
   } else {
     await page.getByTestId("nav-system").click();
   }
+  await expect(page.getByTestId("system-settings-tablist")).toBeVisible();
+  await expect(page.getByTestId("harness-probe-card-rig")).toContainText("Embedded Rig Runtime");
+  await expect(page.getByTestId("harness-probe-card-emulator")).toContainText("In-Process Emulator");
+  await expect(page.getByTestId("llm-providers-section")).toHaveCount(0);
+  await assertNoHorizontalOverflow(page);
+
+  await page.getByTestId("system-settings-tab-providers").click();
+  await expect(page).toHaveURL(/\/settings\/system\?tab=providers$/);
   await expect(page.getByTestId("llm-providers-section")).toBeVisible();
+  await expect(page.getByTestId("harness-probe-card-rig")).toHaveCount(0);
   await expect(page.getByTestId("provider-card-prov_compat_1")).toContainText("OpenAI Gateway");
   await expect(page.getByTestId("provider-card-prov_oauth_1")).toContainText("ChatGPT Plus");
   await expect(page.getByTestId("provider-card-prov_oauth_1")).toContainText("acct_e2e_1");
-  await expect(page.getByTestId("harness-probe-card-rig")).toContainText("Embedded Rig Runtime");
-  await expect(page.getByTestId("harness-probe-card-emulator")).toContainText("In-Process Emulator");
   await assertNoHorizontalOverflow(page);
 });
 
