@@ -10,6 +10,7 @@ import {
   useNavigate,
 } from "@tanstack/react-router";
 import { WorkspaceShell } from "@/components/AppShell";
+import { BrandIcon } from "@/components/BrandIcon";
 import { useAuthStatus } from "@/hooks/useAuth";
 import { LoginPage, SetupPage } from "@/pages/AuthPages";
 
@@ -33,8 +34,9 @@ function RootLayout() {
 
   if (authQuery.isLoading) {
     return (
-      <div className="min-h-dvh flex items-center justify-center bg-background text-muted-foreground text-sm">
-        Loading kbots...
+      <div className="min-h-dvh flex flex-col items-center justify-center gap-3 bg-background text-muted-foreground text-sm">
+        <BrandIcon className="h-10 w-10" />
+        <span>Loading kbots...</span>
       </div>
     );
   }

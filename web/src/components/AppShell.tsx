@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
-  Bot,
   Brain,
   Clock,
   LogOut,
@@ -27,6 +26,7 @@ import {
   type ThreadRow,
 } from "@/api/client";
 import { BotFormDialog } from "@/components/BotFormDialog";
+import { BrandIcon } from "@/components/BrandIcon";
 import { ChatPanel } from "@/components/ChatPanel";
 import { ComputerPanel } from "@/components/ComputerPanel";
 import { MemoryPanel } from "@/components/MemoryPanel";
@@ -239,12 +239,10 @@ export function WorkspaceShell({
           }`}
         >
           <div className={`flex items-center gap-2 ${isCollapsed ? "shrink-0" : "min-w-0"}`}>
-            <div
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground"
+            <BrandIcon
+              className="h-7 w-7"
               data-testid={isDrawer ? "drawer-app-icon" : "sidebar-app-icon"}
-            >
-              <Bot className="h-4 w-4" />
-            </div>
+            />
             {!isCollapsed ? (
               <div className="min-w-0">
                 <p className="text-sm font-semibold leading-tight truncate">
@@ -477,9 +475,7 @@ export function WorkspaceShell({
   const emptyBotCard = (
     <div className="flex flex-1 items-center justify-center p-6">
       <div className="max-w-sm text-center space-y-4">
-        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-          <Bot className="h-6 w-6" />
-        </div>
+        <BrandIcon className="mx-auto h-14 w-14" />
         <div className="space-y-1">
           <h2 className="text-lg font-semibold">Create your first Bot</h2>
           <p className="text-sm text-muted-foreground">
@@ -499,7 +495,7 @@ export function WorkspaceShell({
       {/* Desktop Left Rail (>= 1024px) */}
       {isDesktop ? (
       <aside
-        className={`flex flex-col border-r bg-card/40 p-2.5 shrink-0 transition-[width] ${
+        className={`flex flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground p-2.5 shrink-0 transition-[width] ${
           railCollapsed ? "w-14" : "w-64"
         }`}
         data-testid="desktop-sidebar"
@@ -511,7 +507,7 @@ export function WorkspaceShell({
       {/* Main Column */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
         {/* Top Bar */}
-        <header className="h-12 border-b px-3 flex items-center justify-between gap-2 shrink-0 bg-background">
+        <header className="h-12 border-b px-3 flex items-center justify-between gap-2 shrink-0 bg-card/85 backdrop-blur-xs">
           <div className="flex items-center gap-2 min-w-0">
             {/* Mobile Drawer Trigger */}
             <Button
