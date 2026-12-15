@@ -144,6 +144,7 @@ impl SandboxProvider for EmulatorCuaProvider {
             if let Some(sb) = m.sandbox.take() {
                 sb.shutdown();
             }
+            m.inner.reset_mcp_sessions().await;
             m.state = SandboxState::Stopped;
         }
         Ok(())

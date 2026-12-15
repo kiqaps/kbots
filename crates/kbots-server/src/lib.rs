@@ -1238,7 +1238,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/mcp/integrations/{id}",
             post(integrations::handle_integration_mcp),
         )
-        .route("/mcp/cua", post(cua_mcp::handle_cua_mcp))
+        .route(
+            "/mcp/cua",
+            post(cua_mcp::handle_cua_mcp).delete(cua_mcp::handle_cua_mcp_delete),
+        )
         .route(
             "/api/webhooks/integrations/slack/{id}",
             post(integrations::inbound_slack_webhook),

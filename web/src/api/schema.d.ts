@@ -1203,7 +1203,6 @@ export interface components {
             custom_headers?: {
                 [key: string]: string;
             } | null;
-            default_model?: string | null;
             enabled?: boolean;
             is_default?: boolean;
             kind: components["schemas"]["LlmProviderKind"];
@@ -1385,7 +1384,6 @@ export interface components {
             base_url?: string | null;
             created_at: string;
             custom_header_keys: string[];
-            default_model?: string | null;
             enabled: boolean;
             has_api_key: boolean;
             has_custom_headers: boolean;
@@ -1746,7 +1744,6 @@ export interface components {
             workspace_id: string;
         };
         StartDeviceAuthRequest: {
-            default_model?: string | null;
             is_default?: boolean | null;
             name?: string | null;
             provider_id?: string | null;
@@ -1807,7 +1804,6 @@ export interface components {
             custom_headers?: {
                 [key: string]: string;
             } | null;
-            default_model?: string | null;
             enabled?: boolean | null;
             is_default?: boolean | null;
             name?: string | null;

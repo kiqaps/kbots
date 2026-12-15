@@ -34,7 +34,6 @@ use crate::provider::{ProviderProbeResult, decrypt_typed_secrets, encrypt_typed_
 pub const DEFAULT_OPENAI_AUTH_BASE: &str = "https://auth.openai.com";
 pub const CHATGPT_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const CHATGPT_DEVICE_VERIFY_URL: &str = "https://auth.openai.com/codex/device";
-pub const DEFAULT_CHATGPT_MODEL: &str = chatgpt::DEFAULT_MODEL;
 const DEVICE_CODE_TTL_SECS: i64 = 15 * 60;
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 
@@ -735,21 +734,13 @@ impl OAuthManager {
                     ),
                 })
             }
-            Err(err) => {
-                let default_models: Vec<String> =
-                    serde_json::from_str::<OpenAiOAuthConfig>(&row.config_json)
-                        .ok()
-                        .and_then(|c| c.default_model)
-                        .into_iter()
-                        .collect();
-                Ok(ProviderProbeResult {
-                    ok: true,
-                    models: default_models,
-                    message: format!(
-                        "Authenticated with OpenAI ChatGPT (model list unavailable: {err})"
-                    ),
-                })
-            }
+            Err(err) => Ok(ProviderProbeResult {
+                ok: true,
+                models: Vec::new(),
+                message: format!(
+                    "Authenticated with OpenAI ChatGPT (model list unavailable: {err})"
+                ),
+            }),
         }
     }
 }

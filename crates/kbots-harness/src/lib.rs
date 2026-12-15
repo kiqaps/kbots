@@ -6,9 +6,8 @@ pub mod rig_harness;
 
 pub use mcp::{ConnectedMcpPool, McpToolOrigin};
 pub use oauth::{
-    DEFAULT_CHATGPT_MODEL, DeviceAuthPollOutcome, DeviceAuthStart, OAuthManager,
-    SqliteEncryptedTokenStore, UrlRewriteHttpClient, extract_jwt_profile, format_oauth_error,
-    merge_jwt_claims_into_secrets,
+    DeviceAuthPollOutcome, DeviceAuthStart, OAuthManager, SqliteEncryptedTokenStore,
+    UrlRewriteHttpClient, extract_jwt_profile, format_oauth_error, merge_jwt_claims_into_secrets,
 };
 pub use provider::{
     ProviderProbeResult, ResolvedLlmProvider, base_url_origin, build_http_client_with_headers,

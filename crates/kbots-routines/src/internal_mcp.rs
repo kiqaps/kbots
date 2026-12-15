@@ -305,6 +305,14 @@ pub async fn handle_internal_mcp(
                             "required": ["path"]
                         }
                     }),
+                    json!({
+                        "name": "sandbox_stop",
+                        "description": "Power off and stop this bot's Computer sandbox container (equivalent to clicking Stop in the UI). Preserves all workspace files under /home/cua/workspace; the Computer will wake again on demand if needed later.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    }),
                 ]);
             }
             tools.extend([
@@ -709,6 +717,43 @@ async fn dispatch_internal_tool(
             })?;
             state.sandboxes.delete_file(ws, bot, path).await?;
             Ok(format!("deleted {path}"))
+        }
+        "sandbox_stop" => {
+            if !claims.sandbox_available {
+                return Err(CoreError::Sandbox(
+                    "Bot Computer is not available for this turn (disabled or sandbox backend unavailable)."
+                        .to_string(),
+                ));
+            }
+            let bot_row = repos::get_bot(&state.db, ws, bot).await?;
+            if !state.sandboxes.is_kind_enabled(&bot_row.sandbox_provider) {
+                return Err(CoreError::Sandbox(
+                    "Bot Computer is disabled for this bot.".to_string(),
+                ));
+            }
+            if let Some(ref turn_id) = claims.turn_id {
+                state.sandboxes.release_turn_lease_for_bot(turn_id, bot);
+            }
+            let before = state.sandboxes.get_status(ws, bot, false).await?;
+            if matches!(
+                before.state,
+                kbots_core::SandboxState::Stopped | kbots_core::SandboxState::Destroyed
+            ) {
+                Ok(json!({
+                    "status": "stopped",
+                    "already_stopped": true,
+                    "message": "Bot Computer is already powered off."
+                })
+                .to_string())
+            } else {
+                state.sandboxes.stop_bot_sandbox(ws, bot).await?;
+                Ok(json!({
+                    "status": "stopped",
+                    "already_stopped": false,
+                    "message": "Bot Computer has been powered off. Workspace files under /home/cua/workspace are preserved."
+                })
+                .to_string())
+            }
         }
 
         // ---------- Routines Tools ----------

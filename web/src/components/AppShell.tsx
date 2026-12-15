@@ -376,7 +376,7 @@ export function WorkspaceShell({
         {/* Workspace Header */}
         <div
           className={`flex items-center gap-2 ${
-            isCollapsed ? "flex-col justify-center" : "justify-between px-1"
+            isCollapsed ? "justify-center" : "justify-between px-1"
           }`}
         >
           <div className={`flex items-center gap-2 ${isCollapsed ? "shrink-0" : "min-w-0"}`}>
@@ -397,22 +397,18 @@ export function WorkspaceShell({
               </div>
             ) : null}
           </div>
-          {!isDrawer ? (
+          {!isDrawer && !isCollapsed ? (
             <Button
               type="button"
               variant="ghost"
               size="icon"
               className="h-7 w-7 shrink-0"
-              onClick={() => setRailCollapsed((v) => !v)}
-              aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              title={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              onClick={() => setRailCollapsed(true)}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
               data-testid="sidebar-toggle-btn"
             >
-              {railCollapsed ? (
-                <PanelLeftOpen className="h-4 w-4" />
-              ) : (
-                <PanelLeftClose className="h-4 w-4" />
-              )}
+              <PanelLeftClose className="h-4 w-4" />
             </Button>
           ) : null}
         </div>
@@ -703,8 +699,27 @@ export function WorkspaceShell({
       {/* Main Column */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
         {/* Top Bar */}
-        <header className="h-12 border-b px-3 flex items-center justify-between gap-2 shrink-0 bg-card/85 backdrop-blur-xs">
+        <header
+          className="h-12 border-b px-3 flex items-center justify-between gap-2 shrink-0 bg-card/85 backdrop-blur-xs"
+          data-testid="workspace-topbar"
+        >
           <div className="flex items-center gap-2 min-w-0">
+            {/* Desktop Collapsed Sidebar Expand Trigger */}
+            {isDesktop && railCollapsed ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 shrink-0"
+                onClick={() => setRailCollapsed(false)}
+                aria-label="Expand sidebar"
+                title="Expand sidebar"
+                data-testid="sidebar-toggle-btn"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </Button>
+            ) : null}
+
             {/* Mobile Drawer Trigger */}
             <Button
               type="button"

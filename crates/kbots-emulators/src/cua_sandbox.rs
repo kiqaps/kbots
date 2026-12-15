@@ -74,6 +74,9 @@ impl Default for DesktopState {
 struct McpSessionState {
     initialized_sessions: BTreeSet<String>,
     all_sessions: BTreeSet<String>,
+    /// Tracks named Cua `session` labels owned by a specific `Mcp-Session-Id`, matching
+    /// real `cua-spacesd` transport-ownership semantics (`session_owned_by_other_transport`).
+    named_sessions: BTreeMap<String, String>,
 }
 
 pub struct CuaSandboxInner {
@@ -113,6 +116,15 @@ impl CuaSandboxInner {
             desktop: Mutex::new(DesktopState::default()),
             mcp_sessions: Mutex::new(McpSessionState::default()),
         })
+    }
+
+    /// Clears all in-memory MCP transport sessions (matching real `cua-spacesd` process restart
+    /// when a sandbox container stops while preserving `/home/cua/workspace`).
+    pub async fn reset_mcp_sessions(&self) {
+        let mut guard = self.mcp_sessions.lock().await;
+        guard.all_sessions.clear();
+        guard.initialized_sessions.clear();
+        guard.named_sessions.clear();
     }
 
     pub fn resolve_confined_path(&self, rel: &str, must_exist: bool) -> Result<PathBuf> {
@@ -628,10 +640,23 @@ impl EmulatorCuaSandbox {
 pub fn cua_router(state: Arc<CuaSandboxInner>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
-        .route("/mcp", post(mcp_handler))
+        .route("/mcp", post(mcp_handler).delete(mcp_delete_handler))
         .route("/ui", get(ui_handler))
         .route("/ui/screen.png", get(ui_screen_handler))
         .with_state(state)
+}
+
+async fn mcp_delete_handler(
+    State(state): State<Arc<CuaSandboxInner>>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if let Some(sid) = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+        let mut guard = state.mcp_sessions.lock().await;
+        guard.all_sessions.remove(sid);
+        guard.initialized_sessions.remove(sid);
+        guard.named_sessions.retain(|_, owner| owner != sid);
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn health_handler() -> StatusCode {
@@ -984,6 +1009,42 @@ async fn mcp_handler(
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+
+            if let Some(label) = args
+                .get("session")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let mut guard = state.mcp_sessions.lock().await;
+                if let Some(owner) = guard.named_sessions.get(label)
+                    && owner != &session_id
+                    && guard.all_sessions.contains(owner)
+                {
+                    let refusal = json!({
+                        "status": "refused",
+                        "refusal": {
+                            "code": "session_owned_by_other_transport",
+                            "message": format!(
+                                "session '{label}' is live on another connection (mcp_stdio); make this call from that connection, or use a new session label here"
+                            ),
+                            "owner_transport": "mcp_stdio"
+                        }
+                    });
+                    return Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": refusal.to_string() }]
+                        }
+                    }))
+                    .into_response();
+                }
+                guard
+                    .named_sessions
+                    .insert(label.to_string(), session_id.clone());
+            }
 
             match handle_cua_tool(&state, tool, &args).await {
                 Ok(result) => Json(json!({
