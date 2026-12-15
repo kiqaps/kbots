@@ -324,12 +324,15 @@ pub async fn delete_bot(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let _ = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
+    let thread_ids = repos::list_bot_thread_ids(&state.db, &auth.workspace_id, &id).await?;
     state.turns.cancel_bot_turns(&id).await;
     let _ = state
         .sandboxes
         .destroy_bot_sandbox(&auth.workspace_id, &id)
         .await;
     repos::delete_bot(&state.db, &auth.workspace_id, &id).await?;
+    state.turns.remove_bot_state(&id, &thread_ids).await;
     let workspaces = state.workspaces.clone();
     let ws_id = auth.workspace_id.clone();
     let bot_id = id.clone();
@@ -468,8 +471,10 @@ pub async fn delete_thread(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let _ = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
     state.turns.cancel_thread_turn(&id).await;
     repos::delete_thread(&state.db, &auth.workspace_id, &id).await?;
+    state.turns.remove_thread_stream(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -563,12 +568,13 @@ pub async fn stream_thread(
 
     let hub = state.turns.get_or_create_stream(&id).await;
     let (replay, mut rx) = hub.subscribe(last_event_id).await;
+    let hub_closed = hub.closed_token();
     let shutdown = state.shutdown.clone();
 
     let stream = async_stream::stream! {
         let mut last_sent = last_event_id.unwrap_or(0);
         for ev in replay {
-            if shutdown.is_cancelled() {
+            if shutdown.is_cancelled() || hub_closed.is_cancelled() {
                 return;
             }
             if ev.seq > last_sent {
@@ -581,6 +587,7 @@ pub async fn stream_thread(
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
+                _ = hub_closed.cancelled() => break,
                 res = rx.recv() => {
                     match res {
                         Ok(ev) => {

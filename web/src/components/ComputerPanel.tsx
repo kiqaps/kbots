@@ -51,10 +51,12 @@ function formatShutdownEta(iso: string): string {
 function ScreenView({
   botId,
   agentTurnActive,
+  suspended = false,
   onStreamClosed,
 }: {
   botId: string;
   agentTurnActive: boolean;
+  suspended?: boolean;
   onStreamClosed?: () => void;
 }) {
   const [imgUrl, setImgUrl] = useState<string | null>(null);
@@ -66,6 +68,10 @@ function ScreenView({
   onClosedRef.current = onStreamClosed;
 
   useEffect(() => {
+    if (suspended) {
+      setConnected(false);
+      return;
+    }
     let ws: WebSocket | null = null;
     let closed = false;
 
@@ -100,7 +106,7 @@ function ScreenView({
         urlRef.current = null;
       }
     };
-  }, [botId]);
+  }, [botId, suspended]);
 
   async function sendInput(payload: Record<string, unknown>) {
     setInputErr(null);
@@ -452,10 +458,12 @@ function FilesView({ botId }: { botId: string }) {
 
 export function ComputerPanel({
   botId,
+  suspendLive = false,
   onOpenSystemSettings,
   onEditBot,
 }: {
   botId: string;
+  suspendLive?: boolean;
   onOpenSystemSettings?: () => void;
   onEditBot?: () => void;
 }) {
@@ -464,10 +472,12 @@ export function ComputerPanel({
 
   const statusQuery = useQuery({
     queryKey: ["bots", botId, "sandbox"],
-    refetchInterval: 4000,
-    queryFn: async () => {
+    enabled: !suspendLive,
+    refetchInterval: suspendLive ? false : 4000,
+    queryFn: async ({ signal }) => {
       const { data } = await api.GET("/api/bots/{id}/sandbox", {
         params: { path: { id: botId } },
+        signal,
       });
       return data;
     },
@@ -777,14 +787,16 @@ export function ComputerPanel({
             <ScreenView
               botId={botId}
               agentTurnActive={Boolean(st.agent_turn_active)}
+              suspended={suspendLive}
               onStreamClosed={() => {
+                if (suspendLive) return;
                 void qc.invalidateQueries({ queryKey: ["bots", botId, "sandbox"] });
                 void qc.invalidateQueries({ queryKey: ["bots"] });
               }}
             />
           </TabsContent>
           <TabsContent value="terminal">
-            <TerminalView botId={botId} />
+            {suspendLive ? null : <TerminalView botId={botId} />}
           </TabsContent>
           <TabsContent value="files">
             <FilesView botId={botId} />

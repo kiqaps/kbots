@@ -615,7 +615,13 @@ impl SandboxManager {
         if let Ok(mut act) = self.last_activity.lock() {
             act.remove(bot_id);
         }
-        self.notify_stopped(bot_id);
+        if let Ok(mut notifiers) = self.stop_notifiers.lock()
+            && let Some(tx) = notifiers.remove(bot_id)
+        {
+            let _ = tx.send(());
+        }
+        drop(_guard);
+        self.bot_locks.lock().await.remove(bot_id);
         Ok(())
     }
 

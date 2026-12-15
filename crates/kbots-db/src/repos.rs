@@ -638,6 +638,21 @@ pub async fn list_bot_threads(
     .map_err(map_sqlx_err)
 }
 
+pub async fn list_bot_thread_ids(
+    pool: &DbPool,
+    workspace_id: &str,
+    bot_id: &str,
+) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM threads WHERE workspace_id = ? AND bot_id = ?")
+            .bind(workspace_id)
+            .bind(bot_id)
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_err)?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
 pub async fn get_thread(pool: &DbPool, workspace_id: &str, thread_id: &str) -> Result<ThreadRow> {
     sqlx::query_as("SELECT * FROM threads WHERE workspace_id = ? AND id = ?")
         .bind(workspace_id)

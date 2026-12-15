@@ -10,6 +10,7 @@ import {
   Loader2,
   Send,
   Square,
+  Trash2,
   Wrench,
   X,
   XCircle,
@@ -141,10 +142,19 @@ interface ChatPanelProps {
   bot: BotResponse;
   thread: ThreadRow | null;
   onCreateThread: () => Promise<ThreadRow | null>;
+  onDeleteThread?: (thread: ThreadRow) => void;
+  suspendStream?: boolean;
   onOpenSystemSettings?: () => void;
 }
 
-export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }: ChatPanelProps) {
+export function ChatPanel({
+  bot,
+  thread,
+  onCreateThread,
+  onDeleteThread,
+  suspendStream = false,
+  onOpenSystemSettings,
+}: ChatPanelProps) {
   const qc = useQueryClient();
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -157,10 +167,11 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
 
   const messagesQuery = useQuery({
     queryKey: ["threads", thread?.id, "messages"],
-    enabled: Boolean(thread?.id),
-    queryFn: async () => {
+    enabled: Boolean(thread?.id) && !suspendStream,
+    queryFn: async ({ signal }) => {
       const { data } = await api.GET("/api/threads/{id}/messages", {
         params: { path: { id: thread!.id } },
+        signal,
       });
       return data ?? [];
     },
@@ -172,7 +183,7 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
     setComputerNotice(null);
     lastSeqRef.current = 0;
     setReconnecting(false);
-    if (!thread?.id) return;
+    if (!thread?.id || suspendStream) return;
 
     const threadId = thread.id;
     let closed = false;
@@ -309,7 +320,7 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
       if (retryTimer) clearTimeout(retryTimer);
       es?.close();
     };
-  }, [thread?.id, bot.id, qc]);
+  }, [thread?.id, bot.id, qc, suspendStream]);
 
   const rawMessages: MessageRow[] = messagesQuery.data ?? [];
   const mergedMessages = rawMessages.map((m) => {
@@ -394,6 +405,20 @@ export function ChatPanel({ bot, thread, onCreateThread, onOpenSystemSettings }:
             {bot.harness_type}
             {bot.harness_model ? ` · ${bot.harness_model}` : ""}
           </Badge>
+          {thread && onDeleteThread ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+              aria-label={`Delete thread ${thread.title || "Untitled Thread"}`}
+              title="Delete thread"
+              data-testid="chat-delete-thread-btn"
+              onClick={() => onDeleteThread(thread)}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          ) : null}
         </div>
       </div>
 

@@ -792,3 +792,88 @@ test("idle computer lifecycle: starts off, stays off for plain chat, wakes on de
   await expect(page.getByTestId("bot-sandbox-idle-timeout")).toHaveValue("300");
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 });
+
+test("delete threads and bots: confirmation dialogs, sidebar/header/edit-modal triggers & clean navigation", async ({
+  page,
+}, testInfo) => {
+  const isMobile = testInfo.project.name.includes("mobile");
+  const tag = isMobile ? "Mobile" : "Desktop";
+  const botA = `DeleteBot A ${tag}`;
+  const botB = `DeleteBot B ${tag}`;
+
+  await page.goto("/");
+  await createBotViaUi(page, isMobile, botA);
+  await createBotViaUi(page, isMobile, botB);
+
+  // Send a message in Thread 1 of Bot B
+  await page.getByTestId("chat-input").fill("First thread message");
+  await page.getByTestId("chat-send-btn").click();
+  await expect(page.getByTestId("chat-msg-assistant").first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });
+
+  // Create Thread 2 inside Bot B and wait until the fresh empty thread is selected
+  if (isMobile) {
+    await page.getByTestId("mobile-menu-btn").click();
+    await page.getByTestId("drawer-new-thread-btn").click();
+  } else {
+    await page.getByTestId("new-thread-btn").click();
+  }
+  await expect(page.getByTestId("chat-msg-user")).toHaveCount(0, { timeout: 10_000 });
+  await page.getByTestId("chat-input").fill("Second thread message");
+  await page.getByTestId("chat-send-btn").click();
+  await expect(page.getByTestId("chat-msg-user").first()).toContainText("Second thread message", {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("chat-msg-assistant").first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toHaveCount(0, { timeout: 20_000 });
+
+  // 1. Delete active Thread 2 via ChatPanel header delete button
+  await page.getByTestId("chat-delete-thread-btn").click();
+  await expect(page.getByTestId("delete-thread-dialog")).toBeVisible();
+  await page.getByTestId("confirm-delete-thread-btn").click();
+  await expect(page.getByTestId("delete-thread-dialog")).toHaveCount(0, { timeout: 10_000 });
+
+  // Active view falls back to Thread 1 containing "First thread message"
+  await expect(page.getByTestId("chat-timeline")).toContainText("First thread message", {
+    timeout: 10_000,
+  });
+
+  // 2. Delete remaining Thread 1 via sidebar / mobile drawer delete button
+  if (isMobile) {
+    await page.getByTestId("mobile-menu-btn").click();
+    await page.locator('[data-testid^="drawer-delete-thread-btn-"]').first().click();
+  } else {
+    await page.locator('[data-testid^="delete-thread-btn-"]').first().click();
+  }
+  await expect(page.getByTestId("delete-thread-dialog")).toBeVisible();
+  await page.getByTestId("confirm-delete-thread-btn").click();
+  await expect(page.getByTestId("delete-thread-dialog")).toHaveCount(0, { timeout: 10_000 });
+  await expect(page.getByTestId("chat-timeline")).toContainText(`Start a conversation with ${botB}`, {
+    timeout: 10_000,
+  });
+  await expect(page.getByTestId("chat-delete-thread-btn")).toHaveCount(0);
+
+  // 3. Delete Bot B from Edit Bot modal
+  await openEditBotDialog(page, isMobile, botB);
+  await page.getByTestId("bot-form-delete-btn").click();
+  await expect(page.getByTestId("delete-bot-dialog")).toBeVisible();
+  await page.getByTestId("confirm-delete-bot-btn").click();
+  await expect(page.getByTestId("delete-bot-dialog")).toHaveCount(0, { timeout: 10_000 });
+
+  // Bot B is gone and active bot switches cleanly
+  await expect(page.getByTestId("active-bot-name")).not.toHaveText(botB, { timeout: 10_000 });
+  await assertNoHorizontalOverflow(page);
+
+  // 4. Delete Bot A directly from sidebar / mobile drawer
+  if (isMobile) {
+    await page.getByTestId("mobile-menu-btn").click();
+  }
+  await page.getByRole("button", { name: `Delete ${botA}` }).click();
+  await expect(page.getByTestId("delete-bot-dialog")).toBeVisible();
+  await page.getByTestId("confirm-delete-bot-btn").click();
+  await expect(page.getByTestId("delete-bot-dialog")).toHaveCount(0, { timeout: 10_000 });
+  await expect(page.getByRole("button", { name: `Delete ${botA}` })).toHaveCount(0, {
+    timeout: 10_000,
+  });
+  await assertNoHorizontalOverflow(page);
+});

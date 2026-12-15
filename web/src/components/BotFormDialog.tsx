@@ -9,6 +9,7 @@ import {
   Download,
   Loader2,
   PlugZap,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import {
@@ -62,6 +63,7 @@ interface BotFormDialogProps {
   editingBot?: BotResponse | null;
   emulatorMode?: boolean;
   onSaved?: (bot: BotResponse) => void;
+  onDeleteBot?: (bot: BotResponse) => void;
   onOpenSystemSettings?: () => void;
 }
 
@@ -71,6 +73,7 @@ export function BotFormDialog({
   editingBot,
   emulatorMode,
   onSaved,
+  onDeleteBot,
   onOpenSystemSettings,
 }: BotFormDialogProps) {
   const qc = useQueryClient();
@@ -1003,13 +1006,32 @@ export function BotFormDialog({
             </p>
           ) : null}
 
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Cancel
-            </Button>
-            <Button type="submit" disabled={saving}>
-              {saving ? "Saving..." : editingBot ? "Save Changes" : "Create Bot"}
-            </Button>
+          <div className="flex items-center justify-between gap-2 pt-2">
+            {editingBot && onDeleteBot ? (
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={saving}
+                data-testid="bot-form-delete-btn"
+                onClick={() => {
+                  onOpenChange(false);
+                  onDeleteBot(editingBot);
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+                Delete Bot
+              </Button>
+            ) : (
+              <div />
+            )}
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving}>
+                {saving ? "Saving..." : editingBot ? "Save Changes" : "Create Bot"}
+              </Button>
+            </div>
           </div>
         </form>
       </DialogContent>

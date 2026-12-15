@@ -286,3 +286,211 @@ async fn chat_streaming_sse_reconnect_conflict_cancel_memories_and_recovery() {
         .unwrap();
     assert_eq!(recovered.status, "failed");
 }
+
+#[tokio::test]
+async fn delete_thread_and_delete_bot_clean_up_resources_and_streams() {
+    let (base, state, _dir) = spawn_test_server().await;
+    let http = reqwest::Client::new();
+
+    // Missing resources return 404
+    let missing_thread = http
+        .delete(format!("{base}/api/threads/nonexistent-thread"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_thread.status().as_u16(), 404);
+
+    let missing_bot = http
+        .delete(format!("{base}/api/bots/nonexistent-bot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_bot.status().as_u16(), 404);
+
+    // Create a bot with two threads, messages, memory note, and a routine
+    let bot: Value = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "name": "Disposable Bot",
+            "system_prompt": "Test cleanup"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+    let ws_id = bot["workspace_id"].as_str().unwrap().to_string();
+
+    let thread1: Value = http
+        .post(format!("{base}/api/bots/{bot_id}/threads"))
+        .json(&json!({ "title": "Thread One" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread1_id = thread1["id"].as_str().unwrap().to_string();
+
+    let thread2: Value = http
+        .post(format!("{base}/api/bots/{bot_id}/threads"))
+        .json(&json!({ "title": "Thread Two" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread2_id = thread2["id"].as_str().unwrap().to_string();
+
+    // Send a slow turn on thread 1 and open an SSE stream on it
+    let slow_send = http
+        .post(format!("{base}/api/threads/{thread1_id}/messages"))
+        .json(&json!({ "content": "[simulate:slow ms=8000]" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slow_send.status().as_u16(), 201);
+
+    let sse1 = http
+        .get(format!("{base}/api/threads/{thread1_id}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse1.status().as_u16(), 200);
+    let mut sse1_stream = sse1.bytes_stream();
+
+    // Delete thread 1 while active -> 204, stream terminates cleanly, thread 1 is gone, thread 2 remains
+    let del_t1 = http
+        .delete(format!("{base}/api/threads/{thread1_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_t1.status().as_u16(), 204);
+
+    let sse1_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = sse1_stream.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        sse1_closed.is_ok(),
+        "expected SSE stream for deleted thread to close cleanly"
+    );
+
+    assert_eq!(
+        http.get(format!("{base}/api/threads/{thread1_id}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/threads/{thread1_id}/messages"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+
+    let remaining_threads: Vec<Value> = http
+        .get(format!("{base}/api/bots/{bot_id}/threads"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(remaining_threads.len(), 1);
+    assert_eq!(remaining_threads[0]["id"], thread2_id);
+
+    // Add memory note, routine, and active SSE stream on thread 2, then delete the bot
+    let note_resp = http
+        .post(format!("{base}/api/bots/{bot_id}/memory/notes"))
+        .json(&json!({ "text": "cleanup_check: should be removed with bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(note_resp.status().as_u16(), 201);
+
+    let routine_resp = http
+        .post(format!("{base}/api/bots/{bot_id}/routines"))
+        .json(&json!({
+            "name": "Temp Routine",
+            "prompt": "Ping",
+            "trigger_type": "cron",
+            "cron_expr": "0 * * * *"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(routine_resp.status().as_u16(), 201);
+
+    let bot_dir = state
+        .workspaces
+        .bot_workspace(&ws_id, &bot_id)
+        .unwrap()
+        .root()
+        .to_path_buf();
+    assert!(bot_dir.exists(), "expected host bot workspace dir to exist");
+
+    let sse2 = http
+        .get(format!("{base}/api/threads/{thread2_id}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse2.status().as_u16(), 200);
+    let mut sse2_stream = sse2.bytes_stream();
+
+    let del_bot = http
+        .delete(format!("{base}/api/bots/{bot_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_bot.status().as_u16(), 204);
+
+    let sse2_closed = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = sse2_stream.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        sse2_closed.is_ok(),
+        "expected SSE stream for deleted bot's thread to close cleanly"
+    );
+
+    assert_eq!(
+        http.get(format!("{base}/api/bots/{bot_id}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/threads/{thread2_id}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        404
+    );
+    assert!(
+        !bot_dir.exists(),
+        "expected host bot workspace dir to be deleted"
+    );
+}
