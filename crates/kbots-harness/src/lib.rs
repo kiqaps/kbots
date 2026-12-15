@@ -16,4 +16,4 @@ pub use provider::{
     encrypt_typed_secrets, normalize_base_url, probe_openai_compatible, resolve_workspace_provider,
 };
 pub use registry::HarnessRegistry;
-pub use rig_harness::RigAgentHarness;
+pub use rig_harness::{ResolvedBotLlmInfo, RigAgentHarness, resolve_bot_llm_info};
