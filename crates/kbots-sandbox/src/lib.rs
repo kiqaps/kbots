@@ -10,6 +10,6 @@ pub use docker_cua::{
 };
 pub use emulator_cua::EmulatorCuaProvider;
 pub use manager::{
-    DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS, SandboxLease, SandboxManager, SandboxStatusSummary,
-    parse_bot_idle_timeout_secs,
+    BotSkillsFileLoader, DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS, SandboxLease, SandboxManager,
+    SandboxStatusSummary, parse_bot_idle_timeout_secs,
 };

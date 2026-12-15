@@ -49,6 +49,13 @@ export type EmulatorEndpointsResponse = components["schemas"]["EmulatorEndpoints
 export type LogEntry = components["schemas"]["LogEntry"];
 export type LogStats = components["schemas"]["LogStats"];
 export type SystemLogsResponse = components["schemas"]["SystemLogsResponse"];
+export type SkillBotRef = components["schemas"]["SkillBotRef"];
+export type SkillResourceFile = components["schemas"]["SkillResourceFile"];
+export type SkillFileInput = components["schemas"]["SkillFileInput"];
+export type SkillSummaryResponse = components["schemas"]["SkillSummaryResponse"];
+export type SkillDetailResponse = components["schemas"]["SkillDetailResponse"];
+export type SkillFileContentResponse = components["schemas"]["SkillFileContentResponse"];
+export type ThreadActiveSkillRow = components["schemas"]["ThreadActiveSkillRow"];
 
 export function buildWsUrl(path: string): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";

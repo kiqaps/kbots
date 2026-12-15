@@ -2304,6 +2304,359 @@ pub async fn delete_llm_provider(
     }
 }
 
+// ---------- Agent Skills ----------
+
+pub struct CreateSkillParams<'a> {
+    pub workspace_id: &'a str,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub license: Option<&'a str>,
+    pub compatibility: Option<&'a str>,
+    pub metadata_json: &'a str,
+}
+
+#[derive(Default)]
+pub struct UpdateSkillParams<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub license: Option<Option<&'a str>>,
+    pub compatibility: Option<Option<&'a str>>,
+    pub metadata_json: Option<&'a str>,
+}
+
+pub async fn create_skill(pool: &DbPool, p: CreateSkillParams<'_>) -> Result<SkillRow> {
+    let id = format!("sk_{}", new_id());
+    let now = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO skills (id, workspace_id, name, description, license, compatibility, metadata_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(p.workspace_id)
+    .bind(p.name)
+    .bind(p.description)
+    .bind(p.license)
+    .bind(p.compatibility)
+    .bind(p.metadata_json)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    get_skill(pool, p.workspace_id, &id).await
+}
+
+pub async fn list_skills(pool: &DbPool, workspace_id: &str) -> Result<Vec<SkillRow>> {
+    sqlx::query_as("SELECT * FROM skills WHERE workspace_id = ? ORDER BY name ASC")
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+pub async fn get_skill(pool: &DbPool, workspace_id: &str, skill_id: &str) -> Result<SkillRow> {
+    sqlx::query_as("SELECT * FROM skills WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(skill_id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+pub async fn get_skill_by_name(
+    pool: &DbPool,
+    workspace_id: &str,
+    name: &str,
+) -> Result<Option<SkillRow>> {
+    sqlx::query_as("SELECT * FROM skills WHERE workspace_id = ? AND name = ?")
+        .bind(workspace_id)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
+pub async fn update_skill(
+    pool: &DbPool,
+    workspace_id: &str,
+    skill_id: &str,
+    p: UpdateSkillParams<'_>,
+) -> Result<SkillRow> {
+    let mut row = get_skill(pool, workspace_id, skill_id).await?;
+    if let Some(v) = p.name {
+        row.name = v.to_string();
+    }
+    if let Some(v) = p.description {
+        row.description = v.to_string();
+    }
+    if let Some(v) = p.license {
+        row.license = v.map(String::from);
+    }
+    if let Some(v) = p.compatibility {
+        row.compatibility = v.map(String::from);
+    }
+    if let Some(v) = p.metadata_json {
+        row.metadata_json = v.to_string();
+    }
+    row.updated_at = now_rfc3339();
+
+    sqlx::query(
+        "UPDATE skills
+         SET name = ?, description = ?, license = ?, compatibility = ?, metadata_json = ?, updated_at = ?
+         WHERE workspace_id = ? AND id = ?",
+    )
+    .bind(&row.name)
+    .bind(&row.description)
+    .bind(&row.license)
+    .bind(&row.compatibility)
+    .bind(&row.metadata_json)
+    .bind(&row.updated_at)
+    .bind(workspace_id)
+    .bind(skill_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    Ok(row)
+}
+
+pub async fn touch_skill_updated_at(
+    pool: &DbPool,
+    workspace_id: &str,
+    skill_id: &str,
+) -> Result<()> {
+    let now = now_rfc3339();
+    let res = sqlx::query("UPDATE skills SET updated_at = ? WHERE workspace_id = ? AND id = ?")
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(skill_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    if res.rows_affected() == 0 {
+        return Err(CoreError::NotFound("skill not found".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn delete_skill(pool: &DbPool, workspace_id: &str, skill_id: &str) -> Result<()> {
+    let res = sqlx::query("DELETE FROM skills WHERE workspace_id = ? AND id = ?")
+        .bind(workspace_id)
+        .bind(skill_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    if res.rows_affected() == 0 {
+        return Err(CoreError::NotFound("skill not found".to_string()));
+    }
+    Ok(())
+}
+
+pub async fn list_bot_skills(
+    pool: &DbPool,
+    workspace_id: &str,
+    bot_id: &str,
+) -> Result<Vec<SkillRow>> {
+    sqlx::query_as(
+        "SELECT s.* FROM skills s
+         INNER JOIN bot_skills bs ON bs.skill_id = s.id
+         WHERE s.workspace_id = ? AND bs.bot_id = ?
+         ORDER BY s.name ASC",
+    )
+    .bind(workspace_id)
+    .bind(bot_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+pub async fn list_skill_bots(
+    pool: &DbPool,
+    workspace_id: &str,
+    skill_id: &str,
+) -> Result<Vec<SkillBotRef>> {
+    sqlx::query_as(
+        "SELECT b.id, b.name FROM bots b
+         INNER JOIN bot_skills bs ON bs.bot_id = b.id
+         WHERE b.workspace_id = ? AND bs.skill_id = ?
+         ORDER BY b.name ASC",
+    )
+    .bind(workspace_id)
+    .bind(skill_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+pub async fn set_bot_skills(
+    pool: &DbPool,
+    workspace_id: &str,
+    bot_id: &str,
+    skill_ids: &[String],
+) -> Result<Vec<SkillRow>> {
+    let _ = get_bot(pool, workspace_id, bot_id).await?;
+    let mut deduped = Vec::with_capacity(skill_ids.len());
+    for sid in skill_ids {
+        if !deduped.contains(sid) {
+            let _ = get_skill(pool, workspace_id, sid).await?;
+            deduped.push(sid.clone());
+        }
+    }
+    let now = now_rfc3339();
+    let mut tx = pool.begin().await.map_err(map_sqlx_err)?;
+    sqlx::query("DELETE FROM bot_skills WHERE bot_id = ?")
+        .bind(bot_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+    for sid in &deduped {
+        sqlx::query("INSERT INTO bot_skills (bot_id, skill_id, created_at) VALUES (?, ?, ?)")
+            .bind(bot_id)
+            .bind(sid)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+    }
+    tx.commit().await.map_err(map_sqlx_err)?;
+    list_bot_skills(pool, workspace_id, bot_id).await
+}
+
+pub async fn attach_bot_skill(
+    pool: &DbPool,
+    workspace_id: &str,
+    bot_id: &str,
+    skill_id: &str,
+) -> Result<SkillRow> {
+    let _ = get_bot(pool, workspace_id, bot_id).await?;
+    let skill = get_skill(pool, workspace_id, skill_id).await?;
+    let now = now_rfc3339();
+    sqlx::query("INSERT OR IGNORE INTO bot_skills (bot_id, skill_id, created_at) VALUES (?, ?, ?)")
+        .bind(bot_id)
+        .bind(skill_id)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(skill)
+}
+
+pub async fn detach_bot_skill(
+    pool: &DbPool,
+    workspace_id: &str,
+    bot_id: &str,
+    skill_id: &str,
+) -> Result<()> {
+    let _ = get_bot(pool, workspace_id, bot_id).await?;
+    let _ = get_skill(pool, workspace_id, skill_id).await?;
+    sqlx::query("DELETE FROM bot_skills WHERE bot_id = ? AND skill_id = ?")
+        .bind(bot_id)
+        .bind(skill_id)
+        .execute(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+pub async fn list_thread_active_skills(
+    pool: &DbPool,
+    thread_id: &str,
+) -> Result<Vec<ThreadActiveSkillRow>> {
+    sqlx::query_as(
+        "SELECT thread_id, skill_name, activated_at
+         FROM thread_active_skills
+         WHERE thread_id = ?
+         ORDER BY activated_at ASC, skill_name ASC",
+    )
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
+/// Inserts a skill activation for `thread_id`. Returns `true` if newly inserted, `false` if already active.
+pub async fn add_thread_active_skill(
+    pool: &DbPool,
+    thread_id: &str,
+    skill_name: &str,
+) -> Result<bool> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "INSERT OR IGNORE INTO thread_active_skills (thread_id, skill_name, activated_at)
+         VALUES (?, ?, ?)",
+    )
+    .bind(thread_id)
+    .bind(skill_name)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn rename_thread_active_skill_in_workspace(
+    pool: &DbPool,
+    workspace_id: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<()> {
+    if old_name == new_name {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE OR REPLACE thread_active_skills
+         SET skill_name = ?
+         WHERE skill_name = ?
+           AND thread_id IN (SELECT id FROM threads WHERE workspace_id = ?)",
+    )
+    .bind(new_name)
+    .bind(old_name)
+    .bind(workspace_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+pub async fn remove_thread_active_skill_for_bot(
+    pool: &DbPool,
+    workspace_id: &str,
+    bot_id: &str,
+    skill_name: &str,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM thread_active_skills
+         WHERE skill_name = ?
+           AND thread_id IN (SELECT id FROM threads WHERE workspace_id = ? AND bot_id = ?)",
+    )
+    .bind(skill_name)
+    .bind(workspace_id)
+    .bind(bot_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
+pub async fn remove_thread_active_skill_in_workspace(
+    pool: &DbPool,
+    workspace_id: &str,
+    skill_name: &str,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM thread_active_skills
+         WHERE skill_name = ?
+           AND thread_id IN (SELECT id FROM threads WHERE workspace_id = ?)",
+    )
+    .bind(skill_name)
+    .bind(workspace_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod llm_provider_tests {
     use super::*;
