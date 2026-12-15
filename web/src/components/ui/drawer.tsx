@@ -20,10 +20,10 @@ export function DrawerContent({
 }: DrawerContentProps) {
   return (
     <BaseDialog.Portal>
-      <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs" />
+      <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs" />
       <BaseDialog.Popup
         className={cn(
-          "fixed top-0 bottom-0 z-50 flex w-[85vw] max-w-80 flex-col border bg-background p-4 shadow-xl focus:outline-none overflow-y-auto",
+          "fixed top-0 bottom-0 z-50 flex w-[85vw] max-w-80 flex-col border border-sidebar-border bg-sidebar text-sidebar-foreground p-4 shadow-xl focus:outline-none overflow-y-auto",
           side === "left" ? "left-0 border-r" : "right-0 border-l",
           className,
         )}

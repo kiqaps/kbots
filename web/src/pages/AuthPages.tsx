@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, Lock, ShieldCheck } from "lucide-react";
+import { Check, Lock, ShieldCheck } from "lucide-react";
 import { api, type AuthStatusResponse, extractErrorMessage } from "@/api/client";
+import { BrandIcon } from "@/components/BrandIcon";
 import { OnboardingLlmStep } from "@/components/OnboardingLlmStep";
 import { Button } from "@/components/ui/button";
 import {
@@ -60,9 +61,7 @@ export function SetupPage({
       <Card className="w-full max-w-lg">
         <CardHeader className="space-y-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground shrink-0">
-              <Bot className="h-5 w-5" />
-            </div>
+            <BrandIcon className="h-10 w-10" />
             <div className="min-w-0">
               <CardTitle>
                 {isLlmStep ? "Configure Your First LLM" : "Initialize kbots"}
@@ -227,9 +226,7 @@ export function LoginPage({ onComplete }: { onComplete: () => Promise<void> | vo
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <Bot className="h-5 w-5" />
-            </div>
+            <BrandIcon className="h-10 w-10" />
             <div>
               <CardTitle>Sign in to kbots</CardTitle>
               <CardDescription>Self-hosted multi-bot AI workspace</CardDescription>
