@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use utoipa::ToSchema;
 
-const MAX_REPLAY_EVENTS: usize = 2048;
+const MAX_REPLAY_EVENTS: usize = 4096;
+const STREAM_BROADCAST_CAPACITY: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SequencedSseEvent {
@@ -34,6 +35,13 @@ struct ThreadStreamInner {
     tx: broadcast::Sender<SequencedSseEvent>,
 }
 
+pub struct ThreadStreamSubscription {
+    pub replay: Vec<SequencedSseEvent>,
+    pub rx: broadcast::Receiver<SequencedSseEvent>,
+    pub effective_last_sent: u64,
+    pub sequence_reset: bool,
+}
+
 pub struct ThreadStreamHub {
     inner: Mutex<ThreadStreamInner>,
     closed: CancellationToken,
@@ -47,7 +55,7 @@ impl Default for ThreadStreamHub {
 
 impl ThreadStreamHub {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(STREAM_BROADCAST_CAPACITY);
         Self {
             inner: Mutex::new(ThreadStreamInner {
                 next_seq: 1,
@@ -98,18 +106,48 @@ impl ThreadStreamHub {
         Vec<SequencedSseEvent>,
         broadcast::Receiver<SequencedSseEvent>,
     ) {
+        let sub = self.subscribe_with_reset_check(last_event_id).await;
+        (sub.replay, sub.rx)
+    }
+
+    pub async fn subscribe_with_reset_check(
+        &self,
+        last_event_id: Option<u64>,
+    ) -> ThreadStreamSubscription {
         let guard = self.inner.lock().await;
         let rx = guard.tx.subscribe();
-        let replay = match last_event_id {
-            Some(after) => guard
+        let current_max_seq = guard.next_seq.saturating_sub(1);
+        let (effective_last_sent, sequence_reset) = match last_event_id {
+            Some(after) if after > current_max_seq => (0, true),
+            Some(after) => (after, false),
+            None => (0, false),
+        };
+        let replay = if effective_last_sent == 0 {
+            guard.history.iter().cloned().collect()
+        } else {
+            guard
                 .history
                 .iter()
-                .filter(|e| e.seq > after)
+                .filter(|e| e.seq > effective_last_sent)
                 .cloned()
-                .collect(),
-            None => guard.history.iter().cloned().collect(),
+                .collect()
         };
-        (replay, rx)
+        ThreadStreamSubscription {
+            replay,
+            rx,
+            effective_last_sent,
+            sequence_reset,
+        }
+    }
+
+    pub async fn replay_since(&self, after: u64) -> Vec<SequencedSseEvent> {
+        let guard = self.inner.lock().await;
+        guard
+            .history
+            .iter()
+            .filter(|e| e.seq > after)
+            .cloned()
+            .collect()
     }
 }
 

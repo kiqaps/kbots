@@ -33,6 +33,7 @@ interface ToolEvent {
 }
 
 interface StreamOverlay {
+  threadId: string;
   messageId: string;
   text: string;
   thinking: string;
@@ -40,6 +41,17 @@ interface StreamOverlay {
   inputTokens?: number | null;
   outputTokens?: number | null;
   status: "streaming" | "completed" | "failed" | "cancelled";
+}
+
+function advanceSafeBoundary(text: string, targetIndex: number): number {
+  if (targetIndex >= text.length) return text.length;
+  if (targetIndex <= 0) return 0;
+  const code = text.charCodeAt(targetIndex - 1);
+  // Avoid splitting a UTF-16 surrogate pair (e.g. emoji) mid-character.
+  if (code >= 0xd800 && code <= 0xdbff && targetIndex < text.length) {
+    return targetIndex + 1;
+  }
+  return targetIndex;
 }
 
 function CodeBlock({ className, children }: { className?: string; children?: React.ReactNode }) {
@@ -164,7 +176,21 @@ export function ChatPanel({
   const [computerNotice, setComputerNotice] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
   const [overlay, setOverlay] = useState<StreamOverlay | null>(null);
+  const [revealedState, setRevealedState] = useState<{
+    messageId: string | null;
+    length: number;
+  }>({ messageId: null, length: 0 });
   const lastSeqRef = useRef<number>(0);
+  const liveMessageIdsRef = useRef<Set<string>>(new Set());
+  const rawMessagesRef = useRef<MessageRow[]>([]);
+  const overlayTargetRef = useRef<StreamOverlay | null>(null);
+  const revealedRef = useRef<{ messageId: string | null; length: number }>({
+    messageId: null,
+    length: 0,
+  });
+  const rafIdRef = useRef<number | null>(null);
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const shouldAutoScrollRef = useRef(true);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const messagesQuery = useQuery({
@@ -179,12 +205,29 @@ export function ChatPanel({
     },
   });
 
+  const rawMessages: MessageRow[] = messagesQuery.data ?? [];
+  rawMessagesRef.current = rawMessages;
+
+  // Mark any message currently streaming in the DB as live so SSE replay animates smoothly.
+  for (const m of rawMessages) {
+    if (m.status === "streaming") {
+      liveMessageIdsRef.current.add(m.id);
+    }
+  }
+
   // Sequence-aware SSE connection with automatic Last-Event-ID reconnect
   useEffect(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    revealedRef.current = { messageId: null, length: 0 };
     setOverlay(null);
+    setRevealedState({ messageId: null, length: 0 });
     setComputerNotice(null);
     lastSeqRef.current = 0;
     setReconnecting(false);
+    shouldAutoScrollRef.current = true;
     if (!thread?.id || suspendStream) return;
 
     const threadId = thread.id;
@@ -195,11 +238,18 @@ export function ChatPanel({
     function connect() {
       if (closed) return;
       const qs = lastSeqRef.current > 0 ? `?last_event_id=${lastSeqRef.current}` : "";
-      es = new EventSource(`/api/threads/${threadId}/stream${qs}`);
+      es = new EventSource(`/api/threads/${threadId}/stream${qs}`, {
+        withCredentials: true,
+      });
 
       es.onopen = () => {
         setReconnecting(false);
       };
+
+      es.addEventListener("stream_reset", () => {
+        if (closed) return;
+        lastSeqRef.current = 0;
+      });
 
       const handleEvent = (type: string) => (ev: MessageEvent<string>) => {
         if (closed) return;
@@ -238,11 +288,21 @@ export function ChatPanel({
           return;
         }
 
+        const alreadyCompletedInDb =
+          !liveMessageIdsRef.current.has(parsed.message_id) &&
+          rawMessagesRef.current.some(
+            (m) => m.id === parsed.message_id && m.status === "completed",
+          );
+        if (alreadyCompletedInDb) {
+          return;
+        }
+
         setOverlay((prev) => {
           const base: StreamOverlay =
-            prev && prev.messageId === parsed.message_id
+            prev && prev.messageId === parsed.message_id && prev.threadId === threadId
               ? { ...prev, tools: [...prev.tools] }
               : {
+                  threadId,
                   messageId: parsed.message_id,
                   text: "",
                   thinking: "",
@@ -282,10 +342,16 @@ export function ChatPanel({
           } else if (type === "message_completed") {
             const st = String(parsed.data.status ?? "completed");
             base.status = st === "cancelled" ? "cancelled" : "completed";
-            if (typeof parsed.data.content === "string" && parsed.data.content.length >= base.text.length) {
+            if (
+              typeof parsed.data.content === "string" &&
+              parsed.data.content.length >= base.text.length
+            ) {
               base.text = parsed.data.content;
             }
-            if (typeof parsed.data.thinking_content === "string" && parsed.data.thinking_content.length >= base.thinking.length) {
+            if (
+              typeof parsed.data.thinking_content === "string" &&
+              parsed.data.thinking_content.length >= base.thinking.length
+            ) {
               base.thinking = parsed.data.thinking_content;
             }
             const usage = parsed.data.usage as
@@ -337,30 +403,181 @@ export function ChatPanel({
     };
   }, [thread?.id, bot.id, qc, suspendStream]);
 
-  const rawMessages: MessageRow[] = messagesQuery.data ?? [];
-  const mergedMessages = rawMessages.map((m) => {
-    if (overlay && overlay.messageId === m.id && m.status === "streaming") {
+  const activeOverlay = overlay && overlay.threadId === thread?.id ? overlay : null;
+  if (activeOverlay && activeOverlay.status === "streaming") {
+    liveMessageIdsRef.current.add(activeOverlay.messageId);
+  }
+  overlayTargetRef.current = activeOverlay;
+
+  // Cancel any pending animation frame only on unmount.
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, []);
+
+  // Starvation-free frame-paced token reveal: never cancels an in-flight rAF when
+  // new tokens arrive faster than 60Hz, and smoothly paces larger bursts/replays.
+  useEffect(() => {
+    const cancelRaf = () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+
+    if (!activeOverlay) {
+      cancelRaf();
+      if (revealedRef.current.messageId !== null || revealedRef.current.length !== 0) {
+        revealedRef.current = { messageId: null, length: 0 };
+        setRevealedState({ messageId: null, length: 0 });
+      }
+      return;
+    }
+
+    const { messageId, text, status } = activeOverlay;
+    const shouldAnimate =
+      liveMessageIdsRef.current.has(messageId) || status === "streaming";
+
+    if (!shouldAnimate || status === "cancelled" || status === "failed") {
+      cancelRaf();
+      if (
+        revealedRef.current.messageId !== messageId ||
+        revealedRef.current.length !== text.length
+      ) {
+        revealedRef.current = { messageId, length: text.length };
+        setRevealedState({ messageId, length: text.length });
+      }
+      return;
+    }
+
+    if (revealedRef.current.messageId !== messageId) {
+      cancelRaf();
+      revealedRef.current = { messageId, length: 0 };
+      setRevealedState({ messageId, length: 0 });
+    } else if (revealedRef.current.length > text.length) {
+      revealedRef.current = { messageId, length: text.length };
+      setRevealedState({ messageId, length: text.length });
+    }
+
+    const stepReveal = () => {
+      rafIdRef.current = null;
+      const target = overlayTargetRef.current;
+      if (!target) return;
+      const curLen =
+        revealedRef.current.messageId === target.messageId
+          ? Math.min(revealedRef.current.length, target.text.length)
+          : 0;
+      const remaining = target.text.length - curLen;
+      if (remaining <= 0) return;
+
+      const step = remaining <= 4 ? remaining : Math.max(2, Math.ceil(remaining / 7));
+      const nextLen = advanceSafeBoundary(
+        target.text,
+        Math.min(target.text.length, curLen + step),
+      );
+      revealedRef.current = { messageId: target.messageId, length: nextLen };
+      setRevealedState({ messageId: target.messageId, length: nextLen });
+
+      if (nextLen < target.text.length) {
+        rafIdRef.current = window.requestAnimationFrame(stepReveal);
+      }
+    };
+
+    if (revealedRef.current.length < text.length && rafIdRef.current === null) {
+      rafIdRef.current = window.requestAnimationFrame(stepReveal);
+    }
+  }, [activeOverlay?.messageId, activeOverlay?.text, activeOverlay?.status]);
+
+  const currentRevealedLen =
+    activeOverlay && revealedState.messageId === activeOverlay.messageId
+      ? Math.min(revealedState.length, activeOverlay.text.length)
+      : activeOverlay &&
+          (liveMessageIdsRef.current.has(activeOverlay.messageId) ||
+            activeOverlay.status === "streaming")
+        ? 0
+        : (activeOverlay?.text.length ?? 0);
+
+  const isCatchingUp =
+    Boolean(activeOverlay) &&
+    liveMessageIdsRef.current.has(activeOverlay!.messageId) &&
+    currentRevealedLen < activeOverlay!.text.length &&
+    (activeOverlay!.status === "streaming" || activeOverlay!.status === "completed");
+
+  const visibleOverlayText = activeOverlay
+    ? activeOverlay.text.slice(0, currentRevealedLen)
+    : "";
+
+  const mergedMessages: MessageRow[] = rawMessages.map((m) => {
+    if (
+      activeOverlay &&
+      activeOverlay.messageId === m.id &&
+      (m.status === "streaming" || (isCatchingUp && liveMessageIdsRef.current.has(m.id)))
+    ) {
       return {
         ...m,
-        content: overlay.text || m.content,
-        thinking_content: overlay.thinking || m.thinking_content,
-        input_tokens: overlay.inputTokens ?? m.input_tokens,
-        output_tokens: overlay.outputTokens ?? m.output_tokens,
-        status: overlay.status,
+        content: activeOverlay.text ? visibleOverlayText : m.content,
+        thinking_content: activeOverlay.thinking || m.thinking_content,
+        input_tokens: activeOverlay.inputTokens ?? m.input_tokens,
+        output_tokens: activeOverlay.outputTokens ?? m.output_tokens,
+        status: isCatchingUp ? "streaming" : activeOverlay.status,
         tool_events_json:
-          overlay.tools.length > 0 ? JSON.stringify(overlay.tools) : m.tool_events_json,
+          activeOverlay.tools.length > 0
+            ? JSON.stringify(activeOverlay.tools)
+            : m.tool_events_json,
       };
     }
     return m;
   });
 
+  if (
+    activeOverlay &&
+    (activeOverlay.status === "streaming" || isCatchingUp) &&
+    !rawMessages.some((m) => m.id === activeOverlay.messageId)
+  ) {
+    mergedMessages.push({
+      id: activeOverlay.messageId,
+      workspace_id: bot.workspace_id,
+      thread_id: activeOverlay.threadId,
+      bot_id: bot.id,
+      sender_type: "assistant",
+      sender_user_id: null,
+      content: visibleOverlayText,
+      thinking_content: activeOverlay.thinking || null,
+      tool_events_json: JSON.stringify(activeOverlay.tools),
+      status: isCatchingUp ? "streaming" : activeOverlay.status,
+      error_message: null,
+      input_tokens: activeOverlay.inputTokens ?? null,
+      output_tokens: activeOverlay.outputTokens ?? null,
+      created_at: new Date().toISOString(),
+      completed_at: null,
+    });
+  }
+
   const isStreaming =
-    mergedMessages.some((m) => m.status === "streaming") ||
-    overlay?.status === "streaming";
+    rawMessages.some(
+      (m) =>
+        m.status === "streaming" &&
+        !(activeOverlay?.messageId === m.id && activeOverlay.status !== "streaming"),
+    ) || activeOverlay?.status === "streaming";
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [mergedMessages.length, overlay?.text]);
+    if (!shouldAutoScrollRef.current) return;
+    const el = timelineRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      bottomRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [
+    mergedMessages.length,
+    visibleOverlayText.length,
+    activeOverlay?.thinking.length,
+    activeOverlay?.tools.length,
+  ]);
 
   async function handleSend() {
     const trimmed = input.trim();
@@ -374,7 +591,7 @@ export function ChatPanel({
       }
       if (!targetThread) return;
 
-      const { error } = await api.POST("/api/threads/{id}/messages", {
+      const { data, error } = await api.POST("/api/threads/{id}/messages", {
         params: { path: { id: targetThread.id } },
         body: { content: trimmed },
       });
@@ -387,7 +604,25 @@ export function ChatPanel({
         return;
       }
       setInput("");
-      await qc.invalidateQueries({ queryKey: ["threads", targetThread.id, "messages"] });
+      shouldAutoScrollRef.current = true;
+      if (data?.user_message && data?.assistant_message) {
+        liveMessageIdsRef.current.add(data.assistant_message.id);
+        qc.setQueryData<MessageRow[]>(
+          ["threads", targetThread.id, "messages"],
+          (prev) => {
+            const existing = prev ?? [];
+            const byId = new Map(existing.map((m) => [m.id, m]));
+            byId.set(data.user_message.id, data.user_message);
+            const curAsst = byId.get(data.assistant_message.id);
+            if (!curAsst || curAsst.status === "streaming") {
+              byId.set(data.assistant_message.id, data.assistant_message);
+            }
+            return Array.from(byId.values());
+          },
+        );
+      } else {
+        await qc.invalidateQueries({ queryKey: ["threads", targetThread.id, "messages"] });
+      }
     } finally {
       setSending(false);
     }
@@ -485,7 +720,17 @@ export function ChatPanel({
       ) : null}
 
       {/* Message Timeline */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0" data-testid="chat-timeline">
+      <div
+        ref={timelineRef}
+        onScroll={() => {
+          const el = timelineRef.current;
+          if (!el) return;
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          shouldAutoScrollRef.current = distFromBottom <= 80;
+        }}
+        className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0"
+        data-testid="chat-timeline"
+      >
         {mergedMessages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center py-12 space-y-2">
             <p className="text-sm font-medium">Start a conversation with {bot.name}</p>
@@ -541,8 +786,13 @@ export function ChatPanel({
 
                   {isUser ? (
                     <p className="whitespace-pre-wrap">{msg.content}</p>
-                  ) : (
-                    <div className="prose prose-sm dark:prose-invert max-w-none [&>p]:my-1 [&>ul]:my-1 [&>ol]:my-1">
+                  ) : msg.content ? (
+                    <div
+                      className={`prose prose-sm dark:prose-invert max-w-none [&>p]:my-1 [&>ul]:my-1 [&>ol]:my-1 ${
+                        msg.status === "streaming" ? "streaming-markdown" : ""
+                      }`}
+                      data-streaming={msg.status === "streaming" ? "true" : undefined}
+                    >
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
                         components={{
@@ -551,19 +801,27 @@ export function ChatPanel({
                           ),
                         }}
                       >
-                        {msg.content || (msg.status === "streaming" ? "..." : "")}
+                        {msg.content}
                       </ReactMarkdown>
                     </div>
-                  )}
+                  ) : msg.status === "streaming" &&
+                    !msg.thinking_content &&
+                    tools.length === 0 ? (
+                    <div
+                      className="flex items-center gap-1 py-1 text-muted-foreground"
+                      data-testid="msg-waiting-indicator"
+                      aria-label="Generating response"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-current animate-bounce [animation-delay:-0.3s]" />
+                      <span className="h-1.5 w-1.5 rounded-full bg-current animate-bounce [animation-delay:-0.15s]" />
+                      <span className="h-1.5 w-1.5 rounded-full bg-current animate-bounce" />
+                    </div>
+                  ) : null}
 
-                  {!isUser && msg.status !== "completed" ? (
+                  {!isUser &&
+                  (msg.status === "cancelled" || msg.status === "failed") ? (
                     <div className="mt-1.5 text-[11px] text-muted-foreground">
-                      {msg.status === "streaming" ? (
-                        <div className="flex items-center gap-1.5">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          <span>Streaming...</span>
-                        </div>
-                      ) : msg.status === "cancelled" ? (
+                      {msg.status === "cancelled" ? (
                         <Badge variant="warning" data-testid="msg-cancelled-badge">
                           Cancelled
                         </Badge>

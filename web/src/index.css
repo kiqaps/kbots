@@ -140,3 +140,27 @@
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 }
+
+@keyframes kbots-stream-cursor {
+  0%,
+  45% {
+    opacity: 0.85;
+  }
+  55%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+.streaming-markdown > :where(p, h1, h2, h3, h4, h5, h6, blockquote):last-child::after,
+.streaming-markdown > :where(ul, ol):last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 0.42em;
+  height: 1.05em;
+  margin-left: 0.16em;
+  vertical-align: -0.15em;
+  border-radius: 2px;
+  background-color: currentColor;
+  animation: kbots-stream-cursor 0.85s ease-in-out infinite;
+}

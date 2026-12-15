@@ -494,3 +494,149 @@ async fn delete_thread_and_delete_bot_clean_up_resources_and_streams() {
         "expected host bot workspace dir to be deleted"
     );
 }
+
+#[tokio::test]
+async fn chat_sse_streams_tokens_incrementally_with_no_buffering_headers_and_reset_recovery() {
+    let (base, _state, _dir) = spawn_test_server().await;
+    let http = reqwest::Client::new();
+
+    let bot: Value = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "name": "Stream Bot",
+            "system_prompt": "Stream incrementally"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+
+    let thread: Value = http
+        .post(format!("{base}/api/bots/{bot_id}/threads"))
+        .json(&json!({ "title": "Incremental Stream" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    // 1. Open SSE before sending message and verify anti-buffering headers & immediate flush comment
+    let sse_resp = http
+        .get(format!("{base}/api/threads/{thread_id}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    let cache_control = sse_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cache_control.contains("no-cache") && cache_control.contains("no-transform"),
+        "expected no-cache, no-transform header, got: {cache_control}"
+    );
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+
+    let mut stream = sse_resp.bytes_stream();
+    let initial_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("initial SSE flush comment should arrive immediately")
+        .unwrap()
+        .unwrap();
+    let initial_text = String::from_utf8_lossy(&initial_chunk);
+    assert!(
+        initial_text.contains(": connected"),
+        "expected initial connected comment, got: {initial_text}"
+    );
+
+    // 2. Start a slow turn emitting periodic tick deltas and assert deltas arrive BEFORE completion
+    let send_resp = http
+        .post(format!("{base}/api/threads/{thread_id}/messages"))
+        .json(&json!({ "content": "[simulate:slow ms=600]" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status().as_u16(), 201);
+
+    let mut sse_buf = String::new();
+    let mut first_delta_at: Option<tokio::time::Instant> = None;
+    let mut completed_at: Option<tokio::time::Instant> = None;
+    let mut delta_chunks_before_complete = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next()).await
+        {
+            let piece = String::from_utf8_lossy(&chunk);
+            let now = tokio::time::Instant::now();
+            sse_buf.push_str(&piece);
+            if piece.contains("event: text_delta") && completed_at.is_none() {
+                if first_delta_at.is_none() {
+                    first_delta_at = Some(now);
+                }
+                delta_chunks_before_complete += 1;
+            }
+            if sse_buf.contains("event: message_completed") {
+                completed_at = Some(now);
+                break;
+            }
+        }
+    }
+
+    assert!(
+        delta_chunks_before_complete >= 2,
+        "expected multiple incremental text_delta chunks before completion, got {delta_chunks_before_complete} in:\n{sse_buf}"
+    );
+    let elapsed_between = completed_at
+        .expect("expected message_completed")
+        .saturating_duration_since(first_delta_at.expect("expected first text_delta"));
+    assert!(
+        elapsed_between >= Duration::from_millis(150),
+        "expected incremental streaming spread over time, got only {elapsed_between:?}"
+    );
+
+    // 3. Stale Last-Event-ID ahead of server sequence triggers stream_reset and does not drop new events
+    let stale_sse = http
+        .get(format!("{base}/api/threads/{thread_id}/stream"))
+        .header("Last-Event-ID", "99999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_sse.status().as_u16(), 200);
+    let mut stale_stream = stale_sse.bytes_stream();
+    let mut stale_buf = String::new();
+    let stale_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < stale_deadline {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(300), stale_stream.next()).await
+        {
+            stale_buf.push_str(&String::from_utf8_lossy(&chunk));
+            if stale_buf.contains("event: stream_reset")
+                && stale_buf.contains("event: message_completed")
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        stale_buf.contains("event: stream_reset"),
+        "expected stream_reset for stale Last-Event-ID, got:\n{stale_buf}"
+    );
+    assert!(
+        stale_buf.contains("event: text_delta"),
+        "expected replayed text_delta after sequence reset, got:\n{stale_buf}"
+    );
+}
