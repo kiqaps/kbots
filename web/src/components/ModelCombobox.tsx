@@ -5,12 +5,15 @@ import { cn } from "@/lib/utils";
 
 export interface ModelComboboxProps {
   id: string;
+  label?: string;
+  hideHeader?: boolean;
   value: string;
   onChange: (value: string) => void;
   onUserEdit?: () => void;
   models: string[];
   loading?: boolean;
   placeholder?: string;
+  emptyMessage?: string;
   required?: boolean;
   disabled?: boolean;
   onRefresh?: () => void;
@@ -21,17 +24,24 @@ export interface ModelComboboxProps {
   inputTestId?: string;
   listboxTestId?: string;
   triggerTestId?: string;
+  clearButtonTestId?: string;
+  optionTestIdPrefix?: string;
+  countTestId?: string;
+  noteTestId?: string;
   refreshButtonTestId?: string;
 }
 
 export function ModelCombobox({
   id,
+  label = "Model",
+  hideHeader = false,
   value,
   onChange,
   onUserEdit,
   models,
   loading = false,
   placeholder = "Search or enter model ID...",
+  emptyMessage,
   required = false,
   disabled = false,
   onRefresh,
@@ -42,6 +52,10 @@ export function ModelCombobox({
   inputTestId = "bot-model-combobox",
   listboxTestId = "bot-model-listbox",
   triggerTestId = "bot-model-trigger",
+  clearButtonTestId = "bot-model-clear-btn",
+  optionTestIdPrefix = "bot-model-option",
+  countTestId = "bot-model-count",
+  noteTestId = "bot-model-discovery-note",
   refreshButtonTestId = "bot-model-refresh-btn",
 }: ModelComboboxProps) {
   const [open, setOpen] = useState(false);
@@ -93,34 +107,34 @@ export function ModelCombobox({
 
   return (
     <div className="space-y-1">
-      <div className="flex items-center justify-between gap-2">
-        <label className="text-[11px] font-medium text-muted-foreground" htmlFor={id}>
-          Model{required ? " *" : ""}
-        </label>
-        <div className="flex items-center gap-1.5">
-          {!loading && models.length > 0 ? (
-            <span
-              className="text-[10px] text-muted-foreground"
-              data-testid="bot-model-count"
-            >
-              {models.length} {models.length === 1 ? "model" : "models"}
-            </span>
-          ) : null}
-          {onRefresh ? (
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-              disabled={loading || refreshDisabled || disabled}
-              onClick={onRefresh}
-              data-testid={refreshButtonTestId}
-              title="Discover models from selected provider"
-            >
-              <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
-              <span>{loading ? "Discovering..." : "Refresh"}</span>
-            </button>
-          ) : null}
+      {!hideHeader ? (
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-[11px] font-medium text-muted-foreground" htmlFor={id}>
+            {label}
+            {required ? " *" : ""}
+          </label>
+          <div className="flex items-center gap-1.5">
+            {!loading && models.length > 0 ? (
+              <span className="text-[10px] text-muted-foreground" data-testid={countTestId}>
+                {models.length} {models.length === 1 ? "model" : "models"}
+              </span>
+            ) : null}
+            {onRefresh ? (
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+                disabled={loading || refreshDisabled || disabled}
+                onClick={onRefresh}
+                data-testid={refreshButtonTestId}
+                title="Discover models from selected provider"
+              >
+                <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
+                <span>{loading ? "Discovering..." : "Refresh"}</span>
+              </button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
 
       <Autocomplete.Root
         items={models}
@@ -153,12 +167,12 @@ export function ModelCombobox({
               >
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               </span>
-            ) : value ? (
+            ) : value && !disabled ? (
               <button
                 type="button"
                 tabIndex={-1}
                 aria-label="Clear model"
-                data-testid="bot-model-clear-btn"
+                data-testid={clearButtonTestId}
                 onClick={handleClear}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground hover:bg-muted cursor-pointer"
               >
@@ -201,7 +215,7 @@ export function ModelCombobox({
                         <Autocomplete.Item
                           key={model}
                           value={model}
-                          data-testid={`bot-model-option-${model}`}
+                          data-testid={`${optionTestIdPrefix}-${model}`}
                           className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-xs font-mono cursor-pointer select-none outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
                         >
                           <Check
@@ -224,7 +238,8 @@ export function ModelCombobox({
                       </span>
                     ) : (
                       <span>
-                        No models discovered for this provider. Enter a model ID directly.
+                        {emptyMessage ??
+                          "No models discovered for this provider. Enter a model ID directly."}
                       </span>
                     )}
                   </Autocomplete.Empty>
@@ -238,7 +253,7 @@ export function ModelCombobox({
       {statusText ? (
         <p
           className="text-[11px] text-amber-700 dark:text-amber-300 break-words"
-          data-testid="bot-model-discovery-note"
+          data-testid={noteTestId}
         >
           {statusText}
         </p>

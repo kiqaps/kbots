@@ -107,6 +107,7 @@ export function OnboardingLlmStep({
   const [compatModel, setCompatModel] = useState("");
   const [compatTitleModel, setCompatTitleModel] = useState("");
   const [compatProbeResult, setCompatProbeResult] = useState<ProviderProbeResult | null>(null);
+  const [compatDiscovering, setCompatDiscovering] = useState(false);
   const [createdCompatProviderId, setCreatedCompatProviderId] = useState<string | null>(null);
   const [headersExpanded, setHeadersExpanded] = useState(false);
   const [headerRows, setHeaderRows] = useState<HeaderRow[]>([]);
@@ -118,6 +119,7 @@ export function OnboardingLlmStep({
   const [oauthModel, setOauthModel] = useState("");
   const [oauthTitleModel, setOauthTitleModel] = useState("");
   const [oauthProbeResult, setOauthProbeResult] = useState<ProviderProbeResult | null>(null);
+  const [oauthDiscovering, setOauthDiscovering] = useState(false);
   const [oauthStarting, setOauthStarting] = useState(false);
   const [oauthSession, setOauthSession] = useState<StartDeviceAuthResponse | null>(null);
   const [oauthStatus, setOauthStatus] = useState<
@@ -574,8 +576,8 @@ export function OnboardingLlmStep({
             helperText="Required. Used to automatically generate concise titles for new chat threads."
             value={existingTitleModel}
             onChange={setExistingTitleModel}
-            placeholder="Select a discovered model or enter a model ID (e.g. gpt-4o-mini)"
-            selectPlaceholder="Select a model for thread titles..."
+            placeholder="Search or enter a model ID (e.g. gpt-4o-mini)"
+            selectPlaceholder="Search or select a model for thread titles..."
             required
             autoSelectFirst={false}
             onDiscover={handleDiscoverExisting}
@@ -595,8 +597,7 @@ export function OnboardingLlmStep({
                 </button>
               ) : null
             }
-            inputTestId="onboarding-title-model-input"
-            selectTestId="onboarding-title-model-select"
+            inputTestId="onboarding-title-model-combobox"
             discoverButtonTestId="discover-title-models-btn"
           />
 
@@ -803,13 +804,14 @@ export function OnboardingLlmStep({
             value={compatModel}
             onChange={setCompatModel}
             placeholder="Click Discover Models or enter a model ID (e.g. gpt-4o)"
+            selectPlaceholder="Search or select a default model..."
             required
             onDiscover={handleDiscoverCompatible}
             onProbeResult={setCompatProbeResult}
+            onLoadingChange={setCompatDiscovering}
             discoverDisabled={!compatBaseUrl.trim()}
             resetKey={compatBaseUrl.trim()}
-            inputTestId="onboarding-model-input"
-            selectTestId="discovered-model-select"
+            inputTestId="onboarding-model-combobox"
             discoverButtonTestId="discover-models-btn"
           />
 
@@ -820,13 +822,14 @@ export function OnboardingLlmStep({
               helperText="Required. Used to automatically generate concise titles for new chat threads (a fast, lightweight model works best)."
               value={compatTitleModel}
               onChange={setCompatTitleModel}
-              placeholder="Select a discovered model or enter a model ID (e.g. gpt-4o-mini)"
-              selectPlaceholder="Select a model for thread titles..."
+              placeholder="Search or enter a model ID (e.g. gpt-4o-mini)"
+              selectPlaceholder="Search or select a model for thread titles..."
               required
               autoSelectFirst={false}
               onDiscover={handleDiscoverCompatible}
               externalProbeResult={compatProbeResult}
               onProbeResult={setCompatProbeResult}
+              externalLoading={compatDiscovering}
               hideDiscoverButton={Boolean(
                 compatProbeResult?.ok && compatProbeResult.models.length > 0,
               )}
@@ -845,8 +848,7 @@ export function OnboardingLlmStep({
                   </button>
                 ) : null
               }
-              inputTestId="onboarding-title-model-input"
-              selectTestId="onboarding-title-model-select"
+              inputTestId="onboarding-title-model-combobox"
               discoverButtonTestId="discover-title-models-btn"
             />
           </div>
@@ -1020,13 +1022,14 @@ export function OnboardingLlmStep({
                 value={oauthModel}
                 onChange={setOauthModel}
                 placeholder="gpt-5.4"
+                selectPlaceholder="Search or select a default model..."
                 required
                 onDiscover={handleDiscoverOAuth}
                 onProbeResult={setOauthProbeResult}
+                onLoadingChange={setOauthDiscovering}
                 preferredDefault={connectedProvider.default_model}
                 autoDiscoverKey={connectedProvider.id}
-                inputTestId="onboarding-model-input"
-                selectTestId="discovered-model-select"
+                inputTestId="onboarding-model-combobox"
                 discoverButtonTestId="discover-models-btn"
               />
 
@@ -1037,13 +1040,14 @@ export function OnboardingLlmStep({
                   helperText="Required. Used to automatically generate concise titles for new chat threads."
                   value={oauthTitleModel}
                   onChange={setOauthTitleModel}
-                  placeholder="Select a discovered model or enter a model ID (e.g. gpt-5.4-mini)"
-                  selectPlaceholder="Select a model for thread titles..."
+                  placeholder="Search or enter a model ID (e.g. gpt-5.4-mini)"
+                  selectPlaceholder="Search or select a model for thread titles..."
                   required
                   autoSelectFirst={false}
                   onDiscover={handleDiscoverOAuth}
                   externalProbeResult={oauthProbeResult}
                   onProbeResult={setOauthProbeResult}
+                  externalLoading={oauthDiscovering}
                   hideDiscoverButton={Boolean(
                     oauthProbeResult?.ok && oauthProbeResult.models.length > 0,
                   )}
@@ -1060,8 +1064,7 @@ export function OnboardingLlmStep({
                       </button>
                     ) : null
                   }
-                  inputTestId="onboarding-title-model-input"
-                  selectTestId="onboarding-title-model-select"
+                  inputTestId="onboarding-title-model-combobox"
                   discoverButtonTestId="discover-title-models-btn"
                 />
               </div>

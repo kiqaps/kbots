@@ -908,6 +908,7 @@ export function LlmProvidersPanel() {
               value={formDefaultModel}
               onChange={setFormDefaultModel}
               placeholder={editingProvider?.kind === "openai_oauth" ? "gpt-5.4" : "gpt-4o-mini"}
+              selectPlaceholder="Search or select a default model..."
               onDiscover={handleDiscoverInDialog}
               discoverDisabled={
                 editingProvider?.kind === "openai_oauth"
@@ -916,8 +917,7 @@ export function LlmProvidersPanel() {
               }
               preferredDefault={editingProvider?.default_model ?? null}
               resetKey={`${dialogOpen ? "open" : "closed"}:${editingProvider?.id ?? "new"}:${formBaseUrl.trim()}`}
-              inputTestId="provider-default-model-input"
-              selectTestId="provider-default-model-select"
+              inputTestId="provider-default-model-combobox"
               discoverButtonTestId="provider-discover-models-btn"
             />
 
@@ -1219,11 +1219,11 @@ export function LlmProvidersPanel() {
                     value={deviceDefaultModel}
                     onChange={setDeviceDefaultModel}
                     placeholder="gpt-5.4"
+                    selectPlaceholder="Search or select a default model..."
                     onDiscover={handleDiscoverConnectedOAuth}
                     preferredDefault={deviceConnectedProvider.default_model}
                     autoDiscoverKey={deviceConnectedProvider.id}
-                    inputTestId="oauth-connected-model-input"
-                    selectTestId="oauth-connected-model-select"
+                    inputTestId="oauth-connected-model-combobox"
                     discoverButtonTestId="oauth-discover-models-btn"
                   />
                 ) : null}
@@ -1342,14 +1342,13 @@ export function LlmProvidersPanel() {
                     setTitleError(null);
                   }}
                   placeholder="gpt-4o-mini"
-                  selectPlaceholder="Select a model for thread titles..."
+                  selectPlaceholder="Search or select a model for thread titles..."
                   required
                   autoSelectFirst={false}
                   onDiscover={handleDiscoverTitleModels}
                   discoverDisabled={!titleProviderId}
                   resetKey={titleProviderId}
-                  inputTestId="thread-title-model-input"
-                  selectTestId="thread-title-model-select"
+                  inputTestId="thread-title-model-combobox"
                   discoverButtonTestId="thread-title-discover-btn"
                 />
               </div>
