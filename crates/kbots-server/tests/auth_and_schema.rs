@@ -463,7 +463,7 @@ async fn onboarding_requires_first_llm_provider_for_owner_until_configured() {
     .unwrap();
     assert_eq!(status_with_disabled["needs_llm_setup"], true);
 
-    // 4. Enabling the provider completes onboarding (needs_llm_setup == false)
+    // 4. Enabling the provider alone does NOT complete onboarding until a thread title model is selected
     let enable_resp = app
         .clone()
         .oneshot(
@@ -479,7 +479,234 @@ async fn onboarding_requires_first_llm_provider_for_owner_until_configured() {
         .unwrap();
     assert_eq!(enable_resp.status(), StatusCode::OK);
 
+    let owner_status_without_title_model: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/auth/status")
+                        .header(header::COOKIE, &owner_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owner_status_without_title_model["needs_setup"], false);
+    assert_eq!(owner_status_without_title_model["needs_llm_setup"], true);
+    assert_eq!(owner_status_without_title_model["authenticated"], true);
+
+    // 5. Workspace settings validation rejects empty model and unknown provider
+    let empty_model_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/workspace/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::from(
+                    json!({
+                        "thread_title_provider_id": prov_id,
+                        "thread_title_model": "   "
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_model_resp.status(), StatusCode::BAD_REQUEST);
+
+    let missing_prov_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/workspace/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::from(
+                    json!({
+                        "thread_title_provider_id": "nonexistent-provider",
+                        "thread_title_model": "gpt-4o-mini"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_prov_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Selecting a thread title model completes onboarding (needs_llm_setup == false)
+    let set_title_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/workspace/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::from(
+                    json!({
+                        "thread_title_provider_id": prov_id,
+                        "thread_title_model": "gpt-4o-mini"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_title_resp.status(), StatusCode::OK);
+    let set_title_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(set_title_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(set_title_body["thread_title_provider_id"], prov_id);
+    assert_eq!(set_title_body["thread_title_model"], "gpt-4o-mini");
+
     let owner_status_after: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/auth/status")
+                        .header(header::COOKIE, &owner_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_body(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(owner_status_after["needs_setup"], false);
+    assert_eq!(owner_status_after["needs_llm_setup"], false);
+    assert_eq!(owner_status_after["authenticated"], true);
+    assert_eq!(
+        owner_status_after["workspace"]["thread_title_provider_id"],
+        prov_id
+    );
+    assert_eq!(
+        owner_status_after["workspace"]["thread_title_model"],
+        "gpt-4o-mini"
+    );
+
+    // 7. RBAC: workspace member can read settings (200) but cannot update them (403)
+    let create_member_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspace/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::from(
+                    json!({
+                        "email": "member@kbots.test",
+                        "display_name": "Member",
+                        "role": "member"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_member_resp.status(), StatusCode::CREATED);
+    let member_created: Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_member_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let member_pw = member_created["initial_password"].as_str().unwrap();
+
+    let member_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "email": "member@kbots.test",
+                        "password": member_pw
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_login.status(), StatusCode::OK);
+    let member_cookie = extract_session_cookie(&member_login);
+
+    let member_get_settings = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/workspace/settings")
+                .header(header::COOKIE, &member_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_get_settings.status(), StatusCode::OK);
+
+    let member_put_settings = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/workspace/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, &member_cookie)
+                .body(Body::from(
+                    json!({
+                        "thread_title_provider_id": prov_id,
+                        "thread_title_model": "gpt-4o"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_put_settings.status(), StatusCode::FORBIDDEN);
+
+    // 8. Deleting the configured provider clears workspace thread title settings and re-enables needs_llm_setup
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/providers/{prov_id}"))
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    let owner_status_after_delete: Value = serde_json::from_slice(
         &axum::body::to_bytes(
             app.oneshot(
                 Request::builder()
@@ -497,11 +724,11 @@ async fn onboarding_requires_first_llm_provider_for_owner_until_configured() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(owner_status_after["needs_setup"], false);
-    assert_eq!(owner_status_after["needs_llm_setup"], false);
-    assert_eq!(owner_status_after["authenticated"], true);
+    assert_eq!(owner_status_after_delete["needs_llm_setup"], true);
+    assert!(owner_status_after_delete["workspace"]["thread_title_provider_id"].is_null());
+    assert!(owner_status_after_delete["workspace"]["thread_title_model"].is_null());
 
-    // 5. dev_no_auth mode bypasses both needs_setup and needs_llm_setup
+    // 9. dev_no_auth mode bypasses both needs_setup and needs_llm_setup
     let (dev_app, _dev_state, _dev_dir) = test_app(true).await;
     let dev_status: Value = serde_json::from_slice(
         &axum::body::to_bytes(

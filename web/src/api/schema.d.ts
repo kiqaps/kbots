@@ -996,6 +996,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workspace/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_workspace_settings"];
+        put: operations["update_workspace_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workspace/users": {
         parameters: {
             query?: never;
@@ -1642,6 +1658,10 @@ export interface components {
         UpdateThreadRequest: {
             title: string;
         };
+        UpdateWorkspaceSettingsRequest: {
+            thread_title_model: string;
+            thread_title_provider_id: string;
+        };
         WakeItem: {
             date: string;
             id: number;
@@ -1670,7 +1690,13 @@ export interface components {
             id: string;
             name: string;
             slug: string;
+            thread_title_model?: string | null;
+            thread_title_provider_id?: string | null;
             updated_at: string;
+        };
+        WorkspaceSettingsResponse: {
+            thread_title_model?: string | null;
+            thread_title_provider_id?: string | null;
         };
         ZoomResult: {
             block_id: string;
@@ -3911,6 +3937,60 @@ export interface operations {
                 };
             };
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_workspace_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_workspace_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateWorkspaceSettingsRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSettingsResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

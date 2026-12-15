@@ -112,6 +112,8 @@ pub async fn setup_initial_owner(
             id: ws_id.clone(),
             name: workspace_name.to_string(),
             slug: ws_slug,
+            thread_title_provider_id: None,
+            thread_title_model: None,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -199,6 +201,8 @@ pub async fn create_workspace(pool: &DbPool, name: &str, slug: &str) -> Result<W
         id,
         name: name.to_string(),
         slug: slug.to_string(),
+        thread_title_provider_id: None,
+        thread_title_model: None,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -210,6 +214,33 @@ pub async fn get_workspace(pool: &DbPool, workspace_id: &str) -> Result<Workspac
         .fetch_one(pool)
         .await
         .map_err(map_sqlx_err)
+}
+
+pub async fn update_workspace_thread_title_model(
+    pool: &DbPool,
+    workspace_id: &str,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> Result<WorkspaceRow> {
+    let now = now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE workspaces
+         SET thread_title_provider_id = ?, thread_title_model = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(provider_id)
+    .bind(model)
+    .bind(&now)
+    .bind(workspace_id)
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    if res.rows_affected() == 0 {
+        return Err(CoreError::NotFound(format!(
+            "workspace {workspace_id} not found"
+        )));
+    }
+    get_workspace(pool, workspace_id).await
 }
 
 pub async fn create_user(
@@ -863,6 +894,22 @@ pub async fn list_thread_messages(
     .fetch_all(pool)
     .await
     .map_err(map_sqlx_err)
+}
+
+pub async fn count_thread_user_messages(
+    pool: &DbPool,
+    workspace_id: &str,
+    thread_id: &str,
+) -> Result<i64> {
+    let (cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM messages WHERE workspace_id = ? AND thread_id = ? AND sender_type = 'user'",
+    )
+    .bind(workspace_id)
+    .bind(thread_id)
+    .fetch_one(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+    Ok(cnt)
 }
 
 pub async fn reconcile_orphaned_streaming_messages(pool: &DbPool) -> Result<u64> {
@@ -2207,18 +2254,54 @@ pub async fn delete_llm_provider(
     workspace_id: &str,
     provider_id: &str,
 ) -> Result<()> {
-    let res = sqlx::query("DELETE FROM llm_providers WHERE workspace_id = ? AND id = ?")
-        .bind(workspace_id)
-        .bind(provider_id)
-        .execute(pool)
+    let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
         .await
         .map_err(map_sqlx_err)?;
-    if res.rows_affected() == 0 {
-        return Err(CoreError::NotFound(format!(
-            "LLM provider {provider_id} not found"
-        )));
+
+    let now = now_rfc3339();
+    let res = async {
+        let _ = sqlx::query(
+            "UPDATE workspaces
+             SET thread_title_provider_id = NULL, thread_title_model = NULL, updated_at = ?
+             WHERE id = ? AND thread_title_provider_id = ?",
+        )
+        .bind(&now)
+        .bind(workspace_id)
+        .bind(provider_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let del = sqlx::query("DELETE FROM llm_providers WHERE workspace_id = ? AND id = ?")
+            .bind(workspace_id)
+            .bind(provider_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_err)?;
+        if del.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!(
+                "LLM provider {provider_id} not found"
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    match res {
+        Ok(()) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_err)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

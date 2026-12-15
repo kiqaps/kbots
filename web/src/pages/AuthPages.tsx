@@ -68,7 +68,7 @@ export function SetupPage({
               </CardTitle>
               <CardDescription>
                 {isLlmStep
-                  ? "Connect an OpenAI-compatible provider or OpenAI OAuth account before entering your workspace"
+                  ? "Connect an LLM provider and select a model for generating thread titles before entering your workspace"
                   : "Create your default workspace and admin account"}
               </CardDescription>
             </div>

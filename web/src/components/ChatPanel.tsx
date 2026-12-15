@@ -226,6 +226,18 @@ export function ChatPanel({
           return;
         }
 
+        if (type === "thread_title_updated") {
+          const nextTitle =
+            typeof parsed.data.title === "string" ? parsed.data.title.trim() : "";
+          if (nextTitle) {
+            qc.setQueryData<ThreadRow[]>(["threads", bot.id], (prev) =>
+              prev?.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
+            );
+            void qc.invalidateQueries({ queryKey: ["threads", bot.id] });
+          }
+          return;
+        }
+
         setOverlay((prev) => {
           const base: StreamOverlay =
             prev && prev.messageId === parsed.message_id
@@ -301,6 +313,7 @@ export function ChatPanel({
         "tool_call_start",
         "tool_call_result",
         "computer_unavailable",
+        "thread_title_updated",
         "message_completed",
         "error",
       ]) {

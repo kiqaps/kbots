@@ -9,7 +9,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use kbots_core::SecretCipher;
-use kbots_db::repos;
+use kbots_db::repos::{self, CreateBotParams};
 use kbots_emulators::StreamableHttpMcpClient;
 use kbots_routines::mint_internal_mcp_token;
 use kbots_server::{AppState, build_router};
@@ -567,8 +567,22 @@ async fn turn_hook_injects_memory_wake_and_pending_nap_into_system_prompt() {
         reqs[0]
     );
     assert!(
+        sys_text.contains("## Identity")
+            && sys_text.contains("- Bot name: Memory Aware Bot")
+            && sys_text.contains("- LLM provider: Mock OpenAI (openai_compatible)")
+            && sys_text.contains("- Model: gpt-mock"),
+        "missing bot identity block in system prompt: {sys_text}"
+    );
+    assert!(
         sys_text.contains("## Memory"),
         "missing ## Memory header: {sys_text}"
+    );
+    let idx_prompt = sys_text.find("You are a diligent SRE assistant.").unwrap();
+    let idx_identity = sys_text.find("## Identity").unwrap();
+    let idx_memory = sys_text.find("## Memory").unwrap();
+    assert!(
+        idx_prompt < idx_identity && idx_identity < idx_memory,
+        "expected order: bot prompt < ## Identity < ## Memory, got: {sys_text}"
     );
     assert!(
         sys_text.contains("#0-1 [pending compression"),
@@ -582,5 +596,140 @@ async fn turn_hook_injects_memory_wake_and_pending_nap_into_system_prompt() {
         sys_text.contains("Production DB uses WAL mode")
             && sys_text.contains("Deploy window is Tuesdays 14:00 UTC"),
         "missing raw memories inside nap prompt: {sys_text}"
+    );
+}
+
+#[tokio::test]
+async fn turn_hook_injects_identity_from_workspace_default_provider() {
+    let (mock_url, capture) = spawn_capturing_openai_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = kbots_db::connect_and_migrate(&kbots_db::DbConfig::from_path(
+        dir.path().join("identity_default_provider.db"),
+    ))
+    .await
+    .unwrap();
+    let state = Arc::new(AppState::new_with_data_dir(
+        db,
+        SecretCipher::generate(),
+        true,
+        false,
+        None,
+        dir.path().to_path_buf(),
+    ));
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    state
+        .set_internal_base_url(format!("http://127.0.0.1:{}", addr.port()))
+        .await;
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // Configure default workspace provider with a default_model
+    let prov = http
+        .post(format!("{base}/api/providers"))
+        .json(&json!({
+            "kind": "openai_compatible",
+            "name": "Workspace Primary",
+            "base_url": mock_url,
+            "api_mode": "chat",
+            "default_model": "gpt-default-fallback",
+            "api_key": "sk-test",
+            "is_default": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prov.status().as_u16(), 201);
+
+    let prov_json: Value = prov.json().await.unwrap();
+    let ws_id = prov_json["workspace_id"].as_str().unwrap().to_string();
+
+    // Seed a legacy/existing bot directly in SQLite with empty system_prompt and no explicit
+    // provider_id or harness_model so turn hook falls back to the workspace default provider/model
+    // (POST /api/bots requires a non-empty harness_model for newly created non-emulator bots).
+    let bot = repos::create_bot(
+        &state.db,
+        CreateBotParams {
+            workspace_id: &ws_id,
+            name: "Atlas",
+            description: "",
+            system_prompt: "",
+            harness_type: "rig",
+            harness_model: None,
+            harness_config_json: "{}",
+            sandbox_provider: "none",
+            sandbox_config_json: "{}",
+        },
+    )
+    .await
+    .unwrap();
+    let bot_id = bot.id.clone();
+
+    let th: Value = http
+        .post(format!("{base}/api/bots/{bot_id}/threads"))
+        .json(&json!({ "title": "Identity Check" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let th_id = th["id"].as_str().unwrap().to_string();
+
+    let send = http
+        .post(format!("{base}/api/threads/{th_id}/messages"))
+        .json(&json!({ "content": "Who are you and what model are you using?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send.status().as_u16(), 201);
+
+    for _ in 0..40 {
+        let msgs = repos::list_thread_messages(&state.db, &ws_id, &th_id)
+            .await
+            .unwrap();
+        if let Some(m) = msgs.iter().find(|m| m.sender_type == "assistant")
+            && m.status != "streaming"
+        {
+            assert_eq!(m.status, "completed");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let reqs = capture.requests.lock().unwrap();
+    assert!(!reqs.is_empty(), "expected at least one LLM request");
+    let sys_text: String = reqs[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+        .filter_map(|m| {
+            if let Some(s) = m["content"].as_str() {
+                Some(s.to_string())
+            } else if let Some(arr) = m["content"].as_array() {
+                Some(
+                    arr.iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        sys_text.starts_with(
+            "## Identity\n- Bot name: Atlas\n- LLM provider: Workspace Primary (openai_compatible)\n- Model: gpt-default-fallback\n\n## Memory"
+        ),
+        "unexpected system prompt for default-provider bot: {sys_text}"
     );
 }

@@ -1683,3 +1683,276 @@ async fn rig_bot_requires_harness_model_and_member_can_discover_saved_provider_m
         assert_eq!(patch_resp.status(), StatusCode::BAD_REQUEST);
     }
 }
+
+#[tokio::test]
+async fn automatic_thread_title_generation_uses_configured_model_and_emits_sse() {
+    let seen_models: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen_models_srv = seen_models.clone();
+
+    let mock_router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let seen = seen_models_srv.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or("").to_string();
+                seen.lock().unwrap().push(model.clone());
+                let text = if model == "title-fast-model" {
+                    "\"Kubernetes Pod Crash Investigation.\""
+                } else {
+                    "I can help debug your Kubernetes pod."
+                };
+                let chunks = [
+                    format!(
+                        "data: {}\n\n",
+                        json!({"id":"t1","object":"chat.completion.chunk","created":1,"model":model,"choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":null}]})
+                    ),
+                    format!(
+                        "data: {}\n\n",
+                        json!({"id":"t1","object":"chat.completion.chunk","created":1,"model":model,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+                    ),
+                    "data: [DONE]\n\n".to_string(),
+                ];
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(chunks.concat()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_v1 = format!("http://{addr}/v1");
+
+    let (app, state, _dir) = test_app(true, false, None).await;
+
+    // 1. Create provider & configure dedicated thread title model
+    let created_prov = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/providers")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "openai_compatible",
+                            "name": "Title Test Gateway",
+                            "base_url": mock_v1,
+                            "api_mode": "chat",
+                            "default_model": "chat-main-model",
+                            "is_default": true,
+                            "enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let prov_id = created_prov["id"].as_str().unwrap();
+
+    let set_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/workspace/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "thread_title_provider_id": prov_id,
+                        "thread_title_model": "title-fast-model"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), StatusCode::OK);
+
+    // 2. Create bot & placeholder-titled thread ("New Chat")
+    let bot = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/bots")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "Ops Bot",
+                            "harness_type": "rig",
+                            "harness_model": "chat-main-model",
+                            "sandbox_provider": "none"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let bot_id = bot["id"].as_str().unwrap();
+
+    let thread = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/bots/{bot_id}/threads"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "title": "New Chat" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let thread_id = thread["id"].as_str().unwrap();
+
+    // 3. Send first message and wait for automatic title generation + SSE event
+    let send_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{thread_id}/messages"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "content": "My Kubernetes pod keeps crashing with OOMKilled" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), StatusCode::CREATED);
+
+    let mut updated_title = String::new();
+    for _ in 0..100 {
+        let th = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/threads/{thread_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let t = th["title"].as_str().unwrap_or("").to_string();
+        if t != "New Chat" {
+            updated_title = t;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(updated_title, "Kubernetes Pod Crash Investigation");
+
+    // `spawn_thread_title_generation` persists the title to SQLite before publishing
+    // `thread_title_updated` to the stream hub, so wait for the event via replay or
+    // the live broadcast receiver rather than assuming publish has already completed.
+    let hub = state.turns.get_or_create_stream(thread_id).await;
+    let (replay, mut rx) = hub.subscribe(None).await;
+    let is_expected_title_event = |ev: &kbots_server::chat::SequencedSseEvent| {
+        ev.event == "thread_title_updated"
+            && ev.data["title"] == "Kubernetes Pod Crash Investigation"
+    };
+    let mut saw_title_event = replay.iter().any(is_expected_title_event);
+    if !saw_title_event {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_title_event {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(ev)) => {
+                    if is_expected_title_event(&ev) {
+                        saw_title_event = true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let (latest_replay, _) = hub.subscribe(None).await;
+                    if latest_replay.iter().any(is_expected_title_event) {
+                        saw_title_event = true;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+    }
+    let (final_replay, _) = hub.subscribe(None).await;
+    assert!(
+        saw_title_event && final_replay.iter().any(is_expected_title_event),
+        "expected thread_title_updated SSE event in replay, got: {final_replay:?}"
+    );
+    assert!(
+        seen_models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "title-fast-model"),
+        "expected configured title-fast-model to be called"
+    );
+
+    // 4. Manually titled thread must NOT be overwritten
+    let manual_thread = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/bots/{bot_id}/threads"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Manual Custom Title" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let manual_tid = manual_thread["id"].as_str().unwrap();
+
+    let manual_send = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/threads/{manual_tid}/messages"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "content": "Hello on a custom titled thread" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(manual_send.status(), StatusCode::CREATED);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let manual_after = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri(format!("/api/threads/{manual_tid}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(manual_after["title"], "Manual Custom Title");
+}

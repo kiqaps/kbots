@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,13 +15,27 @@ import { Select } from "@/components/ui/select";
 export interface ModelSelectorFieldProps {
   id: string;
   label?: string;
+  helperText?: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
+  selectPlaceholder?: string;
   required?: boolean;
   onDiscover: () => Promise<ProviderProbeResult | null>;
   discoverDisabled?: boolean;
   preferredDefault?: string | null;
+  /** When false, discovering models populates the dropdown without auto-selecting the first item. */
+  autoSelectFirst?: boolean;
+  /** Optional shared discovery result supplied by a parent form. */
+  externalProbeResult?: ProviderProbeResult | null;
+  /** Callback fired when this field discovers models or resets discovery state. */
+  onProbeResult?: (result: ProviderProbeResult | null) => void;
+  /** Hide the Discover button (useful when another field in the same form owns discovery). */
+  hideDiscoverButton?: boolean;
+  /** Hide the probe status alert banner (useful when another field displays it). */
+  hideStatusBanner?: boolean;
+  /** Optional extra control rendered in the field label row. */
+  actionSlot?: ReactNode;
   /** When this changes to a non-empty value, discovery triggers automatically once. */
   autoDiscoverKey?: string | null;
   /** When this changes, stale discovery results are cleared without wiping the typed value. */
@@ -34,13 +48,21 @@ export interface ModelSelectorFieldProps {
 export function ModelSelectorField({
   id,
   label = "Default Model",
+  helperText,
   value,
   onChange,
   placeholder = "gpt-4o-mini",
+  selectPlaceholder = "Select a model...",
   required = false,
   onDiscover,
   discoverDisabled = false,
   preferredDefault = null,
+  autoSelectFirst = true,
+  externalProbeResult = null,
+  onProbeResult,
+  hideDiscoverButton = false,
+  hideStatusBanner = false,
+  actionSlot,
   autoDiscoverKey = null,
   resetKey,
   inputTestId = "model-custom-input",
@@ -48,10 +70,12 @@ export function ModelSelectorField({
   discoverButtonTestId = "discover-models-btn",
 }: ModelSelectorFieldProps) {
   const [discovering, setDiscovering] = useState(false);
-  const [probeResult, setProbeResult] = useState<ProviderProbeResult | null>(null);
+  const [localProbeResult, setLocalProbeResult] = useState<ProviderProbeResult | null>(null);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [customMode, setCustomMode] = useState(false);
   const [filterText, setFilterText] = useState("");
+
+  const probeResult = externalProbeResult ?? localProbeResult;
 
   const valueRef = useRef(value);
   valueRef.current = value;
@@ -61,12 +85,17 @@ export function ModelSelectorField({
   onDiscoverRef.current = onDiscover;
   const preferredDefaultRef = useRef(preferredDefault);
   preferredDefaultRef.current = preferredDefault;
+  const autoSelectFirstRef = useRef(autoSelectFirst);
+  autoSelectFirstRef.current = autoSelectFirst;
+  const onProbeResultRef = useRef(onProbeResult);
+  onProbeResultRef.current = onProbeResult;
 
   const prevResetKeyRef = useRef(resetKey);
   useEffect(() => {
     if (prevResetKeyRef.current !== resetKey) {
       prevResetKeyRef.current = resetKey;
-      setProbeResult(null);
+      setLocalProbeResult(null);
+      onProbeResultRef.current?.(null);
       setDiscoverError(null);
       setCustomMode(false);
       setFilterText("");
@@ -81,12 +110,13 @@ export function ModelSelectorField({
       if (!result) {
         return;
       }
-      setProbeResult(result);
+      setLocalProbeResult(result);
+      onProbeResultRef.current?.(result);
       setFilterText("");
       if (result.ok && result.models.length > 0) {
         setCustomMode(false);
         const current = valueRef.current.trim();
-        if (!current || !result.models.includes(current)) {
+        if (autoSelectFirstRef.current && (!current || !result.models.includes(current))) {
           const preferred = preferredDefaultRef.current?.trim();
           const nextModel =
             preferred && result.models.includes(preferred)
@@ -142,7 +172,8 @@ export function ModelSelectorField({
           {label}
           {required ? " *" : ""}
         </label>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {actionSlot}
           {hasModels ? (
             <button
               type="button"
@@ -155,34 +186,40 @@ export function ModelSelectorField({
                 : "Enter custom model ID"}
             </button>
           ) : null}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 px-2.5 text-xs"
-            disabled={discovering || discoverDisabled}
-            onClick={() => void runDiscovery()}
-            data-testid={discoverButtonTestId}
-          >
-            {discovering ? (
-              <>
-                <Loader2 className="h-3 w-3 mr-1.5 animate-spin" />
-                Discovering...
-              </>
-            ) : hasModels ? (
-              <>
-                <RefreshCw className="h-3 w-3 mr-1.5" />
-                Refresh Models
-              </>
-            ) : (
-              <>
-                <Sparkles className="h-3 w-3 mr-1.5" />
-                Discover Models
-              </>
-            )}
-          </Button>
+          {!hideDiscoverButton ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2.5 text-xs"
+              disabled={discovering || discoverDisabled}
+              onClick={() => void runDiscovery()}
+              data-testid={discoverButtonTestId}
+            >
+              {discovering ? (
+                <>
+                  <Loader2 className="h-3 w-3 mr-1.5 animate-spin" />
+                  Discovering...
+                </>
+              ) : hasModels ? (
+                <>
+                  <RefreshCw className="h-3 w-3 mr-1.5" />
+                  Refresh Models
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3 w-3 mr-1.5" />
+                  Discover Models
+                </>
+              )}
+            </Button>
+          ) : null}
         </div>
       </div>
+
+      {helperText ? (
+        <p className="text-[11px] text-muted-foreground leading-snug">{helperText}</p>
+      ) : null}
 
       {showDropdown ? (
         <div className="space-y-1.5">
@@ -202,13 +239,13 @@ export function ModelSelectorField({
           <Select
             id={id}
             data-testid={selectTestId}
-            value={value}
+            value={models.includes(value) ? value : ""}
             onChange={(e) => onChange(e.target.value)}
             required={required}
           >
-            {!value && (
+            {(!value || !models.includes(value)) && (
               <option value="" disabled>
-                Select a model...
+                {selectPlaceholder}
               </option>
             )}
             {dropdownOptions.map((m) => (
@@ -238,7 +275,7 @@ export function ModelSelectorField({
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
           <span className="min-w-0 break-words">{discoverError}</span>
         </div>
-      ) : probeResult ? (
+      ) : !hideStatusBanner && probeResult ? (
         <div
           className={`rounded-md border px-2.5 py-2 text-xs flex items-start gap-1.5 ${
             probeResult.ok

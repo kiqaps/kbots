@@ -25,7 +25,7 @@ use kbots_core::{
 };
 use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
-use kbots_harness::OAuthManager;
+use kbots_harness::{OAuthManager, resolve_bot_llm_info};
 use kbots_integrations::IntegrationRegistry;
 use kbots_memory::BotWorkspaceManager;
 use kbots_routines::{
@@ -121,6 +121,29 @@ struct SandboxTurnHook {
     workspaces: Arc<BotWorkspaceManager>,
     cipher: SecretCipher,
     internal_base_url: Arc<RwLock<Option<String>>>,
+    emulator_mode: bool,
+}
+
+fn render_bot_identity_section(
+    bot_name: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    let name = bot_name.trim();
+    if !name.is_empty() {
+        lines.push(format!("- Bot name: {name}"));
+    }
+    if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("- LLM provider: {p}"));
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("- Model: {m}"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("## Identity\n{}", lines.join("\n")))
 }
 
 #[async_trait::async_trait]
@@ -255,7 +278,64 @@ impl TurnContextHook for SandboxTurnHook {
             }
         }
 
-        // 4. Auto-inject OptMem `## Memory` wake view (graceful on pending compressions)
+        // 4. Auto-inject `## Identity` (bot name, resolved LLM provider, and model)
+        let uses_emulator =
+            bot.harness_type == "emulator" || (self.emulator_mode && bot.harness_type != "rig");
+        let (provider_label, model_label) = if uses_emulator {
+            let model = bot
+                .harness_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("emulator")
+                .to_string();
+            (Some("emulator".to_string()), Some(model))
+        } else {
+            let harness_cfg: serde_json::Value = serde_json::from_str(&bot.harness_config_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            match resolve_bot_llm_info(
+                &self.db,
+                &self.cipher,
+                workspace_id,
+                bot.harness_model.as_deref(),
+                &harness_cfg,
+            )
+            .await
+            {
+                Ok(info) => (
+                    Some(format!(
+                        "{} ({})",
+                        info.provider_name,
+                        info.provider_kind.as_str()
+                    )),
+                    Some(info.model),
+                ),
+                Err(_) => {
+                    let fallback_model = bot
+                        .harness_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            harness_cfg
+                                .get("model")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                    (None, fallback_model)
+                }
+            }
+        };
+        let identity_section = render_bot_identity_section(
+            &bot.name,
+            provider_label.as_deref(),
+            model_label.as_deref(),
+        );
+
+        // 5. Auto-inject OptMem `## Memory` wake view (graceful on pending compressions)
         let workspaces = self.workspaces.clone();
         let ws_owned = workspace_id.to_string();
         let bot_owned = bot.id.clone();
@@ -266,10 +346,15 @@ impl TurnContextHook for SandboxTurnHook {
         .await
         .map_err(|e| kbots_core::CoreError::Internal(format!("memory wake task failed: {e}")))??;
 
-        let system_context_note = match system_context_note {
-            Some(note) => Some(format!("{memory_section}\n\n{note}")),
-            None => Some(memory_section),
-        };
+        let mut sections = Vec::new();
+        if let Some(identity) = identity_section {
+            sections.push(identity);
+        }
+        sections.push(memory_section);
+        if let Some(note) = system_context_note {
+            sections.push(note);
+        }
+        let system_context_note = Some(sections.join("\n\n"));
 
         Ok(PreparedTurnContext {
             mcp_servers: servers,
@@ -431,6 +516,7 @@ impl AppState {
             workspaces: workspaces.clone(),
             cipher: cipher.clone(),
             internal_base_url: internal_base_url.clone(),
+            emulator_mode,
         });
         let turns = Arc::new(TurnCoordinator::new(db.clone(), resolver, Some(hook)));
         let routine_exec = Arc::new(routines::ServerRoutineExecutor {
@@ -531,6 +617,8 @@ pub struct HealthResponse {
         auth::delete_api_token,
         auth::list_workspace_users,
         auth::create_workspace_user,
+        auth::get_workspace_settings,
+        auth::update_workspace_settings,
         api::list_bots,
         api::create_bot,
         api::get_bot,
@@ -616,6 +704,8 @@ pub struct HealthResponse {
         auth::CreateApiTokenResponse,
         auth::CreateWorkspaceUserRequest,
         auth::CreateWorkspaceUserResponse,
+        auth::WorkspaceSettingsResponse,
+        auth::UpdateWorkspaceSettingsRequest,
         api::BotResponse,
         api::CreateBotRequest,
         api::UpdateBotRequest,
@@ -807,6 +897,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/workspace/users",
             get(auth::list_workspace_users).post(auth::create_workspace_user),
+        )
+        .route(
+            "/api/workspace/settings",
+            get(auth::get_workspace_settings).put(auth::update_workspace_settings),
         )
         // Bots
         .route("/api/bots", get(api::list_bots).post(api::create_bot))
@@ -1285,5 +1379,28 @@ mod tests {
             ..Default::default()
         };
         assert!(ok_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn render_bot_identity_section_formats_fields_and_handles_empty() {
+        assert_eq!(render_bot_identity_section("   ", None, None), None);
+        assert_eq!(
+            render_bot_identity_section(
+                "  Ops Bot ",
+                Some("OpenRouter (openai_compatible)"),
+                Some("openai/gpt-5.4"),
+            ),
+            Some(
+                "## Identity\n\
+                 - Bot name: Ops Bot\n\
+                 - LLM provider: OpenRouter (openai_compatible)\n\
+                 - Model: openai/gpt-5.4"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            render_bot_identity_section("Solo Bot", Some("  "), Some("gpt-5")),
+            Some("## Identity\n- Bot name: Solo Bot\n- Model: gpt-5".to_string())
+        );
     }
 }

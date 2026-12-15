@@ -29,6 +29,38 @@ use crate::provider::{
 
 const DEFAULT_MAX_TURNS: usize = 20;
 const MAX_TOOL_PREVIEW_CHARS: usize = 2048;
+const MAX_TITLE_PROMPT_CHARS: usize = 1000;
+const MAX_GENERATED_TITLE_CHARS: usize = 80;
+const THREAD_TITLE_SYSTEM_PROMPT: &str = "Generate a concise, descriptive title (3-6 words, max 60 characters) summarizing the user's message. Match the language of the user's message. Respond with ONLY the title text — no quotes, no markdown, no prefixes, and no trailing punctuation.";
+
+/// Resolved display metadata for the LLM provider and model used by a Rig turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBotLlmInfo {
+    pub provider_name: String,
+    pub provider_kind: LlmProviderKind,
+    pub model: String,
+}
+
+/// Resolves the effective LLM provider metadata and model name for a bot turn using the exact
+/// same resolution priority as [`RigAgentHarness::run_turn`].
+pub async fn resolve_bot_llm_info(
+    db: &DbPool,
+    cipher: &SecretCipher,
+    workspace_id: &str,
+    bot_model: Option<&str>,
+    harness_config: &serde_json::Value,
+) -> Result<ResolvedBotLlmInfo> {
+    let bot_cfg = parse_bot_config(harness_config, &RigBotHarnessConfig::default());
+    let resolved =
+        resolve_workspace_provider(db, cipher, workspace_id, bot_cfg.provider_id.as_deref())
+            .await?;
+    let model = resolve_model_name(bot_model, bot_cfg.model.as_deref(), &resolved)?;
+    Ok(ResolvedBotLlmInfo {
+        provider_name: resolved.name().to_string(),
+        provider_kind: resolved.kind(),
+        model,
+    })
+}
 
 /// In-process Rig agent runtime implementing `kbots_core::AgentHarness`.
 ///
@@ -526,5 +558,181 @@ pub fn _api_mode_variants_check(m: OpenAiApiMode) -> &'static str {
     match m {
         OpenAiApiMode::Chat => "chat",
         OpenAiApiMode::Responses => "responses",
+    }
+}
+
+/// Cleans raw LLM output into a single-line concise thread title.
+pub fn sanitize_generated_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+
+    let mut s = first_line.trim();
+    // Strip common markdown / label prefixes
+    s = s.trim_start_matches(['#', '-', '*', '>']).trim();
+    for prefix in ["Title:", "title:", "Título:", "título:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    // Strip matching or stray surrounding quotes / emphasis markers
+    let trimmed_quotes =
+        s.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '_' | '“' | '”'));
+    // Collapse internal whitespace
+    let collapsed: String = trimmed_quotes
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = collapsed.trim_end_matches(['.', ':', ';', ',']).trim();
+
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if cleaned.chars().count() <= MAX_GENERATED_TITLE_CHARS {
+        return Some(cleaned.to_string());
+    }
+
+    let truncated: String = cleaned.chars().take(MAX_GENERATED_TITLE_CHARS).collect();
+    Some(truncated.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Generates a concise thread title from the first user message using the workspace's
+/// configured LLM provider and model.
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_thread_title(
+    db: &DbPool,
+    cipher: &Arc<SecretCipher>,
+    oauth: &Arc<OAuthManager>,
+    workspace_id: &str,
+    provider_id: &str,
+    model_name: &str,
+    user_message: &str,
+    timeout: std::time::Duration,
+) -> Result<String> {
+    let model_trimmed = model_name.trim();
+    if model_trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "thread title generation model must not be empty".to_string(),
+        ));
+    }
+
+    let resolved = resolve_workspace_provider(db, cipher, workspace_id, Some(provider_id)).await?;
+
+    let mut builder = match &resolved {
+        ResolvedLlmProvider::OpenAiCompatible {
+            config, secrets, ..
+        } => {
+            let client = build_openai_compatible_client(config, secrets, None, None)?;
+            AgentBuilder::new(client.completion(model_trimmed)).max_tokens(64)
+        }
+        ResolvedLlmProvider::OpenAiOAuth {
+            provider_id,
+            workspace_id,
+            ..
+        } => {
+            let signed_in =
+                oauth.signed_in_model(db, cipher, workspace_id, provider_id, model_trimmed)?;
+            let handlers = Handlers::default();
+            let key = HandlerKey::from("kbots/model:chatgpt_title");
+            handlers.register(key.clone(), signed_in).map_err(|e| {
+                CoreError::Harness(format!(
+                    "failed to register ChatGPT title model handler: {e}"
+                ))
+            })?;
+            AgentBuilder::over_handlers(handlers, "kbots", key)
+        }
+    };
+
+    builder = builder
+        .preamble(THREAD_TITLE_SYSTEM_PROMPT)
+        .default_max_turns(1);
+
+    let agent = builder.build();
+
+    let prompt_snippet: String = user_message
+        .trim()
+        .chars()
+        .take(MAX_TITLE_PROMPT_CHARS)
+        .collect();
+    let mut stream = agent.prompt(prompt_snippet).stream();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let mut full_text = String::new();
+    loop {
+        let next_item = tokio::select! {
+            biased;
+            _ = &mut deadline => {
+                drop(stream);
+                return Err(CoreError::Timeout(format!(
+                    "thread title generation timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
+            item = stream.next() => item,
+        };
+
+        let Some(item_res) = next_item else {
+            break;
+        };
+
+        match item_res {
+            Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
+                text,
+                ..
+            }))) => {
+                full_text.push_str(&text);
+            }
+            Ok(MultiTurnStreamItem::ModelTurnRetried { .. }) => {
+                full_text.clear();
+            }
+            Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
+                let out = resp.output();
+                if full_text.is_empty() && !out.is_empty() {
+                    full_text = out;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                let raw = err.to_string();
+                let msg = if resolved.kind() == LlmProviderKind::OpenAiOAuth {
+                    format_oauth_error(&raw)
+                } else {
+                    raw
+                };
+                return Err(CoreError::Harness(msg));
+            }
+        }
+    }
+
+    sanitize_generated_title(&full_text)
+        .ok_or_else(|| CoreError::Harness("LLM returned an empty thread title".to_string()))
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::sanitize_generated_title;
+
+    #[test]
+    fn sanitizes_quotes_prefixes_and_multiline_output() {
+        assert_eq!(
+            sanitize_generated_title("  \"Deploy Rust API to Fly.io.\" \nExtra line"),
+            Some("Deploy Rust API to Fly.io".to_string())
+        );
+        assert_eq!(
+            sanitize_generated_title("Title: **Fix Login Redirect Loop**"),
+            Some("Fix Login Redirect Loop".to_string())
+        );
+        assert_eq!(
+            sanitize_generated_title("# Título: Configurar   Docker   Compose:"),
+            Some("Configurar Docker Compose".to_string())
+        );
+        assert_eq!(sanitize_generated_title("   \n  \"\"  "), None);
+    }
+
+    #[test]
+    fn truncates_overlong_titles_safely() {
+        let long = "a".repeat(120);
+        let sanitized = sanitize_generated_title(&long).unwrap();
+        assert_eq!(sanitized.chars().count(), 80);
     }
 }
