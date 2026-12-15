@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
+  BookOpen,
   Brain,
   Clock,
   LogOut,
@@ -28,6 +29,7 @@ import {
   type ThreadRow,
 } from "@/api/client";
 import { BotFormDialog } from "@/components/BotFormDialog";
+import { BotSkillsPanel } from "@/components/BotSkillsPanel";
 import { BrandIcon } from "@/components/BrandIcon";
 import { ChatPanel } from "@/components/ChatPanel";
 import { ComputerPanel } from "@/components/ComputerPanel";
@@ -47,9 +49,10 @@ import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import { useTheme } from "@/hooks/useTheme";
 import { formatBotHarnessLabel } from "@/lib/harnessConfig";
 import { IntegrationsPage } from "@/pages/IntegrationsPage";
+import { SkillsPage } from "@/pages/SkillsPage";
 import { SystemSettingsPage, type SystemSettingsTab } from "@/pages/SystemSettingsPage";
 
-type RightTab = "computer" | "routines" | "memory";
+type RightTab = "computer" | "routines" | "memory" | "skills";
 type MobileTab = "chat" | "computer" | "routines" | "settings";
 
 function SandboxDot({ status, provider }: { status?: string; provider?: string }) {
@@ -83,8 +86,9 @@ function SandboxDot({ status, provider }: { status?: string; provider?: string }
 interface WorkspaceShellProps {
   auth: AuthStatusResponse;
   routeBotId?: string;
-  settingsView?: "integrations" | "system" | null;
+  settingsView?: "integrations" | "skills" | "system" | null;
   systemSettingsTab?: SystemSettingsTab;
+  initialSkillId?: string;
 }
 
 function useIsDesktop(): boolean {
@@ -106,6 +110,7 @@ export function WorkspaceShell({
   routeBotId,
   settingsView = null,
   systemSettingsTab,
+  initialSkillId,
 }: WorkspaceShellProps) {
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -117,7 +122,7 @@ export function WorkspaceShell({
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<RightTab>("computer");
   const [mobileTab, setMobileTab] = useState<MobileTab>(settingsView ? "settings" : "chat");
-  const [mobileRoutinesSubtab, setMobileRoutinesSubtab] = useState<"routines" | "memory">(
+  const [mobileRoutinesSubtab, setMobileRoutinesSubtab] = useState<"routines" | "memory" | "skills">(
     "routines",
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -606,6 +611,26 @@ export function WorkspaceShell({
             type="button"
             onClick={() => {
               setDrawerOpen(false);
+              void navigate({ to: "/settings/skills", search: {} });
+            }}
+            title={isCollapsed ? "Skills" : undefined}
+            data-testid={isDrawer ? "drawer-nav-skills" : "nav-skills"}
+            className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
+              isCollapsed ? "justify-center" : ""
+            } ${
+              settingsView === "skills"
+                ? "bg-accent text-accent-foreground font-medium"
+                : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+            }`}
+          >
+            <BookOpen className="h-4 w-4 shrink-0" />
+            {!isCollapsed ? <span>Skills</span> : null}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setDrawerOpen(false);
               void navigate({ to: "/settings/system" });
             }}
             title={isCollapsed ? "System Settings" : undefined}
@@ -695,7 +720,11 @@ export function WorkspaceShell({
 
             {settingsView ? (
               <span className="font-semibold text-sm truncate">
-                {settingsView === "integrations" ? "Integrations" : "System Settings"}
+                {settingsView === "integrations"
+                  ? "Integrations"
+                  : settingsView === "skills"
+                    ? "Skills"
+                    : "System Settings"}
               </span>
             ) : activeBot ? (
               <div className="flex items-center gap-2 min-w-0">
@@ -759,6 +788,10 @@ export function WorkspaceShell({
             <div className="flex-1 overflow-y-auto">
               <IntegrationsPage auth={auth} />
             </div>
+          ) : settingsView === "skills" ? (
+            <div className="flex-1 overflow-y-auto">
+              <SkillsPage auth={auth} initialSkillId={initialSkillId} />
+            </div>
           ) : settingsView === "system" ? (
             <div className="flex-1 overflow-y-auto">
               <SystemSettingsPage auth={auth} tab={systemSettingsTab} />
@@ -820,6 +853,17 @@ export function WorkspaceShell({
                       <Brain className="h-3.5 w-3.5 mr-1" />
                       Memory
                     </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={rightTab === "skills" ? "secondary" : "ghost"}
+                      className="h-7 text-xs flex-1"
+                      data-testid="right-tab-skills"
+                      onClick={() => setRightTab("skills")}
+                    >
+                      <BookOpen className="h-3.5 w-3.5 mr-1" />
+                      Skills
+                    </Button>
                   </div>
                   <div className="flex-1 min-h-0 overflow-hidden">
                     {rightTab === "computer" ? (
@@ -834,8 +878,13 @@ export function WorkspaceShell({
                         botId={activeBot.id}
                         onSelectThread={handleSelectThread}
                       />
-                    ) : (
+                    ) : rightTab === "memory" ? (
                       <MemoryPanel botId={activeBot.id} />
+                    ) : (
+                      <BotSkillsPanel
+                        botId={activeBot.id}
+                        threadId={activeThread?.id ?? null}
+                      />
                     )}
                   </div>
                 </section>
@@ -852,13 +901,24 @@ export function WorkspaceShell({
                 <Button
                   type="button"
                   size="sm"
-                  variant={settingsView !== "system" ? "secondary" : "ghost"}
+                  variant={settingsView === "integrations" || !settingsView ? "secondary" : "ghost"}
                   className="h-7 text-xs flex-1"
                   data-testid="mobile-settings-integrations"
                   onClick={() => void navigate({ to: "/settings/integrations" })}
                 >
                   <Plug className="h-3.5 w-3.5 mr-1" />
                   Integrations
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={settingsView === "skills" ? "secondary" : "ghost"}
+                  className="h-7 text-xs flex-1"
+                  data-testid="mobile-settings-skills"
+                  onClick={() => void navigate({ to: "/settings/skills", search: {} })}
+                >
+                  <BookOpen className="h-3.5 w-3.5 mr-1" />
+                  Skills
                 </Button>
                 <Button
                   type="button"
@@ -875,6 +935,8 @@ export function WorkspaceShell({
               <div className="flex-1 overflow-y-auto">
                 {settingsView === "system" ? (
                   <SystemSettingsPage auth={auth} tab={systemSettingsTab} />
+                ) : settingsView === "skills" ? (
+                  <SkillsPage auth={auth} initialSkillId={initialSkillId} />
                 ) : (
                   <IntegrationsPage auth={auth} />
                 )}
@@ -926,6 +988,17 @@ export function WorkspaceShell({
                   <Brain className="h-3.5 w-3.5 mr-1" />
                   Memory
                 </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={mobileRoutinesSubtab === "skills" ? "secondary" : "ghost"}
+                  className="h-7 text-xs flex-1"
+                  data-testid="mobile-subtab-skills"
+                  onClick={() => setMobileRoutinesSubtab("skills")}
+                >
+                  <BookOpen className="h-3.5 w-3.5 mr-1" />
+                  Skills
+                </Button>
               </div>
               <div className="flex-1 min-h-0 overflow-hidden">
                 {mobileRoutinesSubtab === "routines" ? (
@@ -933,8 +1006,13 @@ export function WorkspaceShell({
                     botId={activeBot.id}
                     onSelectThread={handleSelectThread}
                   />
-                ) : (
+                ) : mobileRoutinesSubtab === "memory" ? (
                   <MemoryPanel botId={activeBot.id} />
+                ) : (
+                  <BotSkillsPanel
+                    botId={activeBot.id}
+                    threadId={activeThread?.id ?? null}
+                  />
                 )}
               </div>
             </div>

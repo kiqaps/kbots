@@ -79,6 +79,12 @@ impl Drop for SandboxLease {
     }
 }
 
+/// Callback returning all skill files under a bot's host `skills/` directory as
+/// `(relative_posix_path, file_bytes)` so `SandboxManager` can mirror them into
+/// `/home/cua/workspace/.agents/skills/` on sandbox wake or live update.
+pub type BotSkillsFileLoader =
+    Arc<dyn Fn(&str, &str) -> Result<Vec<(String, Vec<u8>)>> + Send + Sync>;
+
 pub struct SandboxManager {
     db: DbPool,
     cipher: SecretCipher,
@@ -90,6 +96,7 @@ pub struct SandboxManager {
     last_activity: Arc<StdMutex<HashMap<String, DateTime<Utc>>>>,
     stop_notifiers: StdMutex<HashMap<String, broadcast::Sender<()>>>,
     turn_leases: StdMutex<HashMap<String, HashMap<String, SandboxLease>>>,
+    skills_loader: Option<BotSkillsFileLoader>,
     idle_ttl: Duration,
 }
 
@@ -111,8 +118,13 @@ impl SandboxManager {
             last_activity: Arc::new(StdMutex::new(HashMap::new())),
             stop_notifiers: StdMutex::new(HashMap::new()),
             turn_leases: StdMutex::new(HashMap::new()),
+            skills_loader: None,
             idle_ttl,
         }
+    }
+
+    pub fn set_skills_loader(&mut self, loader: BotSkillsFileLoader) {
+        self.skills_loader = Some(loader);
     }
 
     pub fn register_provider(&mut self, provider: Arc<dyn SandboxProvider>) {
@@ -423,6 +435,8 @@ impl SandboxManager {
                     .await
                     .insert(bot_id.to_string(), handle.clone());
                 if !already_running {
+                    self.mirror_skills_to_provider(&provider, &handle, workspace_id, bot_id)
+                        .await;
                     tracing::info!(
                         target: "kbots_sandbox::manager",
                         workspace_id,
@@ -470,6 +484,86 @@ impl SandboxManager {
                 )
                 .await;
                 Err(e)
+            }
+        }
+    }
+
+    /// Mirrors the bot's host `skills/` directory into `/home/cua/workspace/.agents/skills/`
+    /// if (and only if) the bot's Computer sandbox is currently running. Never wakes a stopped sandbox.
+    pub async fn sync_skills_if_running(&self, workspace_id: &str, bot_id: &str) {
+        if self.skills_loader.is_none() {
+            return;
+        }
+        let Ok(Some(handle)) = self.running_handle(workspace_id, bot_id).await else {
+            return;
+        };
+        let Ok(provider) = self.provider_for(&handle.provider) else {
+            return;
+        };
+        self.mirror_skills_to_provider(&provider, &handle, workspace_id, bot_id)
+            .await;
+    }
+
+    async fn mirror_skills_to_provider(
+        &self,
+        provider: &Arc<dyn SandboxProvider>,
+        handle: &SandboxHandle,
+        workspace_id: &str,
+        bot_id: &str,
+    ) {
+        let Some(loader) = self.skills_loader.clone() else {
+            return;
+        };
+        let ws = workspace_id.to_string();
+        let bot = bot_id.to_string();
+        let files = match tokio::task::spawn_blocking(move || loader(&ws, &bot)).await {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    target: "kbots_sandbox::manager",
+                    workspace_id,
+                    bot_id,
+                    error = %e,
+                    "failed to collect bot skill files for sandbox mirror"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "kbots_sandbox::manager",
+                    workspace_id,
+                    bot_id,
+                    error = %e,
+                    "bot skill collection task failed"
+                );
+                return;
+            }
+        };
+
+        // Remove stale mirrored skills first (ignore NotFound when directory doesn't exist yet)
+        if let Err(e) = provider.delete_file(handle, ".agents/skills").await
+            && !matches!(e, CoreError::NotFound(_))
+        {
+            tracing::warn!(
+                target: "kbots_sandbox::manager",
+                workspace_id,
+                bot_id,
+                error = %e,
+                "failed to clean previous sandbox .agents/skills directory"
+            );
+        }
+
+        for (rel_path, bytes) in &files {
+            let target = format!(".agents/skills/{rel_path}");
+            if let Err(e) = provider.write_file(handle, &target, bytes).await {
+                tracing::warn!(
+                    target: "kbots_sandbox::manager",
+                    workspace_id,
+                    bot_id,
+                    path = %target,
+                    error = %e,
+                    "failed to mirror skill file into sandbox"
+                );
             }
         }
     }

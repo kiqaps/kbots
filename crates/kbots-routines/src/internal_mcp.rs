@@ -14,7 +14,7 @@ use kbots_core::{
 };
 use kbots_db::repos::{self, CreateRoutineParams};
 use kbots_db::{DbPool, NotificationRow};
-use kbots_memory::BotWorkspaceManager;
+use kbots_memory::{BotWorkspaceManager, read_skill_resource_file, render_activated_skill_content};
 use kbots_sandbox::SandboxManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -431,6 +431,58 @@ pub async fn handle_internal_mcp(
                     }
                 }),
             ]);
+
+            // Register Agent Skills tools only when the bot has at least one valid skill installed.
+            let workspaces = state.workspaces.clone();
+            let ws_owned = claims.workspace_id.clone();
+            let bot_owned = claims.bot_id.clone();
+            let skill_names: Vec<String> = tokio::task::spawn_blocking(move || {
+                workspaces
+                    .discover_bot_skills(&ws_owned, &bot_owned)
+                    .map(|d| d.skills.into_iter().map(|s| s.name).collect())
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+
+            if !skill_names.is_empty() {
+                tools.extend([
+                    json!({
+                        "name": "activate_skill",
+                        "description": "Load the full instructions and bundled resource listing for an available skill on this bot",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name": {
+                                    "type": "string",
+                                    "enum": skill_names,
+                                    "description": "Name of the skill to activate from <available_skills>"
+                                }
+                            },
+                            "required": ["name"]
+                        }
+                    }),
+                    json!({
+                        "name": "read_skill_resource",
+                        "description": "Read a supporting file (e.g. references/*, scripts/*, assets/*) from an installed skill directory on demand",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "skill_name": {
+                                    "type": "string",
+                                    "enum": skill_names,
+                                    "description": "Name of the skill owning the resource file"
+                                },
+                                "path": {
+                                    "type": "string",
+                                    "description": "Relative file path within the skill directory (e.g. 'references/REFERENCE.md' or 'scripts/extract.py')"
+                                }
+                            },
+                            "required": ["skill_name", "path"]
+                        }
+                    }),
+                ]);
+            }
 
             Json(json!({
                 "jsonrpc": "2.0",
@@ -914,6 +966,98 @@ async fn dispatch_internal_tool(
             .await
             .map_err(|e| CoreError::Internal(format!("memory_forget task failed: {e}")))??;
             Ok(res.format_mcp_output())
+        }
+
+        // ---------- Agent Skills ----------
+        "activate_skill" => {
+            let skill_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("activate_skill requires 'name'".to_string())
+                })?
+                .to_string();
+
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            let name_lookup = skill_name.clone();
+            let skill = tokio::task::spawn_blocking(move || {
+                let disc = workspaces.discover_bot_skills(&ws_owned, &bot_owned)?;
+                disc.skills
+                    .into_iter()
+                    .find(|s| s.name == name_lookup)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "skill '{name_lookup}' is not available on this bot"
+                        ))
+                    })
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("activate_skill task failed: {e}")))??;
+
+            let newly_activated =
+                repos::add_thread_active_skill(&state.db, &claims.thread_id, &skill.name).await?;
+            if !newly_activated {
+                Ok(format!(
+                    "Skill '{}' is already active in this conversation. Follow the <skill_content name=\"{}\"> instructions already loaded in context (and use read_skill_resource for supporting files).",
+                    skill.name, skill.name
+                ))
+            } else {
+                let bot_sandbox_enabled = repos::get_bot(&state.db, ws, bot)
+                    .await
+                    .map(|b| state.sandboxes.is_kind_enabled(&b.sandbox_provider))
+                    .unwrap_or(false);
+                let sandbox_enabled = claims.sandbox_available && bot_sandbox_enabled;
+                tokio::task::spawn_blocking(move || {
+                    render_activated_skill_content(&skill, sandbox_enabled)
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::Internal(format!("activate_skill render task failed: {e}"))
+                })?
+            }
+        }
+        "read_skill_resource" => {
+            let skill_name = args
+                .get("skill_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("read_skill_resource requires 'skill_name'".to_string())
+                })?
+                .to_string();
+            let rel_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("read_skill_resource requires 'path'".to_string())
+                })?
+                .to_string();
+
+            let workspaces = state.workspaces.clone();
+            let ws_owned = ws.to_string();
+            let bot_owned = bot.to_string();
+            tokio::task::spawn_blocking(move || {
+                let disc = workspaces.discover_bot_skills(&ws_owned, &bot_owned)?;
+                let skill = disc
+                    .skills
+                    .into_iter()
+                    .find(|s| s.name == skill_name)
+                    .ok_or_else(|| {
+                        CoreError::NotFound(format!(
+                            "skill '{skill_name}' is not available on this bot"
+                        ))
+                    })?;
+                read_skill_resource_file(&skill, &rel_path)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("read_skill_resource task failed: {e}")))?
         }
 
         // ---------- Notifications ----------

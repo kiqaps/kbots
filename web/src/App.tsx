@@ -117,6 +117,13 @@ function IntegrationsRouteComponent() {
   return <WorkspaceShell auth={auth} settingsView="integrations" />;
 }
 
+function SkillsRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  const { skill } = skillsRoute.useSearch();
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
+  return <WorkspaceShell auth={auth} settingsView="skills" initialSkillId={skill} />;
+}
+
 function SystemSettingsRouteComponent() {
   const { data: auth } = useAuthStatus();
   const { tab } = systemSettingsRoute.useSearch();
@@ -158,6 +165,16 @@ const integrationsRoute = createRoute({
   component: IntegrationsRouteComponent,
 });
 
+const skillsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/settings/skills",
+  validateSearch: (search: Record<string, unknown>): { skill?: string } => {
+    const skill = typeof search.skill === "string" && search.skill.trim() ? search.skill : undefined;
+    return skill ? { skill } : {};
+  },
+  component: SkillsRouteComponent,
+});
+
 const systemSettingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings/system",
@@ -175,6 +192,7 @@ const routeTree = rootRoute.addChildren([
   loginRoute,
   botRoute,
   integrationsRoute,
+  skillsRoute,
   systemSettingsRoute,
 ]);
 

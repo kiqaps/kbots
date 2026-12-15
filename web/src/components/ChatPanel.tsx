@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -171,7 +172,11 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const qc = useQueryClient();
   const [input, setInput] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashHighlightIdx, setSlashHighlightIdx] = useState(0);
   const [sending, setSending] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [computerNotice, setComputerNotice] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
@@ -204,6 +209,60 @@ export function ChatPanel({
       return data ?? [];
     },
   });
+
+  const botSkillsQuery = useQuery({
+    queryKey: ["bots", bot.id, "skills"],
+    enabled: !suspendStream,
+    queryFn: async ({ signal }) => {
+      const { data } = await api.GET("/api/bots/{id}/skills", {
+        params: { path: { id: bot.id } },
+        signal,
+      });
+      return data ?? [];
+    },
+  });
+
+  const botSkills = botSkillsQuery.data ?? [];
+
+  // Detect active `/query` token right before the cursor for skill autocomplete
+  const slashMatch = useMemo(() => {
+    if (slashDismissed || botSkills.length === 0) return null;
+    const beforeCursor = input.slice(0, cursorPos);
+    const match = /(^|\s)\/([a-z0-9-]*)$/.exec(beforeCursor);
+    if (!match) return null;
+    const query = match[2] ?? "";
+    const tokenStart = beforeCursor.length - query.length - 1;
+    const matches = botSkills.filter(
+      (s) =>
+        s.name.toLowerCase().includes(query.toLowerCase()) ||
+        (query.length > 0 && s.description.toLowerCase().includes(query.toLowerCase())),
+    );
+    if (matches.length === 0) return null;
+    return { tokenStart, tokenEnd: cursorPos, query, matches };
+  }, [input, cursorPos, slashDismissed, botSkills]);
+
+  useEffect(() => {
+    setSlashHighlightIdx(0);
+  }, [slashMatch?.query, slashMatch?.matches.length]);
+
+  function applySlashSkill(skillName: string) {
+    if (!slashMatch) return;
+    const before = input.slice(0, slashMatch.tokenStart);
+    const after = input.slice(slashMatch.tokenEnd);
+    const insert = `/${skillName} `;
+    const next = `${before}${insert}${after}`;
+    const nextCursor = before.length + insert.length;
+    setInput(next);
+    setCursorPos(nextCursor);
+    setSlashDismissed(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }
 
   const rawMessages: MessageRow[] = messagesQuery.data ?? [];
   rawMessagesRef.current = rawMessages;
@@ -328,6 +387,9 @@ export function ChatPanel({
               void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
               void qc.invalidateQueries({ queryKey: ["bots"] });
             }
+            if (toolName === "activate_skill") {
+              void qc.invalidateQueries({ queryKey: ["threads", threadId, "skills"] });
+            }
           } else if (type === "tool_call_result") {
             const tid = String(parsed.data.id ?? "");
             const idx = base.tools.findIndex((t) => t.id === tid);
@@ -362,6 +424,7 @@ export function ChatPanel({
               base.outputTokens = usage.output_tokens ?? base.outputTokens;
             }
             void qc.invalidateQueries({ queryKey: ["threads", threadId, "messages"] });
+            void qc.invalidateQueries({ queryKey: ["threads", threadId, "skills"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "routines"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "memory"] });
             void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
@@ -880,7 +943,48 @@ export function ChatPanel({
       </div>
 
       {/* Composer */}
-      <div className="border-t p-3 shrink-0 bg-background">
+      <div className="border-t p-3 shrink-0 bg-background relative">
+        {slashMatch ? (
+          <div
+            className="absolute bottom-full left-3 right-3 mb-1.5 rounded-lg border bg-popover text-popover-foreground shadow-lg overflow-hidden z-30 max-h-56 overflow-y-auto"
+            role="listbox"
+            aria-label="Available skills"
+            data-testid="skill-slash-autocomplete"
+          >
+            <div className="px-2.5 py-1 border-b bg-muted/40 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+              <span className="flex items-center gap-1">
+                <BookOpen className="h-3 w-3" />
+                Skills
+              </span>
+              <span>Tab / Enter to insert</span>
+            </div>
+            {slashMatch.matches.map((skill, idx) => {
+              const active = idx === slashHighlightIdx;
+              return (
+                <button
+                  key={skill.id}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  data-testid={`skill-slash-option-${skill.name}`}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashSkill(skill.name);
+                  }}
+                  onMouseEnter={() => setSlashHighlightIdx(idx)}
+                  className={`w-full px-2.5 py-1.5 text-left flex flex-col gap-0.5 cursor-pointer transition-colors ${
+                    active ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
+                  }`}
+                >
+                  <span className="font-mono text-xs font-semibold">/{skill.name}</span>
+                  <span className="text-[11px] text-muted-foreground line-clamp-1">
+                    {skill.description}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
         {sendError ? (
           <p className="text-xs text-destructive mb-2" role="alert">
             {sendError}
@@ -888,15 +992,55 @@ export function ChatPanel({
         ) : null}
         <div className="flex items-end gap-2">
           <Textarea
+            ref={textareaRef}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setSlashDismissed(false);
+            }}
+            onClick={(e) => {
+              setCursorPos(e.currentTarget.selectionStart ?? input.length);
+            }}
+            onKeyUp={(e) => {
+              setCursorPos(e.currentTarget.selectionStart ?? input.length);
+            }}
             onKeyDown={(e) => {
+              if (slashMatch) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSlashHighlightIdx((i) => (i + 1) % slashMatch.matches.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSlashHighlightIdx(
+                    (i) => (i - 1 + slashMatch.matches.length) % slashMatch.matches.length,
+                  );
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  const chosen = slashMatch.matches[slashHighlightIdx] ?? slashMatch.matches[0];
+                  if (chosen) applySlashSkill(chosen.name);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
-            placeholder={`Message ${bot.name}... (Enter to send, Shift+Enter for newline)`}
+            placeholder={
+              botSkills.length > 0
+                ? `Message ${bot.name}... (Type / for skills, Enter to send)`
+                : `Message ${bot.name}... (Enter to send, Shift+Enter for newline)`
+            }
             rows={2}
             className="min-h-[44px] max-h-40 resize-none"
             data-testid="chat-input"

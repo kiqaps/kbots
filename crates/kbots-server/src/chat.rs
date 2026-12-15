@@ -175,6 +175,7 @@ pub trait TurnContextHook: Send + Sync {
         bot: &BotRow,
         thread_id: &str,
         turn_id: &str,
+        user_message: &str,
     ) -> Result<PreparedTurnContext>;
 }
 
@@ -612,7 +613,7 @@ impl TurnCoordinator {
         // Prepare optional sandbox lease + MCP servers via TurnContextHook
         let turn_ctx = match &self.turn_hook {
             Some(hook) => match hook
-                .prepare_turn(workspace_id, bot, &thread.id, assistant_msg_id)
+                .prepare_turn(workspace_id, bot, &thread.id, assistant_msg_id, prompt)
                 .await
             {
                 Ok(ctx) => ctx,
