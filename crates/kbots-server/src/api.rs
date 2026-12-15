@@ -916,6 +916,7 @@ pub async fn system_sandboxes(
     _auth: AuthContext,
 ) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
     let mut probe = kbots_sandbox::DockerCuaProvider::probe_system().await;
+    probe.emulator_available = state.emulator_mode;
     probe.default_idle_timeout_secs = state.sandboxes.default_idle_timeout_secs();
     Ok(Json(probe))
 }
@@ -931,6 +932,7 @@ pub async fn pull_system_sandbox_image(
     _auth: AuthContext,
 ) -> ApiResult<Json<kbots_sandbox::SandboxSystemProbe>> {
     let mut probe = kbots_sandbox::DockerCuaProvider::trigger_default_image_pull().await?;
+    probe.emulator_available = state.emulator_mode;
     probe.default_idle_timeout_secs = state.sandboxes.default_idle_timeout_secs();
     Ok(Json(probe))
 }

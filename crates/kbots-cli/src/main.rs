@@ -87,7 +87,11 @@ enum Commands {
         db_path: PathBuf,
         #[arg(long, default_value_t = false)]
         dev_no_auth: bool,
-        #[arg(long, default_value_t = false)]
+        #[arg(
+            long,
+            env = "KBOTS_EMULATOR_MODE",
+            value_parser = clap::builder::BoolishValueParser::new(),
+        )]
         emulator_mode: bool,
         #[arg(long, env = "KBOTS_WEB_DIR")]
         web_dir: Option<PathBuf>,

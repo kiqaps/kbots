@@ -30,6 +30,7 @@ export type LlmProviderKind = components["schemas"]["LlmProviderKind"];
 export type OpenAiApiMode = components["schemas"]["OpenAiApiMode"];
 export type RigBotHarnessConfig = components["schemas"]["RigBotHarnessConfig"];
 export type LlmProviderResponse = components["schemas"]["LlmProviderResponse"];
+export type DiscoverModelsRequest = components["schemas"]["DiscoverModelsRequest"];
 export type ProviderProbeResult = components["schemas"]["ProviderProbeResult"];
 export type StartDeviceAuthResponse = components["schemas"]["StartDeviceAuthResponse"];
 export type PollDeviceAuthResponse = components["schemas"]["PollDeviceAuthResponse"];

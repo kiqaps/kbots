@@ -138,13 +138,15 @@ function ToolCallCard({ tool }: { tool: ToolEvent }) {
   );
 }
 
+import type { SystemSettingsTab } from "@/pages/SystemSettingsPage";
+
 interface ChatPanelProps {
   bot: BotResponse;
   thread: ThreadRow | null;
   onCreateThread: () => Promise<ThreadRow | null>;
   onDeleteThread?: (thread: ThreadRow) => void;
   suspendStream?: boolean;
-  onOpenSystemSettings?: () => void;
+  onOpenSystemSettings?: (tab?: SystemSettingsTab) => void;
 }
 
 export function ChatPanel({
@@ -450,7 +452,7 @@ export function ChatPanel({
                 size="sm"
                 variant="outline"
                 className="h-6 px-2 text-[11px]"
-                onClick={onOpenSystemSettings}
+                onClick={() => onOpenSystemSettings("runtime")}
               >
                 System Settings
               </Button>
@@ -570,7 +572,15 @@ export function ChatPanel({
                               size="sm"
                               variant="outline"
                               className="h-6 px-2 text-[11px]"
-                              onClick={onOpenSystemSettings}
+                              onClick={() =>
+                                onOpenSystemSettings(
+                                  /llm provider|openai|oauth|reconnect|api key/i.test(
+                                    msg.error_message ?? "",
+                                  )
+                                    ? "providers"
+                                    : "runtime",
+                                )
+                              }
                             >
                               Open System Settings
                             </Button>

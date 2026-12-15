@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:is(.dark *));
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -20,63 +22,121 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
 }
 
+/*
+ * Clean corporate shadcn theme derived from assets/icon.svg:
+ * - Neutrals: deep midnight-navy (#060c18, #091326, #101a2c) & cool steel slate (#223147, #7fa4c4)
+ * - Primary: executive cobalt blue (#18529e / #1558ff -> #0c56b5 light, #439eed dark)
+ * - Accents & charts: cerulean cyan (#00b7ff / #34c8ff), indigo (#485eff / #6946ff), steel, violet
+ */
 :root {
-  --background: oklch(0.99 0 0);
-  --foreground: oklch(0.145 0 0);
+  color-scheme: light;
+  --background: oklch(0.985 0.004 252);
+  --foreground: oklch(0.175 0.024 258);
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
+  --card-foreground: oklch(0.175 0.024 258);
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.96 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.96 0 0);
-  --muted-foreground: oklch(0.5 0 0);
-  --accent: oklch(0.95 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.9 0 0);
-  --input: oklch(0.9 0 0);
-  --ring: oklch(0.6 0 0);
-  --radius: 0.625rem;
+  --popover-foreground: oklch(0.175 0.024 258);
+  --primary: oklch(0.47 0.165 258);
+  --primary-foreground: oklch(0.99 0.003 252);
+  --secondary: oklch(0.955 0.009 252);
+  --secondary-foreground: oklch(0.22 0.032 258);
+  --muted: oklch(0.955 0.008 252);
+  --muted-foreground: oklch(0.47 0.022 255);
+  --accent: oklch(0.942 0.018 250);
+  --accent-foreground: oklch(0.21 0.042 258);
+  --destructive: oklch(0.55 0.21 25);
+  --destructive-foreground: oklch(0.99 0.003 252);
+  --border: oklch(0.9 0.011 252);
+  --input: oklch(0.875 0.014 252);
+  --ring: oklch(0.47 0.165 258);
+  --chart-1: oklch(0.49 0.17 258);
+  --chart-2: oklch(0.62 0.115 222);
+  --chart-3: oklch(0.52 0.16 278);
+  --chart-4: oklch(0.54 0.055 248);
+  --chart-5: oklch(0.58 0.15 296);
+  --sidebar: oklch(0.972 0.006 252);
+  --sidebar-foreground: oklch(0.185 0.024 258);
+  --sidebar-primary: oklch(0.47 0.165 258);
+  --sidebar-primary-foreground: oklch(0.99 0.003 252);
+  --sidebar-accent: oklch(0.935 0.019 250);
+  --sidebar-accent-foreground: oklch(0.21 0.045 258);
+  --sidebar-border: oklch(0.895 0.011 252);
+  --sidebar-ring: oklch(0.47 0.165 258);
+  --radius: 0.5rem;
 }
 
 .dark {
-  --background: oklch(0.14 0.005 260);
-  --foreground: oklch(0.96 0 0);
-  --card: oklch(0.18 0.006 260);
-  --card-foreground: oklch(0.96 0 0);
-  --popover: oklch(0.18 0.006 260);
-  --popover-foreground: oklch(0.96 0 0);
-  --primary: oklch(0.92 0 0);
-  --primary-foreground: oklch(0.18 0 0);
-  --secondary: oklch(0.24 0.006 260);
-  --secondary-foreground: oklch(0.96 0 0);
-  --muted: oklch(0.24 0.006 260);
-  --muted-foreground: oklch(0.68 0 0);
-  --accent: oklch(0.26 0.01 260);
-  --accent-foreground: oklch(0.96 0 0);
-  --destructive: oklch(0.65 0.22 25);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.28 0.008 260);
-  --input: oklch(0.28 0.008 260);
-  --ring: oklch(0.55 0 0);
+  color-scheme: dark;
+  --background: oklch(0.17 0.02 258);
+  --foreground: oklch(0.955 0.008 250);
+  --card: oklch(0.205 0.022 257);
+  --card-foreground: oklch(0.955 0.008 250);
+  --popover: oklch(0.215 0.023 257);
+  --popover-foreground: oklch(0.955 0.008 250);
+  --primary: oklch(0.56 0.175 258);
+  --primary-foreground: oklch(0.99 0.003 252);
+  --secondary: oklch(0.255 0.025 256);
+  --secondary-foreground: oklch(0.945 0.009 250);
+  --muted: oklch(0.245 0.023 256);
+  --muted-foreground: oklch(0.71 0.024 250);
+  --accent: oklch(0.275 0.036 254);
+  --accent-foreground: oklch(0.96 0.008 250);
+  --destructive: oklch(0.56 0.21 25);
+  --destructive-foreground: oklch(0.985 0.004 250);
+  --border: oklch(0.295 0.025 255);
+  --input: oklch(0.32 0.026 255);
+  --ring: oklch(0.62 0.16 252);
+  --chart-1: oklch(0.62 0.165 254);
+  --chart-2: oklch(0.73 0.115 214);
+  --chart-3: oklch(0.66 0.155 278);
+  --chart-4: oklch(0.67 0.055 246);
+  --chart-5: oklch(0.7 0.15 298);
+  --sidebar: oklch(0.148 0.018 258);
+  --sidebar-foreground: oklch(0.945 0.009 250);
+  --sidebar-primary: oklch(0.56 0.175 258);
+  --sidebar-primary-foreground: oklch(0.99 0.003 252);
+  --sidebar-accent: oklch(0.235 0.033 255);
+  --sidebar-accent-foreground: oklch(0.96 0.008 250);
+  --sidebar-border: oklch(0.265 0.024 255);
+  --sidebar-ring: oklch(0.62 0.16 252);
 }
 
 @layer base {
   * {
-    @apply border-border;
+    @apply border-border outline-ring/50;
   }
+
   body {
-    @apply bg-background text-foreground;
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    @apply bg-background text-foreground antialiased selection:bg-primary/15 selection:text-foreground;
+    font-family:
+      "Inter",
+      ui-sans-serif,
+      system-ui,
+      -apple-system,
+      BlinkMacSystemFont,
+      "Segoe UI",
+      Roboto,
+      sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 }

@@ -515,7 +515,7 @@ export function ComputerPanel({
     st?.provider === "none"
       ? "Disabled"
       : st?.provider === "docker_cua"
-        ? "Docker Cua"
+        ? "Docker"
         : "Emulator Cua";
 
   const sandboxProbeQuery = useQuery({
@@ -639,7 +639,7 @@ export function ComputerPanel({
             <p className="text-sm font-medium">Bot Computer is not enabled</p>
             <p className="text-xs text-muted-foreground">
               Computer is an optional capability. Chat, memory, routines, and integrations work
-              without it. Enable Docker Cua or Emulator Cua in Bot Settings whenever you need a
+              without it. Enable Docker in Bot Settings whenever you need a
               Linux desktop, terminal, or workspace files.
             </p>
           </div>
