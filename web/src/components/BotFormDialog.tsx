@@ -81,6 +81,7 @@ export function BotFormDialog({
 }: BotFormDialogProps) {
   const qc = useQueryClient();
   const [name, setName] = useState("");
+  const [slug, setSlug] = useState("");
   const [description, setDescription] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [harnessModel, setHarnessModel] = useState("");
@@ -184,6 +185,7 @@ export function BotFormDialog({
 
     if (editingBot) {
       setName(editingBot.name);
+      setSlug(editingBot.slug);
       setDescription(editingBot.description);
       setSystemPrompt(editingBot.system_prompt);
       setHarnessModel(editingBot.harness_model ?? "");
@@ -205,6 +207,7 @@ export function BotFormDialog({
       setRigConfigExpanded(hydrated.advancedExpanded);
     } else {
       setName("");
+      setSlug("");
       setDescription("");
       setSystemPrompt(
         emulatorMode ? DEFAULT_PROMPT_WITH_COMPUTER : DEFAULT_PROMPT_WITHOUT_COMPUTER,
@@ -344,6 +347,7 @@ export function BotFormDialog({
           params: { path: { id: editingBot.id } },
           body: {
             name,
+            slug: slug.trim() || undefined,
             description,
             system_prompt: systemPrompt,
             harness_type: submitHarnessType,
@@ -362,6 +366,7 @@ export function BotFormDialog({
         const { data, error: apiErr } = await api.POST("/api/bots", {
           body: {
             name,
+            slug: slug.trim() || undefined,
             description,
             system_prompt: systemPrompt,
             harness_model: trimmedModel,
@@ -384,6 +389,7 @@ export function BotFormDialog({
         });
       }
 
+      void qc.invalidateQueries({ queryKey: ["teams"] });
       await qc.invalidateQueries({ queryKey: ["bots"] });
       onOpenChange(false);
       if (saved && onSaved) {
@@ -487,17 +493,37 @@ export function BotFormDialog({
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3" data-testid="bot-form">
-          <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-name">
-              Bot Name
-            </label>
-            <Input
-              id="bot-name"
-              placeholder="e.g. Ops Assistant"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              required
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-name">
+                Bot Name
+              </label>
+              <Input
+                id="bot-name"
+                placeholder="e.g. Ops Assistant"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-slug">
+                Mention Handle (@)
+              </label>
+              <div className="relative">
+                <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-muted-foreground font-mono">
+                  @
+                </span>
+                <Input
+                  id="bot-slug"
+                  placeholder="auto-generated"
+                  className="pl-6 font-mono text-xs"
+                  value={slug}
+                  onChange={(e) => setSlug(e.target.value.replace(/^@+/, ""))}
+                  data-testid="bot-handle-input"
+                />
+              </div>
+            </div>
           </div>
           <div className="space-y-1">
             <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-desc">

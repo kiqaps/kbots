@@ -7,4 +7,6 @@ pub use optmem::{
     OptMemConfigUpdate, OptMemStore, PendingCompression, RAW_MAX, RecallResult, TREE_REC, WakeItem,
     WakeView, ZoomResult, cover, format_block_id, parse_block_id,
 };
-pub use workspace::{BotWorkspace, BotWorkspaceManager, validate_path_segment};
+pub use workspace::{
+    BotWorkspace, BotWorkspaceManager, MAX_TEAM_FILE_BYTES, TeamWorkspace, validate_path_segment,
+};

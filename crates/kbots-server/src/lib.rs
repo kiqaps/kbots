@@ -5,9 +5,11 @@ pub mod computer;
 pub mod cua_mcp;
 pub mod error;
 pub mod integrations;
+pub mod mentions;
 pub mod observability;
 pub mod providers;
 pub mod routines;
+pub mod teams;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -29,7 +31,7 @@ use kbots_harness::{OAuthManager, resolve_bot_llm_info};
 use kbots_integrations::IntegrationRegistry;
 use kbots_memory::BotWorkspaceManager;
 use kbots_routines::{
-    InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token_for_turn,
+    InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token_for_team_turn,
 };
 pub use kbots_sandbox::DEFAULT_SANDBOX_IDLE_TIMEOUT_SECS;
 use kbots_sandbox::{DockerCuaProvider, EmulatorCuaProvider, SandboxManager};
@@ -146,6 +148,70 @@ fn render_bot_identity_section(
     Some(format!("## Identity\n{}", lines.join("\n")))
 }
 
+async fn render_team_context_section(
+    db: &DbPool,
+    workspace_id: &str,
+    team_id: &str,
+    current_bot: &BotRow,
+    sandbox_available: bool,
+) -> Option<String> {
+    let team = repos::get_team(db, workspace_id, team_id).await.ok()?;
+    let team_bots = repos::list_team_bots(db, workspace_id, team_id)
+        .await
+        .unwrap_or_default();
+    let users = repos::list_workspace_users(db, workspace_id)
+        .await
+        .unwrap_or_default();
+
+    let mut lines = Vec::new();
+    lines.push(format!("## Team Context: {}", team.name));
+    if !team.description.trim().is_empty() {
+        lines.push(format!("Team description: {}", team.description.trim()));
+    }
+    if !team.system_prompt.trim().is_empty() {
+        lines.push(format!(
+            "\n### Team Instructions\n{}",
+            team.system_prompt.trim()
+        ));
+    }
+
+    lines.push("\n### Team Member Bots".to_string());
+    for b in &team_bots {
+        let self_tag = if b.id == current_bot.id { " (you)" } else { "" };
+        let desc = b.description.trim();
+        if desc.is_empty() {
+            lines.push(format!("- {} (@{}){}", b.name, b.slug, self_tag));
+        } else {
+            lines.push(format!("- {} (@{}){} — {}", b.name, b.slug, self_tag, desc));
+        }
+    }
+
+    if !users.is_empty() {
+        lines.push("\n### Human Users".to_string());
+        for u in &users {
+            lines.push(format!("- {} (@{})", u.display_name, u.handle));
+        }
+    }
+
+    lines.push(
+        "\n### Team Collaboration & Mention Rules\n\
+        - You are collaborating in a shared team thread. Messages in history are prefixed with `[User: Name (@handle)]` or `[Bot: Name (@handle)]`.\n\
+        - Bots in this team ONLY respond when explicitly mentioned via `@handle` (or `@all` for all other bots).\n\
+        - To ask another bot to take action, review work, or reply, include their `@handle` in your message. Do NOT mention a bot's `@handle` unless you want them to respond (wrap `@handle` in backticks if merely referring to it without triggering them).\n\
+        - To notify a human user (for input, approval, or when work is ready for them), mention their `@handle` in your message.\n\
+        - Shared Team Workspace: Use `team_file_list`, `team_file_read`, `team_file_write`, `team_file_delete`, and `team_file_move` to create, read, and review shared files and deliverables with the team."
+            .to_string(),
+    );
+    if sandbox_available {
+        lines.push(
+            "- Computer Sync: You also have `team_file_push_from_sandbox` and `team_file_pull_to_sandbox` to copy files (including binary files) between your personal Computer (`/home/cua/workspace`) and the team's shared workspace."
+                .to_string(),
+        );
+    }
+
+    Some(lines.join("\n"))
+}
+
 #[async_trait::async_trait]
 impl TurnContextHook for SandboxTurnHook {
     async fn prepare_turn(
@@ -153,6 +219,7 @@ impl TurnContextHook for SandboxTurnHook {
         workspace_id: &str,
         bot: &BotRow,
         thread_id: &str,
+        team_id: Option<&str>,
         turn_id: &str,
     ) -> CoreResult<PreparedTurnContext> {
         let mut servers = Vec::new();
@@ -212,11 +279,12 @@ impl TurnContextHook for SandboxTurnHook {
         }
 
         let turn_token = if base_url_opt.is_some() {
-            Some(mint_internal_mcp_token_for_turn(
+            Some(mint_internal_mcp_token_for_team_turn(
                 &self.cipher,
                 workspace_id,
                 &bot.id,
                 thread_id,
+                team_id,
                 Some(turn_id),
                 Duration::from_secs(60 * 15),
                 sandbox_available,
@@ -335,6 +403,14 @@ impl TurnContextHook for SandboxTurnHook {
             model_label.as_deref(),
         );
 
+        let team_section = match team_id {
+            Some(tid) => {
+                render_team_context_section(&self.db, workspace_id, tid, bot, sandbox_available)
+                    .await
+            }
+            None => None,
+        };
+
         // 5. Auto-inject OptMem `## Memory` wake view (graceful on pending compressions)
         let workspaces = self.workspaces.clone();
         let ws_owned = workspace_id.to_string();
@@ -349,6 +425,9 @@ impl TurnContextHook for SandboxTurnHook {
         let mut sections = Vec::new();
         if let Some(identity) = identity_section {
             sections.push(identity);
+        }
+        if let Some(team_ctx) = team_section {
+            sections.push(team_ctx);
         }
         sections.push(memory_section);
         if let Some(note) = system_context_note {
@@ -612,11 +691,13 @@ pub struct HealthResponse {
         auth::auth_login,
         auth::auth_logout,
         auth::auth_change_password,
+        auth::update_my_profile,
         auth::list_api_tokens,
         auth::create_api_token,
         auth::delete_api_token,
         auth::list_workspace_users,
         auth::create_workspace_user,
+        auth::list_workspace_members,
         auth::get_workspace_settings,
         auth::update_workspace_settings,
         api::list_bots,
@@ -624,6 +705,21 @@ pub struct HealthResponse {
         api::get_bot,
         api::update_bot,
         api::delete_bot,
+        teams::list_teams,
+        teams::create_team,
+        teams::get_team,
+        teams::update_team,
+        teams::delete_team,
+        teams::add_team_member,
+        teams::remove_team_member,
+        teams::list_team_threads,
+        teams::create_team_thread,
+        teams::list_team_files,
+        teams::read_team_file,
+        teams::write_team_file,
+        teams::mkdir_team_files,
+        teams::move_team_file,
+        teams::delete_team_file,
         api::list_bot_threads,
         api::create_bot_thread,
         api::get_thread,
@@ -704,11 +800,19 @@ pub struct HealthResponse {
         auth::CreateApiTokenResponse,
         auth::CreateWorkspaceUserRequest,
         auth::CreateWorkspaceUserResponse,
+        auth::UpdateMyProfileRequest,
+        auth::WorkspaceMemberSummary,
         auth::WorkspaceSettingsResponse,
         auth::UpdateWorkspaceSettingsRequest,
         api::BotResponse,
         api::CreateBotRequest,
         api::UpdateBotRequest,
+        teams::TeamResponse,
+        teams::CreateTeamRequest,
+        teams::UpdateTeamRequest,
+        teams::AddTeamMemberRequest,
+        teams::TeamMkdirRequest,
+        teams::TeamMoveFileRequest,
         api::CreateThreadRequest,
         api::UpdateThreadRequest,
         api::SendMessageRequest,
@@ -886,6 +990,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(auth::auth_login))
         .route("/api/auth/logout", post(auth::auth_logout))
         .route(
+            "/api/auth/me",
+            axum::routing::patch(auth::update_my_profile),
+        )
+        .route(
             "/api/auth/change-password",
             post(auth::auth_change_password),
         )
@@ -898,6 +1006,37 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/workspace/users",
             get(auth::list_workspace_users).post(auth::create_workspace_user),
         )
+        .route("/api/workspace/members", get(auth::list_workspace_members))
+        // Teams, Team Threads & Team Shared Files
+        .route(
+            "/api/teams",
+            get(teams::list_teams).post(teams::create_team),
+        )
+        .route(
+            "/api/teams/{id}",
+            get(teams::get_team)
+                .patch(teams::update_team)
+                .delete(teams::delete_team),
+        )
+        .route("/api/teams/{id}/members", post(teams::add_team_member))
+        .route(
+            "/api/teams/{id}/members/{bot_id}",
+            delete(teams::remove_team_member),
+        )
+        .route(
+            "/api/teams/{id}/threads",
+            get(teams::list_team_threads).post(teams::create_team_thread),
+        )
+        .route(
+            "/api/teams/{id}/files",
+            get(teams::list_team_files).delete(teams::delete_team_file),
+        )
+        .route(
+            "/api/teams/{id}/files/content",
+            get(teams::read_team_file).put(teams::write_team_file),
+        )
+        .route("/api/teams/{id}/files/mkdir", post(teams::mkdir_team_files))
+        .route("/api/teams/{id}/files/move", post(teams::move_team_file))
         .route(
             "/api/workspace/settings",
             get(auth::get_workspace_settings).put(auth::update_workspace_settings),

@@ -111,6 +111,27 @@ function BotRouteComponent() {
   return <WorkspaceShell auth={auth} routeBotId={botId} />;
 }
 
+function BotThreadRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  const { botId, threadId } = botThreadRoute.useParams();
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
+  return <WorkspaceShell auth={auth} routeBotId={botId} routeThreadId={threadId} />;
+}
+
+function TeamRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  const { teamId } = teamRoute.useParams();
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
+  return <WorkspaceShell auth={auth} routeTeamId={teamId} />;
+}
+
+function TeamThreadRouteComponent() {
+  const { data: auth } = useAuthStatus();
+  const { teamId, threadId } = teamThreadRoute.useParams();
+  if (!auth?.authenticated || auth.needs_llm_setup) return null;
+  return <WorkspaceShell auth={auth} routeTeamId={teamId} routeThreadId={threadId} />;
+}
+
 function IntegrationsRouteComponent() {
   const { data: auth } = useAuthStatus();
   if (!auth?.authenticated || auth.needs_llm_setup) return null;
@@ -152,6 +173,24 @@ const botRoute = createRoute({
   component: BotRouteComponent,
 });
 
+const botThreadRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/bots/$botId/threads/$threadId",
+  component: BotThreadRouteComponent,
+});
+
+const teamRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/teams/$teamId",
+  component: TeamRouteComponent,
+});
+
+const teamThreadRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/teams/$teamId/threads/$threadId",
+  component: TeamThreadRouteComponent,
+});
+
 const integrationsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings/integrations",
@@ -174,6 +213,9 @@ const routeTree = rootRoute.addChildren([
   setupRoute,
   loginRoute,
   botRoute,
+  botThreadRoute,
+  teamRoute,
+  teamThreadRoute,
   integrationsRoute,
   systemSettingsRoute,
 ]);

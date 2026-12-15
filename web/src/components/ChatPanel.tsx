@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
+  AtSign,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -11,16 +13,26 @@ import {
   Send,
   Square,
   Trash2,
+  User,
+  Users,
   Wrench,
   X,
   XCircle,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, type BotResponse, type MessageRow, type ThreadRow } from "@/api/client";
+import {
+  api,
+  type BotResponse,
+  type MessageRow,
+  type TeamResponse,
+  type ThreadRow,
+  type WorkspaceMemberSummary,
+} from "@/api/client";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import type { SystemSettingsTab } from "@/pages/SystemSettingsPage";
 
 interface ToolEvent {
   id: string;
@@ -35,6 +47,7 @@ interface ToolEvent {
 interface StreamOverlay {
   threadId: string;
   messageId: string;
+  botId?: string | null;
   text: string;
   thinking: string;
   tools: ToolEvent[];
@@ -43,15 +56,55 @@ interface StreamOverlay {
   status: "streaming" | "completed" | "failed" | "cancelled";
 }
 
+interface MentionOption {
+  handle: string;
+  label: string;
+  subtitle: string;
+  kind: "all" | "bot" | "user";
+}
+
 function advanceSafeBoundary(text: string, targetIndex: number): number {
   if (targetIndex >= text.length) return text.length;
   if (targetIndex <= 0) return 0;
   const code = text.charCodeAt(targetIndex - 1);
-  // Avoid splitting a UTF-16 surrogate pair (e.g. emoji) mid-character.
   if (code >= 0xd800 && code <= 0xdbff && targetIndex < text.length) {
     return targetIndex + 1;
   }
   return targetIndex;
+}
+
+function renderTextWithMentions(text: string, onPrimaryBubble: boolean) {
+  const parts = text.split(/(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,47})/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("@") && part.length > 1) {
+      return (
+        <span
+          key={idx}
+          className={`inline-block rounded px-1 py-0 font-mono text-[0.92em] font-semibold ${
+            onPrimaryBubble
+              ? "bg-primary-foreground/20 text-primary-foreground"
+              : "bg-primary/15 text-primary"
+          }`}
+        >
+          {part}
+        </span>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function findActiveMentionQuery(
+  value: string,
+  cursor: number,
+): { start: number; query: string } | null {
+  const prefix = value.slice(0, cursor);
+  const match = prefix.match(/(?:^|[^a-zA-Z0-9_-])@([a-zA-Z0-9_-]*)$/);
+  if (!match) return null;
+  const query = match[1] ?? "";
+  const start = cursor - query.length - 1;
+  if (start < 0 || value[start] !== "@") return null;
+  return { start, query };
 }
 
 function CodeBlock({ className, children }: { className?: string; children?: React.ReactNode }) {
@@ -150,48 +203,152 @@ function ToolCallCard({ tool }: { tool: ToolEvent }) {
   );
 }
 
-import type { SystemSettingsTab } from "@/pages/SystemSettingsPage";
-
 interface ChatPanelProps {
-  bot: BotResponse;
+  bot?: BotResponse | null;
+  team?: TeamResponse | null;
+  allBots?: BotResponse[];
+  workspaceMembers?: WorkspaceMemberSummary[];
   thread: ThreadRow | null;
   onCreateThread: () => Promise<ThreadRow | null>;
   onDeleteThread?: (thread: ThreadRow) => void;
   suspendStream?: boolean;
   onOpenSystemSettings?: (tab?: SystemSettingsTab) => void;
+  mentionInsertion?: { handle: string; nonce: number } | null;
 }
 
 export function ChatPanel({
   bot,
+  team,
+  allBots = [],
+  workspaceMembers = [],
   thread,
   onCreateThread,
   onDeleteThread,
   suspendStream = false,
   onOpenSystemSettings,
+  mentionInsertion,
 }: ChatPanelProps) {
+  const isTeamMode = Boolean(team);
+  const scopeKey = team ? `team:${team.id}` : bot?.id ?? "";
   const qc = useQueryClient();
+
   const [input, setInput] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionIdx, setMentionIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [computerNotice, setComputerNotice] = useState<string | null>(null);
   const [reconnecting, setReconnecting] = useState(false);
-  const [overlay, setOverlay] = useState<StreamOverlay | null>(null);
-  const [revealedState, setRevealedState] = useState<{
-    messageId: string | null;
-    length: number;
-  }>({ messageId: null, length: 0 });
+  const [overlays, setOverlays] = useState<Record<string, StreamOverlay>>({});
+  const [revealedLengths, setRevealedLengths] = useState<Record<string, number>>({});
+
   const lastSeqRef = useRef<number>(0);
   const liveMessageIdsRef = useRef<Set<string>>(new Set());
   const rawMessagesRef = useRef<MessageRow[]>([]);
-  const overlayTargetRef = useRef<StreamOverlay | null>(null);
-  const revealedRef = useRef<{ messageId: string | null; length: number }>({
-    messageId: null,
-    length: 0,
-  });
+  const overlaysRef = useRef<Record<string, StreamOverlay>>({});
+  const revealedRef = useRef<Record<string, number>>({});
   const rafIdRef = useRef<number | null>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const shouldAutoScrollRef = useRef(true);
   const bottomRef = useRef<HTMLDivElement>(null);
+
+  // Quick mention insertion from Team Members panel
+  useEffect(() => {
+    if (!mentionInsertion) return;
+    const token = `@${mentionInsertion.handle} `;
+    setInput((prev) => {
+      const needsSpace = prev.length > 0 && !/\s$/.test(prev);
+      const next = `${prev}${needsSpace ? " " : ""}${token}`;
+      setCursorPos(next.length);
+      return next;
+    });
+    textareaRef.current?.focus();
+  }, [mentionInsertion]);
+
+  const botsById = useMemo(() => {
+    const map = new Map<string, BotResponse>();
+    for (const b of allBots) map.set(b.id, b);
+    if (team) {
+      for (const b of team.bots) map.set(b.id, b);
+    }
+    if (bot) map.set(bot.id, bot);
+    return map;
+  }, [allBots, team, bot]);
+
+  const membersById = useMemo(() => {
+    const map = new Map<string, WorkspaceMemberSummary>();
+    for (const m of workspaceMembers) map.set(m.id, m);
+    return map;
+  }, [workspaceMembers]);
+
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    if (!team) return [];
+    const opts: MentionOption[] = [];
+    if (team.bots.length > 0) {
+      opts.push({
+        handle: "all",
+        label: "All Team Bots",
+        subtitle: `Notify all ${team.bots.length} bots in ${team.name}`,
+        kind: "all",
+      });
+    }
+    for (const b of team.bots) {
+      opts.push({
+        handle: b.slug,
+        label: b.name,
+        subtitle: b.description || "Team bot",
+        kind: "bot",
+      });
+    }
+    for (const u of workspaceMembers) {
+      opts.push({
+        handle: u.handle,
+        label: u.display_name,
+        subtitle: "Workspace user (sends notification)",
+        kind: "user",
+      });
+    }
+    return opts;
+  }, [team, workspaceMembers]);
+
+  const activeMention = useMemo(() => {
+    if (!isTeamMode) return null;
+    return findActiveMentionQuery(input, cursorPos);
+  }, [isTeamMode, input, cursorPos]);
+
+  const filteredMentions = useMemo(() => {
+    if (!activeMention) return [];
+    const q = activeMention.query.toLowerCase();
+    return mentionOptions.filter(
+      (opt) =>
+        !q ||
+        opt.handle.toLowerCase().includes(q) ||
+        opt.label.toLowerCase().includes(q),
+    );
+  }, [activeMention, mentionOptions]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [activeMention?.query]);
+
+  function applyMention(option: MentionOption) {
+    if (!activeMention) return;
+    const before = input.slice(0, activeMention.start);
+    const after = input.slice(cursorPos);
+    const insert = `@${option.handle} `;
+    const next = `${before}${insert}${after}`;
+    const nextCursor = before.length + insert.length;
+    setInput(next);
+    setCursorPos(nextCursor);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }
 
   const messagesQuery = useQuery({
     queryKey: ["threads", thread?.id, "messages"],
@@ -208,7 +365,6 @@ export function ChatPanel({
   const rawMessages: MessageRow[] = messagesQuery.data ?? [];
   rawMessagesRef.current = rawMessages;
 
-  // Mark any message currently streaming in the DB as live so SSE replay animates smoothly.
   for (const m of rawMessages) {
     if (m.status === "streaming") {
       liveMessageIdsRef.current.add(m.id);
@@ -221,9 +377,10 @@ export function ChatPanel({
       window.cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
-    revealedRef.current = { messageId: null, length: 0 };
-    setOverlay(null);
-    setRevealedState({ messageId: null, length: 0 });
+    revealedRef.current = {};
+    overlaysRef.current = {};
+    setOverlays({});
+    setRevealedLengths({});
     setComputerNotice(null);
     lastSeqRef.current = 0;
     setReconnecting(false);
@@ -231,6 +388,8 @@ export function ChatPanel({
     if (!thread?.id || suspendStream) return;
 
     const threadId = thread.id;
+    const activeBotId = bot?.id ?? null;
+    const activeTeamId = team?.id ?? null;
     let closed = false;
     let es: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -271,8 +430,13 @@ export function ChatPanel({
         if (type === "computer_unavailable") {
           const reason = String(parsed.data.reason ?? "Sandbox backend is unreachable.");
           setComputerNotice(reason);
-          void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
+          if (activeBotId) {
+            void qc.invalidateQueries({ queryKey: ["bots", activeBotId, "sandbox"] });
+          }
           void qc.invalidateQueries({ queryKey: ["bots"] });
+          if (activeTeamId) {
+            void qc.invalidateQueries({ queryKey: ["teams"] });
+          }
           return;
         }
 
@@ -280,10 +444,35 @@ export function ChatPanel({
           const nextTitle =
             typeof parsed.data.title === "string" ? parsed.data.title.trim() : "";
           if (nextTitle) {
-            qc.setQueryData<ThreadRow[]>(["threads", bot.id], (prev) =>
-              prev?.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
-            );
-            void qc.invalidateQueries({ queryKey: ["threads", bot.id] });
+            if (activeBotId) {
+              qc.setQueryData<ThreadRow[]>(["threads", activeBotId], (prev) =>
+                prev?.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
+              );
+              void qc.invalidateQueries({ queryKey: ["threads", activeBotId] });
+            }
+            if (activeTeamId) {
+              qc.setQueryData<ThreadRow[]>(["team-threads", activeTeamId], (prev) =>
+                prev?.map((t) => (t.id === threadId ? { ...t, title: nextTitle } : t)),
+              );
+              void qc.invalidateQueries({ queryKey: ["team-threads", activeTeamId] });
+            }
+          }
+          return;
+        }
+
+        if (type === "message_created") {
+          const created = parsed.data.message as MessageRow | undefined;
+          if (created && created.id) {
+            if (created.sender_type === "assistant" && created.status === "streaming") {
+              liveMessageIdsRef.current.add(created.id);
+            }
+            qc.setQueryData<MessageRow[]>(["threads", threadId, "messages"], (prev) => {
+              const list = prev ?? [];
+              if (list.some((m) => m.id === created.id)) {
+                return list;
+              }
+              return [...list, created];
+            });
           }
           return;
         }
@@ -297,13 +486,16 @@ export function ChatPanel({
           return;
         }
 
-        setOverlay((prev) => {
+        setOverlays((prev) => {
+          const existing = prev[parsed.message_id];
+          const dbMsg = rawMessagesRef.current.find((m) => m.id === parsed.message_id);
           const base: StreamOverlay =
-            prev && prev.messageId === parsed.message_id && prev.threadId === threadId
-              ? { ...prev, tools: [...prev.tools] }
+            existing && existing.threadId === threadId
+              ? { ...existing, tools: [...existing.tools] }
               : {
                   threadId,
                   messageId: parsed.message_id,
+                  botId: dbMsg?.bot_id ?? activeBotId,
                   text: "",
                   thinking: "",
                   tools: [],
@@ -325,19 +517,28 @@ export function ChatPanel({
               status: "running",
             });
             if (serverName === "cua" || toolName.startsWith("sandbox_")) {
-              void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
+              if (activeBotId) {
+                void qc.invalidateQueries({ queryKey: ["bots", activeBotId, "sandbox"] });
+              }
               void qc.invalidateQueries({ queryKey: ["bots"] });
+              if (activeTeamId) {
+                void qc.invalidateQueries({ queryKey: ["teams"] });
+              }
             }
           } else if (type === "tool_call_result") {
             const tid = String(parsed.data.id ?? "");
             const idx = base.tools.findIndex((t) => t.id === tid);
             if (idx >= 0) {
+              const toolName = base.tools[idx].tool_name;
               base.tools[idx] = {
                 ...base.tools[idx],
                 is_error: Boolean(parsed.data.is_error),
                 status: parsed.data.is_error ? "error" : "completed",
                 output_preview: String(parsed.data.output_preview ?? ""),
               };
+              if (activeTeamId && toolName.startsWith("team_file_")) {
+                void qc.invalidateQueries({ queryKey: ["teams", activeTeamId, "files"] });
+              }
             }
           } else if (type === "message_completed") {
             const st = String(parsed.data.status ?? "completed");
@@ -362,18 +563,25 @@ export function ChatPanel({
               base.outputTokens = usage.output_tokens ?? base.outputTokens;
             }
             void qc.invalidateQueries({ queryKey: ["threads", threadId, "messages"] });
-            void qc.invalidateQueries({ queryKey: ["bots", bot.id, "routines"] });
-            void qc.invalidateQueries({ queryKey: ["bots", bot.id, "memory"] });
-            void qc.invalidateQueries({ queryKey: ["bots", bot.id, "sandbox"] });
+            if (activeBotId) {
+              void qc.invalidateQueries({ queryKey: ["bots", activeBotId, "routines"] });
+              void qc.invalidateQueries({ queryKey: ["bots", activeBotId, "memory"] });
+              void qc.invalidateQueries({ queryKey: ["bots", activeBotId, "sandbox"] });
+            }
+            if (activeTeamId) {
+              void qc.invalidateQueries({ queryKey: ["teams", activeTeamId, "files"] });
+            }
           } else if (type === "error") {
             base.status = "failed";
             void qc.invalidateQueries({ queryKey: ["threads", threadId, "messages"] });
           }
-          return base;
+
+          return { ...prev, [parsed.message_id]: base };
         });
       };
 
       for (const t of [
+        "message_created",
         "text_delta",
         "thinking_delta",
         "tool_call_start",
@@ -401,15 +609,23 @@ export function ChatPanel({
       if (retryTimer) clearTimeout(retryTimer);
       es?.close();
     };
-  }, [thread?.id, bot.id, qc, suspendStream]);
+  }, [thread?.id, scopeKey, bot?.id, team?.id, qc, suspendStream]);
 
-  const activeOverlay = overlay && overlay.threadId === thread?.id ? overlay : null;
-  if (activeOverlay && activeOverlay.status === "streaming") {
-    liveMessageIdsRef.current.add(activeOverlay.messageId);
-  }
-  overlayTargetRef.current = activeOverlay;
+  const activeOverlays = useMemo(() => {
+    const out: Record<string, StreamOverlay> = {};
+    for (const [id, ov] of Object.entries(overlays)) {
+      if (ov.threadId === thread?.id) {
+        out[id] = ov;
+        if (ov.status === "streaming") {
+          liveMessageIdsRef.current.add(id);
+        }
+      }
+    }
+    return out;
+  }, [overlays, thread?.id]);
 
-  // Cancel any pending animation frame only on unmount.
+  overlaysRef.current = activeOverlays;
+
   useEffect(() => {
     return () => {
       if (rafIdRef.current !== null) {
@@ -419,150 +635,159 @@ export function ChatPanel({
     };
   }, []);
 
-  // Starvation-free frame-paced token reveal: never cancels an in-flight rAF when
-  // new tokens arrive faster than 60Hz, and smoothly paces larger bursts/replays.
+  // Multi-message frame-paced token reveal across concurrent streaming overlays
   useEffect(() => {
-    const cancelRaf = () => {
+    const entries = Object.values(activeOverlays);
+    if (entries.length === 0) {
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-    };
-
-    if (!activeOverlay) {
-      cancelRaf();
-      if (revealedRef.current.messageId !== null || revealedRef.current.length !== 0) {
-        revealedRef.current = { messageId: null, length: 0 };
-        setRevealedState({ messageId: null, length: 0 });
+      if (Object.keys(revealedRef.current).length > 0) {
+        revealedRef.current = {};
+        setRevealedLengths({});
       }
       return;
     }
 
-    const { messageId, text, status } = activeOverlay;
-    const shouldAnimate =
-      liveMessageIdsRef.current.has(messageId) || status === "streaming";
+    let needsAnim = false;
+    let immediateChanged = false;
+    const nextRevealed = { ...revealedRef.current };
 
-    if (!shouldAnimate || status === "cancelled" || status === "failed") {
-      cancelRaf();
-      if (
-        revealedRef.current.messageId !== messageId ||
-        revealedRef.current.length !== text.length
-      ) {
-        revealedRef.current = { messageId, length: text.length };
-        setRevealedState({ messageId, length: text.length });
+    for (const ov of entries) {
+      const shouldAnimate =
+        liveMessageIdsRef.current.has(ov.messageId) || ov.status === "streaming";
+      const cur = nextRevealed[ov.messageId] ?? (shouldAnimate ? 0 : ov.text.length);
+      if (!shouldAnimate || ov.status === "cancelled" || ov.status === "failed") {
+        if (cur !== ov.text.length) {
+          nextRevealed[ov.messageId] = ov.text.length;
+          immediateChanged = true;
+        }
+      } else if (cur > ov.text.length) {
+        nextRevealed[ov.messageId] = ov.text.length;
+        immediateChanged = true;
+      } else if (cur < ov.text.length) {
+        needsAnim = true;
       }
-      return;
     }
 
-    if (revealedRef.current.messageId !== messageId) {
-      cancelRaf();
-      revealedRef.current = { messageId, length: 0 };
-      setRevealedState({ messageId, length: 0 });
-    } else if (revealedRef.current.length > text.length) {
-      revealedRef.current = { messageId, length: text.length };
-      setRevealedState({ messageId, length: text.length });
+    if (immediateChanged) {
+      revealedRef.current = nextRevealed;
+      setRevealedLengths(nextRevealed);
     }
 
     const stepReveal = () => {
       rafIdRef.current = null;
-      const target = overlayTargetRef.current;
-      if (!target) return;
-      const curLen =
-        revealedRef.current.messageId === target.messageId
-          ? Math.min(revealedRef.current.length, target.text.length)
-          : 0;
-      const remaining = target.text.length - curLen;
-      if (remaining <= 0) return;
+      const targets = Object.values(overlaysRef.current);
+      const updated = { ...revealedRef.current };
+      let more = false;
+      let changed = false;
 
-      const step = remaining <= 4 ? remaining : Math.max(2, Math.ceil(remaining / 7));
-      const nextLen = advanceSafeBoundary(
-        target.text,
-        Math.min(target.text.length, curLen + step),
-      );
-      revealedRef.current = { messageId: target.messageId, length: nextLen };
-      setRevealedState({ messageId: target.messageId, length: nextLen });
+      for (const target of targets) {
+        const shouldAnim =
+          liveMessageIdsRef.current.has(target.messageId) || target.status === "streaming";
+        if (!shouldAnim || target.status === "cancelled" || target.status === "failed") {
+          continue;
+        }
+        const curLen = Math.min(updated[target.messageId] ?? 0, target.text.length);
+        const remaining = target.text.length - curLen;
+        if (remaining <= 0) continue;
 
-      if (nextLen < target.text.length) {
+        const step = remaining <= 4 ? remaining : Math.max(2, Math.ceil(remaining / 7));
+        const nextLen = advanceSafeBoundary(
+          target.text,
+          Math.min(target.text.length, curLen + step),
+        );
+        updated[target.messageId] = nextLen;
+        changed = true;
+        if (nextLen < target.text.length) {
+          more = true;
+        }
+      }
+
+      if (changed) {
+        revealedRef.current = updated;
+        setRevealedLengths(updated);
+      }
+      if (more) {
         rafIdRef.current = window.requestAnimationFrame(stepReveal);
       }
     };
 
-    if (revealedRef.current.length < text.length && rafIdRef.current === null) {
+    if (needsAnim && rafIdRef.current === null) {
       rafIdRef.current = window.requestAnimationFrame(stepReveal);
     }
-  }, [activeOverlay?.messageId, activeOverlay?.text, activeOverlay?.status]);
+  }, [activeOverlays]);
 
-  const currentRevealedLen =
-    activeOverlay && revealedState.messageId === activeOverlay.messageId
-      ? Math.min(revealedState.length, activeOverlay.text.length)
-      : activeOverlay &&
-          (liveMessageIdsRef.current.has(activeOverlay.messageId) ||
-            activeOverlay.status === "streaming")
-        ? 0
-        : (activeOverlay?.text.length ?? 0);
-
-  const isCatchingUp =
-    Boolean(activeOverlay) &&
-    liveMessageIdsRef.current.has(activeOverlay!.messageId) &&
-    currentRevealedLen < activeOverlay!.text.length &&
-    (activeOverlay!.status === "streaming" || activeOverlay!.status === "completed");
-
-  const visibleOverlayText = activeOverlay
-    ? activeOverlay.text.slice(0, currentRevealedLen)
-    : "";
+  function getVisibleOverlayText(ov: StreamOverlay): { text: string; catchingUp: boolean } {
+    const isLive = liveMessageIdsRef.current.has(ov.messageId) || ov.status === "streaming";
+    const len =
+      ov.messageId in revealedLengths
+        ? Math.min(revealedLengths[ov.messageId], ov.text.length)
+        : isLive
+          ? 0
+          : ov.text.length;
+    const catchingUp =
+      liveMessageIdsRef.current.has(ov.messageId) &&
+      len < ov.text.length &&
+      (ov.status === "streaming" || ov.status === "completed");
+    return { text: ov.text.slice(0, len), catchingUp };
+  }
 
   const mergedMessages: MessageRow[] = rawMessages.map((m) => {
-    if (
-      activeOverlay &&
-      activeOverlay.messageId === m.id &&
-      (m.status === "streaming" || (isCatchingUp && liveMessageIdsRef.current.has(m.id)))
-    ) {
+    const ov = activeOverlays[m.id];
+    if (!ov) return m;
+    const { text: visText, catchingUp } = getVisibleOverlayText(ov);
+    if (m.status === "streaming" || (catchingUp && liveMessageIdsRef.current.has(m.id))) {
       return {
         ...m,
-        content: activeOverlay.text ? visibleOverlayText : m.content,
-        thinking_content: activeOverlay.thinking || m.thinking_content,
-        input_tokens: activeOverlay.inputTokens ?? m.input_tokens,
-        output_tokens: activeOverlay.outputTokens ?? m.output_tokens,
-        status: isCatchingUp ? "streaming" : activeOverlay.status,
-        tool_events_json:
-          activeOverlay.tools.length > 0
-            ? JSON.stringify(activeOverlay.tools)
-            : m.tool_events_json,
+        content: ov.text ? visText : m.content,
+        thinking_content: ov.thinking || m.thinking_content,
+        input_tokens: ov.inputTokens ?? m.input_tokens,
+        output_tokens: ov.outputTokens ?? m.output_tokens,
+        status: catchingUp ? "streaming" : ov.status,
+        tool_events_json: ov.tools.length > 0 ? JSON.stringify(ov.tools) : m.tool_events_json,
       };
     }
     return m;
   });
 
-  if (
-    activeOverlay &&
-    (activeOverlay.status === "streaming" || isCatchingUp) &&
-    !rawMessages.some((m) => m.id === activeOverlay.messageId)
-  ) {
-    mergedMessages.push({
-      id: activeOverlay.messageId,
-      workspace_id: bot.workspace_id,
-      thread_id: activeOverlay.threadId,
-      bot_id: bot.id,
-      sender_type: "assistant",
-      sender_user_id: null,
-      content: visibleOverlayText,
-      thinking_content: activeOverlay.thinking || null,
-      tool_events_json: JSON.stringify(activeOverlay.tools),
-      status: isCatchingUp ? "streaming" : activeOverlay.status,
-      error_message: null,
-      input_tokens: activeOverlay.inputTokens ?? null,
-      output_tokens: activeOverlay.outputTokens ?? null,
-      created_at: new Date().toISOString(),
-      completed_at: null,
-    });
+  // Append any streaming overlay not yet reflected in rawMessages
+  for (const ov of Object.values(activeOverlays)) {
+    const { text: visText, catchingUp } = getVisibleOverlayText(ov);
+    if (
+      (ov.status === "streaming" || catchingUp) &&
+      !rawMessages.some((m) => m.id === ov.messageId)
+    ) {
+      mergedMessages.push({
+        id: ov.messageId,
+        workspace_id: team?.workspace_id ?? bot?.workspace_id ?? "",
+        thread_id: ov.threadId,
+        bot_id: ov.botId ?? bot?.id ?? null,
+        sender_type: "assistant",
+        sender_user_id: null,
+        content: visText,
+        thinking_content: ov.thinking || null,
+        tool_events_json: JSON.stringify(ov.tools),
+        status: catchingUp ? "streaming" : ov.status,
+        error_message: null,
+        input_tokens: ov.inputTokens ?? null,
+        output_tokens: ov.outputTokens ?? null,
+        created_at: new Date().toISOString(),
+        completed_at: null,
+      });
+    }
   }
 
+  const streamingMessageCount = mergedMessages.filter((m) => m.status === "streaming").length;
   const isStreaming =
-    rawMessages.some(
-      (m) =>
-        m.status === "streaming" &&
-        !(activeOverlay?.messageId === m.id && activeOverlay.status !== "streaming"),
-    ) || activeOverlay?.status === "streaming";
+    streamingMessageCount > 0 ||
+    Object.values(activeOverlays).some((ov) => ov.status === "streaming");
+
+  const totalVisibleOverlayChars = Object.values(activeOverlays).reduce(
+    (sum, ov) => sum + (revealedLengths[ov.messageId] ?? 0) + ov.thinking.length + ov.tools.length,
+    0,
+  );
 
   useEffect(() => {
     if (!shouldAutoScrollRef.current) return;
@@ -572,12 +797,7 @@ export function ChatPanel({
     } else {
       bottomRef.current?.scrollIntoView({ behavior: "auto" });
     }
-  }, [
-    mergedMessages.length,
-    visibleOverlayText.length,
-    activeOverlay?.thinking.length,
-    activeOverlay?.tools.length,
-  ]);
+  }, [mergedMessages.length, totalVisibleOverlayChars]);
 
   async function handleSend() {
     const trimmed = input.trim();
@@ -604,22 +824,31 @@ export function ChatPanel({
         return;
       }
       setInput("");
+      setCursorPos(0);
       shouldAutoScrollRef.current = true;
-      if (data?.user_message && data?.assistant_message) {
-        liveMessageIdsRef.current.add(data.assistant_message.id);
-        qc.setQueryData<MessageRow[]>(
-          ["threads", targetThread.id, "messages"],
-          (prev) => {
-            const existing = prev ?? [];
-            const byId = new Map(existing.map((m) => [m.id, m]));
-            byId.set(data.user_message.id, data.user_message);
-            const curAsst = byId.get(data.assistant_message.id);
-            if (!curAsst || curAsst.status === "streaming") {
-              byId.set(data.assistant_message.id, data.assistant_message);
+
+      if (data?.user_message) {
+        const spawnedAssistants: MessageRow[] =
+          data.assistant_messages && data.assistant_messages.length > 0
+            ? data.assistant_messages
+            : data.assistant_message
+              ? [data.assistant_message]
+              : [];
+        for (const asst of spawnedAssistants) {
+          liveMessageIdsRef.current.add(asst.id);
+        }
+        qc.setQueryData<MessageRow[]>(["threads", targetThread.id, "messages"], (prev) => {
+          const existing = prev ?? [];
+          const byId = new Map(existing.map((m) => [m.id, m]));
+          byId.set(data.user_message.id, data.user_message);
+          for (const asst of spawnedAssistants) {
+            const cur = byId.get(asst.id);
+            if (!cur || cur.status === "streaming") {
+              byId.set(asst.id, asst);
             }
-            return Array.from(byId.values());
-          },
-        );
+          }
+          return Array.from(byId.values());
+        });
       } else {
         await qc.invalidateQueries({ queryKey: ["threads", targetThread.id, "messages"] });
       }
@@ -628,33 +857,47 @@ export function ChatPanel({
     }
   }
 
-  async function handleCancel() {
+  async function handleCancel(messageId?: string) {
     if (!thread?.id) return;
     await api.POST("/api/threads/{id}/cancel", {
-      params: { path: { id: thread.id } },
+      params: {
+        path: { id: thread.id },
+        query: messageId ? { message_id: messageId } : undefined,
+      },
     });
     await qc.invalidateQueries({ queryKey: ["threads", thread.id, "messages"] });
   }
+
+  const headerTitle = thread
+    ? thread.title
+    : team
+      ? `${team.name} — New Team Thread`
+      : `${bot?.name ?? "Bot"} — New Conversation`;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* Thread Header */}
       <div className="flex items-center justify-between gap-2 border-b px-4 py-2.5 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
-          <h2 className="text-sm font-semibold truncate">
-            {thread ? thread.title : `${bot.name} — New Conversation`}
-          </h2>
+          {isTeamMode ? <Users className="h-4 w-4 text-primary shrink-0" /> : null}
+          <h2 className="text-sm font-semibold truncate">{headerTitle}</h2>
           {thread ? (
             <Badge variant="outline" className="text-[10px]">
-              {thread.origin}
+              {isTeamMode ? "team" : thread.origin}
             </Badge>
           ) : null}
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          <Badge variant="secondary" className="text-[11px]">
-            {bot.harness_type}
-            {bot.harness_model ? ` · ${bot.harness_model}` : ""}
-          </Badge>
+          {team ? (
+            <Badge variant="secondary" className="text-[11px]">
+              {team.bots.length} {team.bots.length === 1 ? "bot" : "bots"}
+            </Badge>
+          ) : bot ? (
+            <Badge variant="secondary" className="text-[11px]">
+              {bot.harness_type}
+              {bot.harness_model ? ` · ${bot.harness_model}` : ""}
+            </Badge>
+          ) : null}
           {thread && onDeleteThread ? (
             <Button
               type="button"
@@ -733,12 +976,52 @@ export function ChatPanel({
       >
         {mergedMessages.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-center py-12 space-y-2">
-            <p className="text-sm font-medium">Start a conversation with {bot.name}</p>
-            <p className="text-xs text-muted-foreground max-w-sm">
-              {bot.sandbox_provider === "none"
-                ? "Your bot is ready for chat with persistent FTS5 memory, scheduled routines, and attached integrations."
-                : "Your bot has persistent FTS5 memory, scheduled routines, attached integrations, and an isolated Linux Computer."}
-            </p>
+            {team ? (
+              <>
+                <Users className="h-8 w-8 text-primary/70" />
+                <p className="text-sm font-medium">Start a thread with {team.name}</p>
+                <p className="text-xs text-muted-foreground max-w-md">
+                  Bots read the full thread history and act when mentioned via{" "}
+                  <code className="rounded bg-muted px-1 py-0.5">@handle</code> or{" "}
+                  <code className="rounded bg-muted px-1 py-0.5">@all</code>. They can also mention
+                  each other, notify you with your <code className="rounded bg-muted px-1 py-0.5">@handle</code>,
+                  and collaborate in the shared Files workspace.
+                </p>
+                {team.bots.length > 0 ? (
+                  <div className="flex flex-wrap items-center justify-center gap-1.5 pt-2">
+                    {team.bots.map((member) => (
+                      <button
+                        key={member.id}
+                        type="button"
+                        onClick={() => {
+                          const token = `@${member.slug} `;
+                          setInput((prev) => `${prev}${prev && !/\s$/.test(prev) ? " " : ""}${token}`);
+                          textareaRef.current?.focus();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full border bg-card px-2.5 py-1 text-xs hover:bg-accent cursor-pointer"
+                      >
+                        <Bot className="h-3 w-3 text-primary" />
+                        <span>{member.name}</span>
+                        <span className="font-mono text-muted-foreground">@{member.slug}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-amber-600 dark:text-amber-400">
+                    This team currently has no bots. Add bots in the Members panel to collaborate.
+                  </p>
+                )}
+              </>
+            ) : bot ? (
+              <>
+                <p className="text-sm font-medium">Start a conversation with {bot.name}</p>
+                <p className="text-xs text-muted-foreground max-w-sm">
+                  {bot.sandbox_provider === "none"
+                    ? "Your bot is ready for chat with persistent memory, scheduled routines, and attached integrations."
+                    : "Your bot has persistent memory, scheduled routines, attached integrations, and an isolated Linux Computer."}
+                </p>
+              </>
+            ) : null}
           </div>
         ) : (
           mergedMessages.map((msg) => {
@@ -749,12 +1032,54 @@ export function ChatPanel({
               tools = [];
             }
             const isUser = msg.sender_type === "user";
+            const msgBot = !isUser && msg.bot_id ? botsById.get(msg.bot_id) : null;
+            const msgUser = isUser && msg.sender_user_id ? membersById.get(msg.sender_user_id) : null;
+
             return (
               <div
                 key={msg.id}
                 className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
                 data-testid={`chat-msg-${msg.sender_type}`}
+                data-bot-handle={msgBot?.slug}
               >
+                {isTeamMode ? (
+                  <div className="mb-1 flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+                    {isUser ? (
+                      <>
+                        <User className="h-3 w-3" />
+                        <span className="font-medium text-foreground">
+                          {msgUser?.display_name ?? "User"}
+                        </span>
+                        {msgUser?.handle ? (
+                          <span className="font-mono">@{msgUser.handle}</span>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <Bot className="h-3 w-3 text-primary" />
+                        <span className="font-medium text-foreground">
+                          {msgBot?.name ?? "Bot"}
+                        </span>
+                        {msgBot?.slug ? (
+                          <span className="font-mono">@{msgBot.slug}</span>
+                        ) : null}
+                        {msg.status === "streaming" ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleCancel(msg.id)}
+                            className="ml-1 inline-flex items-center gap-0.5 rounded px-1 py-0 text-[10px] text-destructive hover:bg-destructive/10 cursor-pointer"
+                            title="Stop this bot"
+                            data-testid={`stop-msg-btn-${msg.id}`}
+                          >
+                            <Square className="h-2.5 w-2.5" />
+                            Stop
+                          </button>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                ) : null}
+
                 <div
                   className={`max-w-[92%] sm:max-w-[82%] rounded-xl px-3.5 py-2.5 text-sm break-words ${
                     isUser
@@ -785,7 +1110,9 @@ export function ChatPanel({
                   ) : null}
 
                   {isUser ? (
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
+                    <p className="whitespace-pre-wrap">
+                      {isTeamMode ? renderTextWithMentions(msg.content, true) : msg.content}
+                    </p>
                   ) : msg.content ? (
                     <div
                       className={`prose prose-sm dark:prose-invert max-w-none [&>p]:my-1 [&>ul]:my-1 [&>ol]:my-1 ${
@@ -880,33 +1207,137 @@ export function ChatPanel({
       </div>
 
       {/* Composer */}
-      <div className="border-t p-3 shrink-0 bg-background">
+      <div className="relative border-t p-3 shrink-0 bg-background">
+        {/* @mention autocomplete popover */}
+        {isTeamMode && activeMention && filteredMentions.length > 0 ? (
+          <div
+            className="absolute bottom-full left-3 right-3 mb-1.5 max-h-56 overflow-y-auto rounded-lg border bg-popover text-popover-foreground shadow-lg p-1 z-30"
+            data-testid="mention-autocomplete"
+          >
+            {filteredMentions.map((opt, idx) => (
+              <button
+                key={`${opt.kind}-${opt.handle}`}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applyMention(opt);
+                }}
+                data-testid={`mention-option-${opt.handle}`}
+                className={`w-full flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs cursor-pointer ${
+                  idx === mentionIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {opt.kind === "all" ? (
+                    <AtSign className="h-3.5 w-3.5 text-primary shrink-0" />
+                  ) : opt.kind === "bot" ? (
+                    <Bot className="h-3.5 w-3.5 text-primary shrink-0" />
+                  ) : (
+                    <User className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-semibold">@{opt.handle}</span>
+                      <span className="truncate font-medium">{opt.label}</span>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground truncate">{opt.subtitle}</p>
+                  </div>
+                </div>
+                <Badge variant="outline" className="text-[10px] shrink-0">
+                  {opt.kind}
+                </Badge>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         {sendError ? (
           <p className="text-xs text-destructive mb-2" role="alert">
             {sendError}
           </p>
         ) : null}
+
         <div className="flex items-end gap-2">
           <Textarea
+            ref={textareaRef}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? input.length)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? input.length)}
             onKeyDown={(e) => {
+              if (isTeamMode && activeMention && filteredMentions.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i + 1) % filteredMentions.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionIdx(
+                    (i) => (i - 1 + filteredMentions.length) % filteredMentions.length,
+                  );
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  applyMention(filteredMentions[mentionIdx] ?? filteredMentions[0]);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setCursorPos(0);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend();
               }
             }}
-            placeholder={`Message ${bot.name}... (Enter to send, Shift+Enter for newline)`}
+            placeholder={
+              team
+                ? `Message ${team.name}... Use @handle or @all to invoke bots (Enter to send)`
+                : `Message ${bot?.name ?? "bot"}... (Enter to send, Shift+Enter for newline)`
+            }
             rows={2}
             className="min-h-[44px] max-h-40 resize-none"
             data-testid="chat-input"
           />
-          {isStreaming ? (
+          {isTeamMode ? (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isStreaming ? (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="icon"
+                  onClick={() => void handleCancel()}
+                  aria-label="Stop all active bots"
+                  title="Stop all active bots"
+                  data-testid="chat-stop-btn"
+                >
+                  <Square className="h-4 w-4" />
+                </Button>
+              ) : null}
+              <Button
+                type="button"
+                size="icon"
+                disabled={sending || !input.trim()}
+                onClick={() => void handleSend()}
+                aria-label="Send message"
+                data-testid="chat-send-btn"
+              >
+                <Send className="h-4 w-4" />
+              </Button>
+            </div>
+          ) : isStreaming ? (
             <Button
               type="button"
               variant="destructive"
               size="icon"
-              onClick={handleCancel}
+              onClick={() => void handleCancel()}
               aria-label="Stop generation"
               data-testid="chat-stop-btn"
             >

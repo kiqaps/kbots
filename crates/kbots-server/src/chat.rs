@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use utoipa::ToSchema;
 
+use crate::mentions::resolve_team_mentions;
+
 const MAX_REPLAY_EVENTS: usize = 4096;
 const STREAM_BROADCAST_CAPACITY: usize = 4096;
 
@@ -153,6 +155,7 @@ impl ThreadStreamHub {
 
 #[derive(Clone)]
 struct ActiveThreadTurn {
+    message_id: String,
     bot_id: String,
     cancel: CancellationToken,
 }
@@ -174,6 +177,7 @@ pub trait TurnContextHook: Send + Sync {
         workspace_id: &str,
         bot: &BotRow,
         thread_id: &str,
+        team_id: Option<&str>,
         turn_id: &str,
     ) -> Result<PreparedTurnContext>;
 }
@@ -240,7 +244,7 @@ impl HarnessResolver for RegistryHarnessResolver {
 pub struct TurnCoordinator {
     db: DbPool,
     streams: Mutex<HashMap<String, Arc<ThreadStreamHub>>>,
-    active_threads: Mutex<HashMap<String, ActiveThreadTurn>>,
+    active_threads: Mutex<HashMap<String, Vec<ActiveThreadTurn>>>,
     bot_queues: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     bot_active_execution: Mutex<HashMap<String, usize>>,
     notifications_tx: broadcast::Sender<NotificationRow>,
@@ -313,6 +317,28 @@ impl TurnCoordinator {
         self.bot_queues.lock().await.remove(bot_id);
     }
 
+    pub async fn remove_team_state(&self, thread_ids: &[String]) {
+        for thread_id in thread_ids {
+            self.cancel_thread_turn(thread_id).await;
+        }
+        let mut streams = self.streams.lock().await;
+        for thread_id in thread_ids {
+            if let Some(hub) = streams.remove(thread_id) {
+                hub.close();
+            }
+        }
+    }
+
+    async fn remove_active_turn(&self, thread_id: &str, message_id: &str) {
+        let mut guard = self.active_threads.lock().await;
+        if let Some(list) = guard.get_mut(thread_id) {
+            list.retain(|t| t.message_id != message_id);
+            if list.is_empty() {
+                guard.remove(thread_id);
+            }
+        }
+    }
+
     pub async fn publish_computer_unavailable(
         &self,
         thread_id: &str,
@@ -349,12 +375,36 @@ impl TurnCoordinator {
 
     pub async fn cancel_thread_turn(&self, thread_id: &str) -> bool {
         let guard = self.active_threads.lock().await;
-        if let Some(active) = guard.get(thread_id) {
+        if let Some(list) = guard.get(thread_id)
+            && !list.is_empty()
+        {
+            for active in list {
+                tracing::info!(
+                    target: "kbots_server::chat",
+                    thread_id,
+                    bot_id = %active.bot_id,
+                    message_id = %active.message_id,
+                    "cancelling active thread turn"
+                );
+                active.cancel.cancel();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn cancel_thread_message_turn(&self, thread_id: &str, message_id: &str) -> bool {
+        let guard = self.active_threads.lock().await;
+        if let Some(list) = guard.get(thread_id)
+            && let Some(active) = list.iter().find(|t| t.message_id == message_id)
+        {
             tracing::info!(
                 target: "kbots_server::chat",
                 thread_id,
                 bot_id = %active.bot_id,
-                "cancelling active thread turn"
+                message_id = %active.message_id,
+                "cancelling specific thread turn"
             );
             active.cancel.cancel();
             true
@@ -366,10 +416,12 @@ impl TurnCoordinator {
     pub async fn cancel_bot_turns(&self, bot_id: &str) -> usize {
         let guard = self.active_threads.lock().await;
         let mut cancelled = 0;
-        for active in guard.values() {
-            if active.bot_id == bot_id {
-                active.cancel.cancel();
-                cancelled += 1;
+        for list in guard.values() {
+            for active in list {
+                if active.bot_id == bot_id {
+                    active.cancel.cancel();
+                    cancelled += 1;
+                }
             }
         }
         cancelled
@@ -378,14 +430,16 @@ impl TurnCoordinator {
     pub async fn cancel_all_turns(&self) -> usize {
         let guard = self.active_threads.lock().await;
         let mut cancelled = 0;
-        for active in guard.values() {
-            active.cancel.cancel();
-            cancelled += 1;
+        for list in guard.values() {
+            for active in list {
+                active.cancel.cancel();
+                cancelled += 1;
+            }
         }
         cancelled
     }
 
-    /// Starts a user chat turn on `thread_id`.
+    /// Starts a user chat turn on `thread_id` (single-bot thread).
     /// Enforces single-active-turn-per-thread (`409 Conflict` if busy) and spawns execution
     /// serialized on the per-bot Computer execution queue.
     pub async fn start_chat_turn(
@@ -402,21 +456,23 @@ impl TurnCoordinator {
         tokio::task::JoinHandle<Result<MessageRow>>,
     )> {
         let cancel = CancellationToken::new();
+        let placeholder_id = format!("pending-{}", kbots_core::new_id());
 
-        // Enforce single active/queued turn per thread_id
+        // Enforce single active/queued turn per solo thread_id
         {
             let mut active = self.active_threads.lock().await;
-            if active.contains_key(&thread.id) {
+            if active.get(&thread.id).is_some_and(|v| !v.is_empty()) {
                 return Err(CoreError::Conflict(
                     "a turn is already active on this thread".to_string(),
                 ));
             }
             active.insert(
                 thread.id.clone(),
-                ActiveThreadTurn {
+                vec![ActiveThreadTurn {
+                    message_id: placeholder_id.clone(),
                     bot_id: bot.id.clone(),
                     cancel: cancel.clone(),
-                },
+                }],
             );
         }
 
@@ -434,7 +490,7 @@ impl TurnCoordinator {
         {
             Ok(m) => m,
             Err(e) => {
-                self.active_threads.lock().await.remove(&thread.id);
+                self.remove_active_turn(&thread.id, &placeholder_id).await;
                 return Err(e);
             }
         };
@@ -453,10 +509,19 @@ impl TurnCoordinator {
         {
             Ok(m) => m,
             Err(e) => {
-                self.active_threads.lock().await.remove(&thread.id);
+                self.remove_active_turn(&thread.id, &placeholder_id).await;
                 return Err(e);
             }
         };
+
+        {
+            let mut active = self.active_threads.lock().await;
+            if let Some(list) = active.get_mut(&thread.id)
+                && let Some(slot) = list.iter_mut().find(|t| t.message_id == placeholder_id)
+            {
+                slot.message_id = assistant_msg.id.clone();
+            }
+        }
 
         let stream_hub = self.get_or_create_stream(&thread.id).await;
         let coord = self.clone();
@@ -510,9 +575,205 @@ impl TurnCoordinator {
         Ok((user_msg, assistant_msg, join))
     }
 
+    /// Posts a user message to a team thread and spawns parallel turns for all mentioned team bots
+    /// (and notifies any mentioned workspace users). Does not block if other bots are already running.
+    pub async fn start_team_message(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        thread: &ThreadRow,
+        team_id: &str,
+        sender_user_id: Option<&str>,
+        user_content: &str,
+        timeout: Duration,
+    ) -> Result<(MessageRow, Vec<MessageRow>)> {
+        let user_msg = repos::insert_message(
+            &self.db,
+            workspace_id,
+            &thread.id,
+            None,
+            "user",
+            sender_user_id,
+            user_content,
+            "completed",
+        )
+        .await?;
+
+        let stream_hub = self.get_or_create_stream(&thread.id).await;
+        stream_hub
+            .publish(
+                "message_created",
+                &thread.id,
+                &user_msg.id,
+                json!({ "message": user_msg }),
+            )
+            .await;
+
+        let team = repos::get_team(&self.db, workspace_id, team_id).await?;
+        let team_bots = repos::list_team_bots(&self.db, workspace_id, team_id).await?;
+        let workspace_users = repos::list_workspace_users(&self.db, workspace_id).await?;
+
+        let sender_user =
+            sender_user_id.and_then(|uid| workspace_users.iter().find(|u| u.id == uid).cloned());
+        let sender_label = match &sender_user {
+            Some(u) => format!("[User: {} (@{})]", u.display_name, u.handle),
+            None => "[User]".to_string(),
+        };
+
+        let resolved = resolve_team_mentions(
+            user_content,
+            &team_bots,
+            &workspace_users,
+            None,
+            sender_user_id,
+        );
+
+        // Notify any other workspace users explicitly mentioned by this user
+        for target_user in &resolved.users {
+            let sender_name = sender_user
+                .as_ref()
+                .map(|u| format!("{} (@{})", u.display_name, u.handle))
+                .unwrap_or_else(|| "A teammate".to_string());
+            let title = format!("{sender_name} mentioned you in {}", team.name);
+            let body = truncate_notification_preview(user_content, 240);
+            if let Ok(notif) = repos::create_targeted_notification(
+                &self.db,
+                workspace_id,
+                Some(&target_user.id),
+                None,
+                Some(team_id),
+                Some(&thread.id),
+                &title,
+                &body,
+                "info",
+            )
+            .await
+            {
+                self.broadcast_notification(notif);
+            }
+        }
+
+        let trigger_prompt = format!("{sender_label}: {user_content}");
+        let mut assistant_msgs = Vec::with_capacity(resolved.bots.len());
+        for bot in resolved.bots {
+            let msg = self
+                .spawn_team_bot_turn(
+                    workspace_id,
+                    thread,
+                    &bot,
+                    &user_msg.id,
+                    &trigger_prompt,
+                    timeout,
+                )
+                .await?;
+            assistant_msgs.push(msg);
+        }
+
+        Ok((user_msg, assistant_msgs))
+    }
+
+    async fn spawn_team_bot_turn(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        thread: &ThreadRow,
+        bot: &BotRow,
+        trigger_msg_id: &str,
+        trigger_prompt: &str,
+        timeout: Duration,
+    ) -> Result<MessageRow> {
+        let cancel = CancellationToken::new();
+        let assistant_msg = repos::insert_message(
+            &self.db,
+            workspace_id,
+            &thread.id,
+            Some(&bot.id),
+            "assistant",
+            None,
+            "",
+            "streaming",
+        )
+        .await?;
+
+        {
+            let mut active = self.active_threads.lock().await;
+            active
+                .entry(thread.id.clone())
+                .or_default()
+                .push(ActiveThreadTurn {
+                    message_id: assistant_msg.id.clone(),
+                    bot_id: bot.id.clone(),
+                    cancel: cancel.clone(),
+                });
+        }
+
+        let stream_hub = self.get_or_create_stream(&thread.id).await;
+        stream_hub
+            .publish(
+                "message_created",
+                &thread.id,
+                &assistant_msg.id,
+                json!({
+                    "message": assistant_msg,
+                    "bot_name": bot.name,
+                    "bot_handle": bot.slug,
+                }),
+            )
+            .await;
+
+        let coord = self.clone();
+        let ws_id = workspace_id.to_string();
+        let thread_clone = thread.clone();
+        let bot_clone = bot.clone();
+        let trig_id = trigger_msg_id.to_string();
+        let asst_id = assistant_msg.id.clone();
+        let prompt = trigger_prompt.to_string();
+
+        tracing::info!(
+            target: "kbots_server::chat",
+            workspace_id,
+            team_id = ?thread.team_id,
+            bot_id = %bot.id,
+            bot_handle = %bot.slug,
+            thread_id = %thread.id,
+            message_id = %assistant_msg.id,
+            "team bot turn queued"
+        );
+
+        let turn_span = tracing::info_span!(
+            target: "kbots_server::chat",
+            "team_bot_turn",
+            workspace_id = %ws_id,
+            team_id = ?thread_clone.team_id,
+            bot_id = %bot_clone.id,
+            thread_id = %thread_clone.id,
+            message_id = %asst_id,
+        );
+
+        let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
+            async move {
+                let _ = coord
+                    .execute_turn_task(
+                        ws_id,
+                        thread_clone,
+                        bot_clone,
+                        trig_id,
+                        asst_id,
+                        prompt,
+                        timeout,
+                        stream_hub,
+                        cancel,
+                    )
+                    .await;
+            }
+            .instrument(turn_span),
+        );
+        tokio::spawn(fut);
+
+        Ok(assistant_msg)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_turn_task(
-        &self,
+        self: &Arc<Self>,
         workspace_id: String,
         thread: ThreadRow,
         bot: BotRow,
@@ -549,7 +810,7 @@ impl TurnCoordinator {
                     &assistant_msg_id,
                     json!({ "status": "cancelled" }),
                 ).await;
-                self.active_threads.lock().await.remove(&thread.id);
+                self.remove_active_turn(&thread.id, &assistant_msg_id).await;
                 return repos::get_message(&self.db, &workspace_id, &assistant_msg_id).await;
             }
             guard = bot_lock.lock_owned() => guard,
@@ -590,9 +851,126 @@ impl TurnCoordinator {
                 }
             }
         }
-        self.active_threads.lock().await.remove(&thread.id);
+        self.remove_active_turn(&thread.id, &assistant_msg_id).await;
+
+        // Release bot queue lock before dispatching follow-up mentions in a team thread
+        drop(_bot_guard);
+
+        if let Ok(ref completed_msg) = turn_res
+            && completed_msg.status == "completed"
+            && !cancel.is_cancelled()
+            && let Some(ref team_id) = thread.team_id
+        {
+            self.handle_team_bot_reply_mentions(
+                &workspace_id,
+                &thread,
+                team_id,
+                &bot,
+                completed_msg,
+                timeout,
+            )
+            .await;
+        }
 
         turn_res
+    }
+
+    fn handle_team_bot_reply_mentions<'a>(
+        self: &'a Arc<Self>,
+        workspace_id: &'a str,
+        thread: &'a ThreadRow,
+        team_id: &'a str,
+        sender_bot: &'a BotRow,
+        completed_msg: &'a MessageRow,
+        timeout: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if completed_msg.content.trim().is_empty() {
+                return;
+            }
+            let Ok(team) = repos::get_team(&self.db, workspace_id, team_id).await else {
+                return;
+            };
+            let Ok(team_bots) = repos::list_team_bots(&self.db, workspace_id, team_id).await else {
+                return;
+            };
+            let Ok(workspace_users) = repos::list_workspace_users(&self.db, workspace_id).await
+            else {
+                return;
+            };
+
+            let resolved = resolve_team_mentions(
+                &completed_msg.content,
+                &team_bots,
+                &workspace_users,
+                Some(&sender_bot.id),
+                None,
+            );
+
+            // 1. Notify every mentioned user with a targeted notification + deep link metadata
+            for user in &resolved.users {
+                let title = format!(
+                    "{} (@{}) mentioned you in {}",
+                    sender_bot.name, sender_bot.slug, team.name
+                );
+                let body = truncate_notification_preview(&completed_msg.content, 240);
+                match repos::create_targeted_notification(
+                    &self.db,
+                    workspace_id,
+                    Some(&user.id),
+                    Some(&sender_bot.id),
+                    Some(team_id),
+                    Some(&thread.id),
+                    &title,
+                    &body,
+                    "info",
+                )
+                .await
+                {
+                    Ok(notif) => self.broadcast_notification(notif),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "kbots_server::chat",
+                            workspace_id,
+                            team_id,
+                            user_id = %user.id,
+                            error = %e,
+                            "failed to persist user mention notification"
+                        );
+                    }
+                }
+            }
+
+            // 2. Spawn parallel turns for every mentioned fellow bot (excluding sender_bot)
+            if !resolved.bots.is_empty() {
+                let trigger_prompt = format!(
+                    "[Bot: {} (@{})]: {}",
+                    sender_bot.name, sender_bot.slug, completed_msg.content
+                );
+                for target_bot in resolved.bots {
+                    if let Err(e) = self
+                        .spawn_team_bot_turn(
+                            workspace_id,
+                            thread,
+                            &target_bot,
+                            &completed_msg.id,
+                            &trigger_prompt,
+                            timeout,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "kbots_server::chat",
+                            workspace_id,
+                            team_id,
+                            target_bot_id = %target_bot.id,
+                            error = %e,
+                            "failed to spawn mentioned bot turn"
+                        );
+                    }
+                }
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -612,7 +990,13 @@ impl TurnCoordinator {
         // Prepare optional sandbox lease + MCP servers via TurnContextHook
         let turn_ctx = match &self.turn_hook {
             Some(hook) => match hook
-                .prepare_turn(workspace_id, bot, &thread.id, assistant_msg_id)
+                .prepare_turn(
+                    workspace_id,
+                    bot,
+                    &thread.id,
+                    thread.team_id.as_deref(),
+                    assistant_msg_id,
+                )
                 .await
             {
                 Ok(ctx) => ctx,
@@ -697,21 +1081,44 @@ impl TurnCoordinator {
             }
         };
 
-        let existing_session = match (&thread.harness_session_driver, &thread.harness_session_id) {
-            (Some(drv), Some(sid)) => Some(HarnessSessionRef {
-                driver: drv.clone(),
-                session_id: sid.clone(),
-            }),
-            _ => None,
+        let is_team_thread = thread.team_id.is_some();
+        let existing_session = if is_team_thread {
+            None
+        } else {
+            match (&thread.harness_session_driver, &thread.harness_session_id) {
+                (Some(drv), Some(sid)) => Some(HarnessSessionRef {
+                    driver: drv.clone(),
+                    session_id: sid.clone(),
+                }),
+                _ => None,
+            }
         };
 
         // Load bounded multi-turn conversation history for Rig (and emulator fallback),
-        // excluding both the in-progress assistant row and the current turn's user message.
+        // excluding both the in-progress assistant row and the current turn's triggering message.
         const MAX_HISTORY_MESSAGES: usize = 50;
         const MAX_HISTORY_CHARS: usize = 80_000;
         let all_msgs = repos::list_thread_messages(&self.db, workspace_id, &thread.id)
             .await
             .unwrap_or_default();
+        type AuthorLookup = HashMap<String, (String, String)>;
+        let (bots_by_id, users_by_id): (AuthorLookup, AuthorLookup) = if is_team_thread {
+            let b_map = repos::list_bots(&self.db, workspace_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| (b.id, (b.name, b.slug)))
+                .collect();
+            let u_map = repos::list_workspace_users(&self.db, workspace_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|u| (u.id, (u.display_name, u.handle)))
+                .collect();
+            (b_map, u_map)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         let mut selected_history = Vec::new();
         let mut total_chars = 0usize;
         for m in all_msgs.into_iter().rev() {
@@ -721,15 +1128,40 @@ impl TurnCoordinator {
             if selected_history.len() >= MAX_HISTORY_MESSAGES {
                 break;
             }
-            let msg_len = m.content.len();
+            let (role, content) = if is_team_thread {
+                match m.sender_type.as_str() {
+                    "assistant" if m.bot_id.as_deref() == Some(bot.id.as_str()) => {
+                        ("assistant".to_string(), m.content)
+                    }
+                    "assistant" => {
+                        let label = m
+                            .bot_id
+                            .as_deref()
+                            .and_then(|bid| bots_by_id.get(bid))
+                            .map(|(name, slug)| format!("[Bot: {name} (@{slug})]"))
+                            .unwrap_or_else(|| "[Bot]".to_string());
+                        ("user".to_string(), format!("{label}: {}", m.content))
+                    }
+                    "user" => {
+                        let label = m
+                            .sender_user_id
+                            .as_deref()
+                            .and_then(|uid| users_by_id.get(uid))
+                            .map(|(name, handle)| format!("[User: {name} (@{handle})]"))
+                            .unwrap_or_else(|| "[User]".to_string());
+                        ("user".to_string(), format!("{label}: {}", m.content))
+                    }
+                    other => (other.to_string(), m.content),
+                }
+            } else {
+                (m.sender_type, m.content)
+            };
+            let msg_len = content.len();
             if !selected_history.is_empty() && total_chars + msg_len > MAX_HISTORY_CHARS {
                 break;
             }
             total_chars += msg_len;
-            selected_history.push(ConversationHistoryItem {
-                role: m.sender_type,
-                content: m.content,
-            });
+            selected_history.push(ConversationHistoryItem { role, content });
         }
         selected_history.reverse();
         let recent_history = selected_history;
@@ -893,14 +1325,16 @@ impl TurnCoordinator {
                                 harness_session_id = %harness_session_id,
                                 "harness session established"
                             );
-                            let _ = repos::update_thread_harness_session(
-                                &db_clone,
-                                &ws_owned,
-                                &th_owned,
-                                &driver,
-                                &harness_session_id,
-                            )
-                            .await;
+                            if !is_team_thread {
+                                let _ = repos::update_thread_harness_session(
+                                    &db_clone,
+                                    &ws_owned,
+                                    &th_owned,
+                                    &driver,
+                                    &harness_session_id,
+                                )
+                                .await;
+                            }
                             session_ref = Some((driver, harness_session_id));
                         }
                         AgentStreamEvent::Completed { .. } | AgentStreamEvent::Failed { .. } => {}
@@ -928,7 +1362,7 @@ impl TurnCoordinator {
         let duration_ms = turn_started.elapsed().as_millis() as u64;
         match harness_res {
             Ok(Ok(turn_out)) => {
-                if let Some(sess) = turn_out.session {
+                if !is_team_thread && let Some(sess) = turn_out.session {
                     let _ = repos::update_thread_harness_session(
                         &self.db,
                         workspace_id,
@@ -1091,5 +1525,18 @@ impl TurnCoordinator {
         }
 
         repos::get_message(&self.db, workspace_id, assistant_msg_id).await
+    }
+}
+
+fn truncate_notification_preview(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let prefix: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{prefix}…")
     }
 }

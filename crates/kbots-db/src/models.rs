@@ -21,6 +21,8 @@ pub struct UserRow {
     pub workspace_id: String,
     pub email: String,
     pub display_name: String,
+    #[sqlx(default)]
+    pub handle: String,
     pub password_hash: String,
     pub role: String,
     pub created_at: String,
@@ -33,6 +35,7 @@ pub struct PublicUser {
     pub workspace_id: String,
     pub email: String,
     pub display_name: String,
+    pub handle: String,
     pub role: String,
     pub created_at: String,
 }
@@ -44,6 +47,7 @@ impl From<UserRow> for PublicUser {
             workspace_id: u.workspace_id,
             email: u.email,
             display_name: u.display_name,
+            handle: u.handle,
             role: u.role,
             created_at: u.created_at,
         }
@@ -82,10 +86,24 @@ pub struct BotRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct TeamRow {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub system_prompt: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
 pub struct ThreadRow {
     pub id: String,
     pub workspace_id: String,
-    pub bot_id: String,
+    pub bot_id: Option<String>,
+    #[sqlx(default)]
+    pub team_id: Option<String>,
     pub title: String,
     pub origin: String,
     pub harness_session_driver: Option<String>,
@@ -119,7 +137,11 @@ pub struct MessageRow {
 pub struct NotificationRow {
     pub id: String,
     pub workspace_id: String,
+    #[sqlx(default)]
+    pub user_id: Option<String>,
     pub bot_id: Option<String>,
+    #[sqlx(default)]
+    pub team_id: Option<String>,
     pub thread_id: Option<String>,
     pub title: String,
     pub body: String,

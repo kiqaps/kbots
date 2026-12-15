@@ -126,6 +126,13 @@ export function SystemSettingsPage({ auth, tab }: SystemSettingsPageProps) {
   const [tokenName, setTokenName] = useState("");
   const [createdToken, setCreatedToken] = useState<string | null>(null);
 
+  // Profile & handle state
+  const [profileName, setProfileName] = useState(auth.user?.display_name ?? "");
+  const [profileHandle, setProfileHandle] = useState(auth.user?.handle ?? "");
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [profileErr, setProfileErr] = useState<string | null>(null);
+  const [savingProfile, setSavingProfile] = useState(false);
+
   // Change Password
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -161,6 +168,32 @@ export function SystemSettingsPage({ auth, tab }: SystemSettingsPageProps) {
   async function handleDeleteToken(id: string) {
     await api.DELETE("/api/auth/tokens/{id}", { params: { path: { id } } });
     await qc.invalidateQueries({ queryKey: ["auth", "tokens"] });
+  }
+
+  async function handleSaveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setProfileMsg(null);
+    setProfileErr(null);
+    setSavingProfile(true);
+    try {
+      const { data, error } = await api.PATCH("/api/auth/me", {
+        body: {
+          display_name: profileName.trim() || undefined,
+          handle: profileHandle.trim() || undefined,
+        },
+      });
+      if (error || !data) {
+        setProfileErr(await extractErrorMessage(error, "Failed to update profile"));
+        return;
+      }
+      setProfileName(data.display_name);
+      setProfileHandle(data.handle);
+      setProfileMsg(`Saved profile (@${data.handle}).`);
+      await qc.invalidateQueries({ queryKey: ["auth", "status"] });
+      await qc.invalidateQueries({ queryKey: ["workspace", "members"] });
+    } finally {
+      setSavingProfile(false);
+    }
   }
 
   async function handleChangePassword(e: React.FormEvent) {
@@ -526,7 +559,12 @@ export function SystemSettingsPage({ auth, tab }: SystemSettingsPageProps) {
                     {(usersQuery.data ?? []).map((u) => (
                       <div key={u.id} className="p-3 flex items-center justify-between gap-2 text-sm">
                         <div className="min-w-0">
-                          <p className="font-medium truncate">{u.display_name}</p>
+                          <div className="flex items-center gap-1.5">
+                            <p className="font-medium truncate">{u.display_name}</p>
+                            <Badge variant="outline" className="font-mono text-[10px] px-1.5 py-0">
+                              @{u.handle}
+                            </Badge>
+                          </div>
                           <p className="text-xs text-muted-foreground truncate">{u.email}</p>
                         </div>
                         <Badge variant={u.role === "owner" ? "default" : "secondary"}>
@@ -540,12 +578,61 @@ export function SystemSettingsPage({ auth, tab }: SystemSettingsPageProps) {
             </TabsContent>
           ) : null}
 
-          {/* Change Password */}
+          {/* Profile, Handle & Password */}
           <TabsContent
             value="password"
-            className="mt-0"
+            className="mt-0 space-y-4"
             data-testid="system-settings-panel-password"
           >
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Users className="h-4 w-4" />
+                  Your Profile &amp; @Handle
+                </CardTitle>
+                <CardDescription>
+                  Bots and teammates mention you using <code>@{profileHandle || auth.user?.handle || "user"}</code> in team threads to trigger notifications.
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form
+                  onSubmit={handleSaveProfile}
+                  className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                  data-testid="profile-handle-form"
+                >
+                  <Input
+                    placeholder="Display name"
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    required
+                    data-testid="profile-display-name-input"
+                  />
+                  <div className="relative">
+                    <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-xs text-muted-foreground font-mono">
+                      @
+                    </span>
+                    <Input
+                      placeholder="handle"
+                      className="pl-6 font-mono text-xs"
+                      value={profileHandle}
+                      onChange={(e) => setProfileHandle(e.target.value.replace(/^@+/, ""))}
+                      required
+                      data-testid="profile-handle-input"
+                    />
+                  </div>
+                  <Button type="submit" disabled={savingProfile} data-testid="profile-save-btn">
+                    {savingProfile ? "Saving..." : "Save Profile"}
+                  </Button>
+                </form>
+                {profileMsg ? (
+                  <p className="text-xs text-emerald-500 mt-2" data-testid="profile-save-success">
+                    {profileMsg}
+                  </p>
+                ) : null}
+                {profileErr ? <p className="text-xs text-destructive mt-2">{profileErr}</p> : null}
+              </CardContent>
+            </Card>
+
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
