@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::header::{CACHE_CONTROL, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use futures::stream::Stream;
 use kbots_core::{HarnessAvailability, ProbeHarnessRequest, SandboxKind, SandboxState};
 use kbots_db::repos::{CreateBotParams, UpdateBotParams};
@@ -715,7 +717,7 @@ pub async fn stream_thread(
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<StreamQuery>,
-) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+) -> ApiResult<Response> {
     let _ = repos::get_thread(&state.db, &auth.workspace_id, &id).await?;
 
     let last_event_id = headers
@@ -725,12 +727,26 @@ pub async fn stream_thread(
         .or(q.last_event_id);
 
     let hub = state.turns.get_or_create_stream(&id).await;
-    let (replay, mut rx) = hub.subscribe(last_event_id).await;
+    let sub = hub.subscribe_with_reset_check(last_event_id).await;
+    let mut rx = sub.rx;
+    let replay = sub.replay;
+    let mut last_sent = sub.effective_last_sent;
+    let sequence_reset = sub.sequence_reset;
     let hub_closed = hub.closed_token();
     let shutdown = state.shutdown.clone();
 
     let stream = async_stream::stream! {
-        let mut last_sent = last_event_id.unwrap_or(0);
+        // Flush response headers/body immediately through proxies and EventSource clients.
+        yield Ok::<Event, Infallible>(Event::default().comment("connected"));
+
+        if sequence_reset {
+            yield Ok(
+                Event::default()
+                    .event("stream_reset")
+                    .data(r#"{"reason":"sequence_reset"}"#),
+            );
+        }
+
         for ev in replay {
             if shutdown.is_cancelled() || hub_closed.is_cancelled() {
                 return;
@@ -755,7 +771,19 @@ pub async fn stream_thread(
                                 yield Ok(Event::default().id(ev.seq.to_string()).event(ev.event).data(payload));
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let missed = hub.replay_since(last_sent).await;
+                            for ev in missed {
+                                if shutdown.is_cancelled() || hub_closed.is_cancelled() {
+                                    return;
+                                }
+                                if ev.seq > last_sent {
+                                    last_sent = ev.seq;
+                                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                                    yield Ok(Event::default().id(ev.seq.to_string()).event(ev.event).data(payload));
+                                }
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -763,7 +791,18 @@ pub async fn stream_thread(
         }
     };
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response();
+    resp.headers_mut().insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
 }
 
 #[utoipa::path(

@@ -1174,3 +1174,161 @@ async fn openai_oauth_device_flow_single_flight_refresh_revoke_and_codex_wire() 
         .unwrap();
     assert!(!probe_after.ok);
 }
+
+#[tokio::test]
+async fn rig_harness_emits_text_deltas_incrementally_before_stream_ends() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            let chunks: Vec<Bytes> = vec![
+                Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": "chatcmpl_inc",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "mock-stream",
+                        "choices": [{"index": 0, "delta": {"content": "Hello "}, "finish_reason": null}]
+                    })
+                )),
+                Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": "chatcmpl_inc",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "mock-stream",
+                        "choices": [{"index": 0, "delta": {"content": "world "}, "finish_reason": null}]
+                    })
+                )),
+                Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": "chatcmpl_inc",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "mock-stream",
+                        "choices": [{"index": 0, "delta": {"content": "incrementally!"}, "finish_reason": null}]
+                    })
+                )),
+                Bytes::from(format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "id": "chatcmpl_inc",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "mock-stream",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                    })
+                )),
+            ];
+            let body_stream = futures::stream::unfold(
+                (chunks.into_iter(), false),
+                |(mut iter, delay)| async move {
+                    if delay {
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                    let next = iter.next()?;
+                    Some((Ok::<Bytes, std::io::Error>(next), (iter, true)))
+                },
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(body_stream))
+                .unwrap()
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let db = kbots_db::connect_and_migrate(&DbConfig::in_memory())
+        .await
+        .unwrap();
+    let cipher = Arc::new(SecretCipher::from_bytes([11u8; 32]));
+    let oauth = Arc::new(OAuthManager::new());
+    let ws = repos::create_workspace(&db, "Stream WS", "stream-ws")
+        .await
+        .unwrap();
+
+    let cfg = OpenAiCompatibleConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_mode: OpenAiApiMode::Chat,
+        default_model: Some("mock-stream".to_string()),
+    };
+    let secrets = OpenAiCompatibleSecrets::default();
+    let blob = encrypt_typed_secrets(&cipher, &secrets).unwrap();
+    repos::create_llm_provider(
+        &db,
+        CreateLlmProviderParams {
+            workspace_id: &ws.id,
+            kind: "openai_compatible",
+            name: "Chunked Mock",
+            config_json: &serde_json::to_string(&cfg).unwrap(),
+            encrypted_secrets_blob: Some(&blob),
+            is_default: true,
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let harness = RigAgentHarness::new(
+        db.clone(),
+        Arc::clone(&cipher),
+        Arc::clone(&oauth),
+        &ws.id,
+        RigBotHarnessConfig::default(),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let req = make_turn_request(
+        &ws.id,
+        "bot1",
+        "thr1",
+        "Stream me tokens",
+        json!({}),
+        vec![],
+        Duration::from_secs(10),
+    );
+
+    let turn_handle = tokio::spawn(async move {
+        harness
+            .run_turn(req, tx, CancellationToken::new())
+            .await
+            .unwrap()
+    });
+
+    let mut deltas: Vec<(String, tokio::time::Instant)> = Vec::new();
+    let mut completed_at: Option<tokio::time::Instant> = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentStreamEvent::TextDelta { text } => {
+                deltas.push((text, tokio::time::Instant::now()));
+            }
+            AgentStreamEvent::Completed { .. } => {
+                completed_at = Some(tokio::time::Instant::now());
+            }
+            _ => {}
+        }
+    }
+
+    let res = turn_handle.await.unwrap();
+    assert_eq!(res.full_text, "Hello world incrementally!");
+    assert_eq!(
+        deltas.len(),
+        3,
+        "expected 3 separate TextDelta events, got: {deltas:?}"
+    );
+    let spread = completed_at
+        .expect("expected Completed event")
+        .saturating_duration_since(deltas[0].1);
+    assert!(
+        spread >= Duration::from_millis(120),
+        "expected first TextDelta well before turn completion, spread was {spread:?}"
+    );
+}

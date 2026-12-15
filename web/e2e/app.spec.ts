@@ -55,10 +55,20 @@ test("chat: streaming markdown, MCP tool calls, cancel turn, memory & notificati
   const chatShot = await captureVerificationScreenshot(page, testInfo, "chat-streaming");
   expect(fs.statSync(chatShot).size).toBeGreaterThan(1000);
 
-  // Test Stop / Cancel on slow turn
+  // Test incremental token streaming (no static "Streaming..." placeholder) & Stop / Cancel on slow turn
   await page.getByTestId("chat-input").fill("Run slow task [simulate:slow ms=10000]");
   await page.getByTestId("chat-send-btn").click();
   await expect(page.getByTestId("chat-stop-btn")).toBeVisible({ timeout: 10_000 });
+  const streamingMsg = page.getByTestId("chat-msg-assistant").last();
+  await expect(page.getByText("Streaming...")).toHaveCount(0);
+  // First token arrives live while the turn is still streaming
+  await expect(streamingMsg).toContainText("tick-0", { timeout: 10_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toBeVisible();
+  await expect(streamingMsg.locator('[data-streaming="true"]')).toBeVisible();
+  await expect(page.getByText("Streaming...")).toHaveCount(0);
+  // Subsequent tokens appear progressively before turn completion/cancel
+  await expect(streamingMsg).toContainText("tick-2", { timeout: 10_000 });
+  await expect(page.getByTestId("chat-stop-btn")).toBeVisible();
   await page.getByTestId("chat-stop-btn").click();
   await expect(page.getByTestId("msg-cancelled-badge")).toBeVisible({ timeout: 15_000 });
 
