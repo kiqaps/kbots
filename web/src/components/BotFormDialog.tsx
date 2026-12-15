@@ -77,7 +77,6 @@ export function BotFormDialog({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
-  const [harnessType, setHarnessType] = useState(emulatorMode ? "emulator" : "rig");
   const [harnessModel, setHarnessModel] = useState("");
   const [sandboxProvider, setSandboxProvider] = useState(
     emulatorMode ? "emulator_cua" : "none",
@@ -108,15 +107,6 @@ export function BotFormDialog({
 
   const initializedKeyRef = useRef<string | null>(null);
   const userTouchedDefaultsRef = useRef(false);
-
-  const harnessesQuery = useQuery({
-    queryKey: ["system", "harnesses"],
-    enabled: open,
-    queryFn: async () => {
-      const { data } = await api.GET("/api/system/harnesses");
-      return data ?? [];
-    },
-  });
 
   const providersQuery = useQuery({
     queryKey: ["providers"],
@@ -166,9 +156,8 @@ export function BotFormDialog({
     const initKey = editingBot ? `edit:${editingBot.id}` : "new";
     if (initializedKeyRef.current === initKey) {
       // If health query resolves after the dialog opens and the user hasn't picked a
-      // harness/sandbox yet, apply emulator defaults without wiping any typed fields.
+      // sandbox yet, apply emulator defaults without wiping any typed fields.
       if (!editingBot && emulatorMode && !userTouchedDefaultsRef.current) {
-        setHarnessType("emulator");
         setSandboxProvider("emulator_cua");
         setSystemPrompt((prev) =>
           prev === DEFAULT_PROMPT_WITHOUT_COMPUTER || prev === ""
@@ -182,12 +171,9 @@ export function BotFormDialog({
     userTouchedDefaultsRef.current = false;
 
     if (editingBot) {
-      const normalizedHarness =
-        editingBot.harness_type === "acp" ? "rig" : editingBot.harness_type;
       setName(editingBot.name);
       setDescription(editingBot.description);
       setSystemPrompt(editingBot.system_prompt);
-      setHarnessType(normalizedHarness);
       setHarnessModel(editingBot.harness_model ?? "");
       setSandboxProvider(editingBot.sandbox_provider);
       const rawIdle =
@@ -197,31 +183,20 @@ export function BotFormDialog({
           ? (editingBot.sandbox_config as Record<string, unknown>).idle_timeout_secs
           : undefined;
       setSandboxIdleTimeout(typeof rawIdle === "number" ? String(rawIdle) : "");
-      if (normalizedHarness === "rig") {
-        const hydrated = hydrateRigFormState(editingBot.harness_config);
-        setProviderId(hydrated.providerId);
-        setApiMode(hydrated.apiMode);
-        setTemperature(hydrated.temperature);
-        setMaxTokens(hydrated.maxTokens);
-        setReasoningEffort(hydrated.reasoningEffort);
-        setMaxTurns(hydrated.maxTurns);
-        setRigConfigExpanded(hydrated.advancedExpanded);
-      } else {
-        setProviderId("");
-        setApiMode("");
-        setTemperature("");
-        setMaxTokens("");
-        setReasoningEffort("");
-        setMaxTurns("");
-        setRigConfigExpanded(false);
-      }
+      const hydrated = hydrateRigFormState(editingBot.harness_config);
+      setProviderId(hydrated.providerId);
+      setApiMode(hydrated.apiMode);
+      setTemperature(hydrated.temperature);
+      setMaxTokens(hydrated.maxTokens);
+      setReasoningEffort(hydrated.reasoningEffort);
+      setMaxTurns(hydrated.maxTurns);
+      setRigConfigExpanded(hydrated.advancedExpanded);
     } else {
       setName("");
       setDescription("");
       setSystemPrompt(
         emulatorMode ? DEFAULT_PROMPT_WITH_COMPUTER : DEFAULT_PROMPT_WITHOUT_COMPUTER,
       );
-      setHarnessType(emulatorMode ? "emulator" : "rig");
       setHarnessModel("");
       setSandboxProvider(emulatorMode ? "emulator_cua" : "none");
       setSandboxIdleTimeout("");
@@ -313,21 +288,18 @@ export function BotFormDialog({
     e.preventDefault();
     setError(null);
 
-    const harnessConfig =
-      harnessType === "rig"
-        ? buildRigHarnessConfig(
-            {
-              providerId,
-              apiMode,
-              temperature,
-              maxTokens,
-              reasoningEffort,
-              maxTurns,
-              advancedExpanded: rigConfigExpanded,
-            },
-            !isOAuthProvider,
-          )
-        : {};
+    const harnessConfig = buildRigHarnessConfig(
+      {
+        providerId,
+        apiMode,
+        temperature,
+        maxTokens,
+        reasoningEffort,
+        maxTurns,
+        advancedExpanded: rigConfigExpanded,
+      },
+      !isOAuthProvider,
+    );
 
     const baseSandboxConfig: Record<string, unknown> =
       editingBot?.sandbox_config &&
@@ -348,13 +320,15 @@ export function BotFormDialog({
     try {
       let saved: BotResponse | undefined;
       if (editingBot) {
+        const submitHarnessType =
+          editingBot.harness_type === "emulator" ? undefined : "rig";
         const { data, error: apiErr } = await api.PATCH("/api/bots/{id}", {
           params: { path: { id: editingBot.id } },
           body: {
             name,
             description,
             system_prompt: systemPrompt,
-            harness_type: harnessType,
+            harness_type: submitHarnessType,
             harness_model: harnessModel.trim() || null,
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
@@ -372,7 +346,6 @@ export function BotFormDialog({
             name,
             description,
             system_prompt: systemPrompt,
-            harness_type: harnessType,
             harness_model: harnessModel.trim() || undefined,
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
@@ -403,14 +376,6 @@ export function BotFormDialog({
     }
   }
 
-  const harnesses = harnessesQuery.data ?? [];
-  const emulatorProbe = harnesses.find((h) => h.kind === "emulator");
-  const showEmulatorOption =
-    harnessesQuery.isLoading ||
-    Boolean(emulatorProbe) ||
-    Boolean(emulatorMode) ||
-    editingBot?.harness_type === "emulator" ||
-    harnessType === "emulator";
   const providers = providersQuery.data ?? [];
   const defaultProvider =
     providers.find((p) => p.is_default && p.enabled) ??
@@ -421,7 +386,11 @@ export function BotFormDialog({
     ? providers.find((p) => p.id === providerId)
     : defaultProvider;
   const isOAuthProvider = effectiveProvider?.kind === "openai_oauth";
-  const rigProbe = harnesses.find((h) => h.kind === "rig");
+  const showEmulatorSandbox =
+    Boolean(emulatorMode) ||
+    Boolean(sandboxesQuery.data?.emulator_available) ||
+    editingBot?.sandbox_provider === "emulator_cua" ||
+    sandboxProvider === "emulator_cua";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -467,115 +436,92 @@ export function BotFormDialog({
               onChange={(e) => setSystemPrompt(e.target.value)}
             />
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-harness">
-                Agent Harness
-              </label>
-              <Select
-                id="bot-harness"
-                value={harnessType}
-                onChange={(e) => {
-                  userTouchedDefaultsRef.current = true;
-                  setHarnessType(e.target.value);
-                  clearProbe();
-                }}
+          <div
+            className="rounded-lg border bg-muted/20 p-3 space-y-3"
+            data-testid="rig-config-section"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Cpu className="h-3.5 w-3.5 text-muted-foreground" />
+                <span className="text-xs font-medium">LLM Provider &amp; Runtime</span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                disabled={probing}
+                onClick={() => void handleTestConnection()}
+                data-testid="rig-test-connection-btn"
               >
-                {showEmulatorOption ? (
-                  <option value="emulator">
-                    Emulator (emulator) {emulatorProbe?.available !== false ? "✓" : ""}
-                  </option>
-                ) : null}
-                <option value="rig">
-                  Embedded Rig Runtime (rig) {rigProbe?.available ? "✓" : ""}
-                </option>
-              </Select>
+                {probing ? (
+                  <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5 mr-1" />
+                )}
+                {probing ? "Testing..." : "Test Connection"}
+              </Button>
             </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-model">
-                Model (optional)
-              </label>
-              <Input
-                id="bot-model"
-                placeholder={effectiveProvider?.default_model ?? "Provider default"}
-                value={harnessModel}
-                onChange={(e) => setHarnessModel(e.target.value)}
-              />
-            </div>
-          </div>
 
-          {harnessType === "rig" ? (
-            <div
-              className="rounded-lg border bg-muted/20 p-3 space-y-3"
-              data-testid="rig-config-section"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-muted-foreground" />
-                  <span className="text-xs font-medium">LLM Provider &amp; Runtime</span>
+            <div className="space-y-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-muted-foreground" htmlFor="bot-provider">
+                    Provider
+                  </label>
+                  <Select
+                    id="bot-provider"
+                    data-testid="bot-provider-select"
+                    value={providerId}
+                    onChange={(e) => {
+                      setProviderId(e.target.value);
+                      clearProbe();
+                    }}
+                  >
+                    <option value="">
+                      Workspace Default
+                      {defaultProvider ? ` (${defaultProvider.name})` : ""}
+                    </option>
+                    {providers
+                      .filter((p) => p.enabled)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.kind === "openai_oauth" ? "OpenAI OAuth" : `OpenAI-Compatible · ${p.api_mode ?? "chat"}`})
+                          {p.is_default ? " ★" : ""}
+                        </option>
+                      ))}
+                  </Select>
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-7 text-xs"
-                  disabled={probing}
-                  onClick={() => void handleTestConnection()}
-                  data-testid="rig-test-connection-btn"
-                >
-                  {probing ? (
-                    <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-                  ) : (
-                    <PlugZap className="h-3.5 w-3.5 mr-1" />
-                  )}
-                  {probing ? "Testing..." : "Test Connection"}
-                </Button>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-muted-foreground" htmlFor="bot-model">
+                    Model (optional)
+                  </label>
+                  <Input
+                    id="bot-model"
+                    placeholder={effectiveProvider?.default_model ?? "Provider default"}
+                    value={harnessModel}
+                    onChange={(e) => setHarnessModel(e.target.value)}
+                  />
+                </div>
               </div>
-
-              <div className="space-y-1">
-                <label className="text-[11px] font-medium text-muted-foreground" htmlFor="bot-provider">
-                  Provider
-                </label>
-                <Select
-                  id="bot-provider"
-                  data-testid="bot-provider-select"
-                  value={providerId}
-                  onChange={(e) => {
-                    setProviderId(e.target.value);
-                    clearProbe();
-                  }}
-                >
-                  <option value="">
-                    Workspace Default
-                    {defaultProvider ? ` (${defaultProvider.name})` : ""}
-                  </option>
-                  {providers
-                    .filter((p) => p.enabled)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.kind === "openai_oauth" ? "OpenAI OAuth" : `OpenAI-Compatible · ${p.api_mode ?? "chat"}`})
-                        {p.is_default ? " ★" : ""}
-                      </option>
-                    ))}
-                </Select>
-                {providers.length === 0 ? (
-                  <p className="text-[11px] text-muted-foreground flex flex-wrap items-center gap-1.5">
-                    <span>No workspace providers saved yet (falls back to KBOTS_LLM_* env if set).</span>
-                    {onOpenSystemSettings ? (
-                      <button
-                        type="button"
-                        className="text-primary underline font-medium"
-                        onClick={() => {
-                          onOpenChange(false);
-                          onOpenSystemSettings();
-                        }}
-                      >
-                        Configure in System Settings
-                      </button>
-                    ) : null}
-                  </p>
-                ) : null}
-              </div>
+              {providers.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground flex flex-wrap items-center gap-1.5">
+                  <span>No workspace providers saved yet (falls back to KBOTS_LLM_* env if set).</span>
+                  {onOpenSystemSettings ? (
+                    <button
+                      type="button"
+                      className="text-primary underline font-medium"
+                      onClick={() => {
+                        onOpenChange(false);
+                        onOpenSystemSettings();
+                      }}
+                    >
+                      Configure in System Settings
+                    </button>
+                  ) : null}
+                </p>
+              ) : null}
+            </div>
 
               {probeResult ? (
                 <div
@@ -716,7 +662,6 @@ export function BotFormDialog({
                 ) : null}
               </div>
             </div>
-          ) : null}
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-muted-foreground" htmlFor="bot-sandbox">
               Bot Computer (Optional)
@@ -727,17 +672,19 @@ export function BotFormDialog({
               onChange={(e) => handleSandboxProviderChange(e.target.value)}
             >
               <option value="none">None (No Computer — chat, memory, routines &amp; integrations)</option>
-              <option value="emulator_cua">Emulator Cua (local, no Docker)</option>
+              {showEmulatorSandbox ? (
+                <option value="emulator_cua">Emulator Cua (local, no Docker)</option>
+              ) : null}
               <option value="docker_cua">
                 {sandboxesQuery.data
                   ? !sandboxesQuery.data.docker_available
-                    ? "Docker Cua (Docker unavailable)"
+                    ? "Docker (unavailable)"
                     : sandboxesQuery.data.pull_in_progress
-                      ? "Docker Cua (pulling image...)"
+                      ? "Docker (pulling image...)"
                       : !sandboxesQuery.data.cua_image_present
-                        ? "Docker Cua (ghcr.io/trycua/linux:24.04 — auto-pulls on first start)"
-                        : "Docker Cua (ghcr.io/trycua/linux:24.04) ✓"
-                  : "Docker Cua (ghcr.io/trycua/linux:24.04)"}
+                        ? "Docker (ghcr.io/trycua/linux:24.04 — auto-pulls on first start)"
+                        : "Docker (ghcr.io/trycua/linux:24.04) ✓"
+                  : "Docker (ghcr.io/trycua/linux:24.04)"}
               </option>
             </Select>
             {sandboxProvider === "none" ? (
@@ -798,7 +745,9 @@ export function BotFormDialog({
                       </p>
                       <p className="text-muted-foreground break-words">
                         {sandboxesQuery.data.message ??
-                          "Start Docker, check socket permissions or DOCKER_HOST, disable Bot Computer, or switch to Emulator Cua."}
+                          (showEmulatorSandbox
+                            ? "Start Docker, check socket permissions or DOCKER_HOST, disable Bot Computer, or switch to Emulator Cua."
+                            : "Start Docker, check socket permissions or DOCKER_HOST, or disable Bot Computer.")}
                       </p>
                       <p className="text-muted-foreground">
                         Chat, memory, routines, and integrations will still work even while the
@@ -817,16 +766,18 @@ export function BotFormDialog({
                     >
                       Disable Computer
                     </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      className="h-7 text-xs"
-                      data-testid="switch-emulator-sandbox-btn"
-                      onClick={() => handleSandboxProviderChange("emulator_cua")}
-                    >
-                      Use Emulator Cua
-                    </Button>
+                    {showEmulatorSandbox ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 text-xs"
+                        data-testid="switch-emulator-sandbox-btn"
+                        onClick={() => handleSandboxProviderChange("emulator_cua")}
+                      >
+                        Use Emulator Cua
+                      </Button>
+                    ) : null}
                     {onOpenSystemSettings ? (
                       <Button
                         type="button"
@@ -930,16 +881,18 @@ export function BotFormDialog({
                     >
                       Disable Computer
                     </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 text-xs"
-                      data-testid="switch-emulator-sandbox-btn"
-                      onClick={() => handleSandboxProviderChange("emulator_cua")}
-                    >
-                      Use Emulator Cua
-                    </Button>
+                    {showEmulatorSandbox ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        data-testid="switch-emulator-sandbox-btn"
+                        onClick={() => handleSandboxProviderChange("emulator_cua")}
+                      >
+                        Use Emulator Cua
+                      </Button>
+                    ) : null}
                     {onOpenSystemSettings ? (
                       <Button
                         type="button"

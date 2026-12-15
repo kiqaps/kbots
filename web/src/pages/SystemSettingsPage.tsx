@@ -153,7 +153,7 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
               <Cpu className="h-4 w-4" />
               Host Runtime &amp; System Probes
             </CardTitle>
-            <CardDescription>Embedded Rig agent runtime status and Docker Cua sandbox status</CardDescription>
+            <CardDescription>Embedded Rig agent runtime status and Docker sandbox status</CardDescription>
           </div>
           <Button
             type="button"
@@ -240,7 +240,7 @@ export function SystemSettingsPage({ auth }: { auth: AuthStatusResponse }) {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <p className="text-sm font-medium">
-                    Docker Cua{" "}
+                    Docker{" "}
                     {sandboxesQuery.data?.docker_version
                       ? `(v${sandboxesQuery.data.docker_version})`
                       : ""}
