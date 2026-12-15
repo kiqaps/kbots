@@ -203,21 +203,42 @@ pub struct AuthStatusResponse {
     pub dev_no_auth: bool,
 }
 
-async fn workspace_has_usable_llm_provider(
+pub(crate) fn is_usable_llm_provider(row: &kbots_db::models::LlmProviderRow) -> bool {
+    if row.enabled == 0 {
+        return false;
+    }
+    match kbots_core::LlmProviderKind::parse(&row.kind) {
+        Some(kbots_core::LlmProviderKind::OpenAiOAuth) => row.encrypted_secrets_blob.is_some(),
+        Some(kbots_core::LlmProviderKind::OpenAiCompatible) => true,
+        None => false,
+    }
+}
+
+async fn workspace_has_complete_llm_onboarding(
     state: &AppState,
-    workspace_id: &str,
+    workspace: &WorkspaceRow,
 ) -> ApiResult<bool> {
-    let providers = repos::list_llm_providers(&state.db, workspace_id).await?;
-    Ok(providers.iter().any(|row| {
-        if row.enabled == 0 {
-            return false;
-        }
-        match kbots_core::LlmProviderKind::parse(&row.kind) {
-            Some(kbots_core::LlmProviderKind::OpenAiOAuth) => row.encrypted_secrets_blob.is_some(),
-            Some(kbots_core::LlmProviderKind::OpenAiCompatible) => true,
-            None => false,
-        }
-    }))
+    let Some(title_provider_id) = workspace
+        .thread_title_provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let Some(_title_model) = workspace
+        .thread_title_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+
+    let providers = repos::list_llm_providers(&state.db, &workspace.id).await?;
+    Ok(providers
+        .iter()
+        .any(|row| row.id == title_provider_id && is_usable_llm_provider(row)))
 }
 
 #[utoipa::path(
@@ -242,7 +263,7 @@ pub async fn auth_status(
         let needs_llm_setup = if state.dev_no_auth || !ctx.is_owner() {
             false
         } else {
-            !workspace_has_usable_llm_provider(&state, &ctx.workspace_id).await?
+            !workspace_has_complete_llm_onboarding(&state, &ws).await?
         };
         return Ok(Json(AuthStatusResponse {
             needs_setup: false,
@@ -632,4 +653,100 @@ pub async fn create_workspace_user(
             initial_password,
         }),
     ))
+}
+
+// ---------- Workspace Settings (Thread Title Model) ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSettingsResponse {
+    pub thread_title_provider_id: Option<String>,
+    pub thread_title_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateWorkspaceSettingsRequest {
+    pub thread_title_provider_id: String,
+    pub thread_title_model: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/workspace/settings",
+    tag = "workspace",
+    responses((status = 200, body = WorkspaceSettingsResponse))
+)]
+pub async fn get_workspace_settings(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+) -> ApiResult<Json<WorkspaceSettingsResponse>> {
+    let ws = repos::get_workspace(&state.db, &auth.workspace_id).await?;
+    Ok(Json(WorkspaceSettingsResponse {
+        thread_title_provider_id: ws.thread_title_provider_id,
+        thread_title_model: ws.thread_title_model,
+    }))
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/workspace/settings",
+    tag = "workspace",
+    request_body = UpdateWorkspaceSettingsRequest,
+    responses(
+        (status = 200, body = WorkspaceSettingsResponse),
+        (status = 400),
+        (status = 403)
+    )
+)]
+pub async fn update_workspace_settings(
+    State(state): State<Arc<AppState>>,
+    OwnerAuthContext(auth): OwnerAuthContext,
+    Json(req): Json<UpdateWorkspaceSettingsRequest>,
+) -> ApiResult<Json<WorkspaceSettingsResponse>> {
+    let provider_id = req.thread_title_provider_id.trim();
+    if provider_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "thread_title_provider_id is required",
+        ));
+    }
+    let model = req.thread_title_model.trim();
+    if model.is_empty() {
+        return Err(ApiError::bad_request("thread_title_model is required"));
+    }
+
+    let provider = match repos::get_llm_provider(&state.db, &auth.workspace_id, provider_id).await {
+        Ok(p) => p,
+        Err(kbots_core::CoreError::NotFound(_)) => {
+            return Err(ApiError::bad_request(
+                "selected thread title provider was not found in this workspace",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !is_usable_llm_provider(&provider) {
+        return Err(ApiError::bad_request(
+            "selected thread title provider must be enabled and connected",
+        ));
+    }
+
+    let ws = repos::update_workspace_thread_title_model(
+        &state.db,
+        &auth.workspace_id,
+        Some(provider_id),
+        Some(model),
+    )
+    .await?;
+
+    tracing::info!(
+        target: "kbots_server::auth",
+        workspace_id = %auth.workspace_id,
+        actor_user_id = %auth.user_id,
+        thread_title_provider_id = %provider_id,
+        thread_title_model = %model,
+        "workspace thread title generation model updated"
+    );
+
+    Ok(Json(WorkspaceSettingsResponse {
+        thread_title_provider_id: ws.thread_title_provider_id,
+        thread_title_model: ws.thread_title_model,
+    }))
 }

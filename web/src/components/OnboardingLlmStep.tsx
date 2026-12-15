@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowRight,
@@ -14,6 +14,7 @@ import {
   LogOut,
   Plus,
   ShieldCheck,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
@@ -75,7 +76,28 @@ export function OnboardingLlmStep({
   onComplete,
 }: OnboardingLlmStepProps) {
   const qc = useQueryClient();
-  const [providerTab, setProviderTab] = useState<"compatible" | "oauth">("compatible");
+
+  const providersQuery = useQuery({
+    queryKey: ["providers"],
+    queryFn: async () => (await api.GET("/api/providers")).data ?? [],
+  });
+
+  const usableProviders = useMemo(
+    () =>
+      (providersQuery.data ?? []).filter(
+        (p) => p.enabled && (p.kind === "openai_compatible" || p.oauth_connected),
+      ),
+    [providersQuery.data],
+  );
+
+  const [providerTab, setProviderTab] = useState<"existing" | "compatible" | "oauth">("compatible");
+  const [userPickedTab, setUserPickedTab] = useState(false);
+
+  // Existing-provider recovery state (when owner already added/connected a provider before selecting a thread title model)
+  const [existingProviderId, setExistingProviderId] = useState("");
+  const [existingTitleModel, setExistingTitleModel] = useState("");
+  const [existingError, setExistingError] = useState<string | null>(null);
+  const [existingSaving, setExistingSaving] = useState(false);
 
   // OpenAI-Compatible state
   const [compatName, setCompatName] = useState("OpenAI");
@@ -83,6 +105,9 @@ export function OnboardingLlmStep({
   const [compatApiMode, setCompatApiMode] = useState<OpenAiApiMode>("chat");
   const [compatApiKey, setCompatApiKey] = useState("");
   const [compatModel, setCompatModel] = useState("");
+  const [compatTitleModel, setCompatTitleModel] = useState("");
+  const [compatProbeResult, setCompatProbeResult] = useState<ProviderProbeResult | null>(null);
+  const [createdCompatProviderId, setCreatedCompatProviderId] = useState<string | null>(null);
   const [headersExpanded, setHeadersExpanded] = useState(false);
   const [headerRows, setHeaderRows] = useState<HeaderRow[]>([]);
   const [compatError, setCompatError] = useState<string | null>(null);
@@ -91,6 +116,8 @@ export function OnboardingLlmStep({
   // OpenAI OAuth Device-Code state
   const [oauthName, setOauthName] = useState("OpenAI ChatGPT");
   const [oauthModel, setOauthModel] = useState("");
+  const [oauthTitleModel, setOauthTitleModel] = useState("");
+  const [oauthProbeResult, setOauthProbeResult] = useState<ProviderProbeResult | null>(null);
   const [oauthStarting, setOauthStarting] = useState(false);
   const [oauthSession, setOauthSession] = useState<StartDeviceAuthResponse | null>(null);
   const [oauthStatus, setOauthStatus] = useState<
@@ -102,6 +129,29 @@ export function OnboardingLlmStep({
   const [countdownSecs, setCountdownSecs] = useState(0);
   const [oauthSaving, setOauthSaving] = useState(false);
 
+  useEffect(() => {
+    if (
+      usableProviders.length > 0 &&
+      !userPickedTab &&
+      oauthStatus === "idle" &&
+      !createdCompatProviderId
+    ) {
+      setProviderTab("existing");
+    }
+  }, [usableProviders.length, userPickedTab, oauthStatus, createdCompatProviderId]);
+
+  useEffect(() => {
+    if (usableProviders.length > 0 && !usableProviders.some((p) => p.id === existingProviderId)) {
+      const preferred =
+        usableProviders.find((p) => p.id === auth.workspace?.thread_title_provider_id) ??
+        usableProviders.find((p) => p.is_default) ??
+        usableProviders[0];
+      if (preferred) {
+        setExistingProviderId(preferred.id);
+      }
+    }
+  }, [usableProviders, existingProviderId, auth.workspace?.thread_title_provider_id]);
+
   function buildHeadersRecord(): Record<string, string> {
     const rec: Record<string, string> = {};
     for (const r of headerRows) {
@@ -112,6 +162,19 @@ export function OnboardingLlmStep({
     }
     return rec;
   }
+
+  const handleDiscoverExisting = useCallback(async (): Promise<ProviderProbeResult | null> => {
+    if (!existingProviderId) return null;
+    const { data, error } = await api.POST("/api/providers/discover-models", {
+      body: {
+        provider_id: existingProviderId,
+      },
+    });
+    if (error || !data) {
+      throw new Error(await extractErrorMessage(error, "Failed to discover models"));
+    }
+    return data;
+  }, [existingProviderId]);
 
   const handleDiscoverCompatible = useCallback(async (): Promise<ProviderProbeResult | null> => {
     const headersRecord = buildHeadersRecord();
@@ -142,35 +205,104 @@ export function OnboardingLlmStep({
     return data;
   }, [connectedProvider]);
 
+  async function handleSaveExistingTitleModel(e: React.FormEvent) {
+    e.preventDefault();
+    setExistingError(null);
+    if (!existingProviderId) {
+      setExistingError("Select an enabled LLM provider to continue.");
+      return;
+    }
+    if (!existingTitleModel.trim()) {
+      setExistingError("Select at least one model to generate thread titles.");
+      return;
+    }
+    setExistingSaving(true);
+    try {
+      const { error } = await api.PUT("/api/workspace/settings", {
+        body: {
+          thread_title_provider_id: existingProviderId,
+          thread_title_model: existingTitleModel.trim(),
+        },
+      });
+      if (error) {
+        setExistingError(
+          await extractErrorMessage(error, "Failed to save thread title generation model"),
+        );
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
+      await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
+      onHoldRedirectChange(false);
+      await onComplete();
+    } finally {
+      setExistingSaving(false);
+    }
+  }
+
   async function handleSaveCompatible(e: React.FormEvent) {
     e.preventDefault();
     setCompatError(null);
+    if (!compatName.trim()) {
+      setCompatError("Provider name is required.");
+      return;
+    }
+    if (!compatBaseUrl.trim()) {
+      setCompatError("Base URL is required.");
+      return;
+    }
     if (!compatModel.trim()) {
       setCompatError("Select a discovered model or enter a default model ID to continue.");
       return;
     }
+    if (!compatTitleModel.trim()) {
+      setCompatError("Select at least one model to generate thread titles.");
+      return;
+    }
     setCompatSaving(true);
+    onHoldRedirectChange(true);
     try {
-      const headersRecord = buildHeadersRecord();
-      const { error } = await api.POST("/api/providers", {
+      let providerId = createdCompatProviderId;
+      if (!providerId) {
+        const headersRecord = buildHeadersRecord();
+        const { data, error } = await api.POST("/api/providers", {
+          body: {
+            kind: "openai_compatible",
+            name: compatName.trim(),
+            base_url: compatBaseUrl.trim(),
+            api_mode: compatApiMode,
+            default_model: compatModel.trim(),
+            api_key: compatApiKey.trim() || undefined,
+            custom_headers: Object.keys(headersRecord).length > 0 ? headersRecord : undefined,
+            is_default: true,
+            enabled: true,
+          },
+        });
+        if (error || !data) {
+          setCompatError(await extractErrorMessage(error, "Failed to save LLM provider"));
+          return;
+        }
+        providerId = data.id;
+        setCreatedCompatProviderId(data.id);
+      }
+
+      const { error: settingsError } = await api.PUT("/api/workspace/settings", {
         body: {
-          kind: "openai_compatible",
-          name: compatName.trim(),
-          base_url: compatBaseUrl.trim(),
-          api_mode: compatApiMode,
-          default_model: compatModel.trim(),
-          api_key: compatApiKey.trim() || undefined,
-          custom_headers: Object.keys(headersRecord).length > 0 ? headersRecord : undefined,
-          is_default: true,
-          enabled: true,
+          thread_title_provider_id: providerId,
+          thread_title_model: compatTitleModel.trim(),
         },
       });
-      if (error) {
-        setCompatError(await extractErrorMessage(error, "Failed to save LLM provider"));
+      if (settingsError) {
+        setCompatError(
+          await extractErrorMessage(settingsError, "Failed to save thread title generation model"),
+        );
         return;
       }
+
       await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
       await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
+      onHoldRedirectChange(false);
       await onComplete();
     } finally {
       setCompatSaving(false);
@@ -234,11 +366,13 @@ export function OnboardingLlmStep({
           return;
         }
         if (data.status === "connected" && data.provider) {
-          // Hold automatic redirect while the user discovers and picks their default model.
+          // Hold automatic redirect while the user discovers and picks their models.
           onHoldRedirectChange(true);
           setConnectedProvider(data.provider);
           setOauthName(data.provider.name);
           setOauthModel(data.provider.default_model ?? "");
+          setOauthTitleModel("");
+          setOauthProbeResult(null);
           setOauthStatus("connected");
           await qc.invalidateQueries({ queryKey: ["providers"] });
           await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
@@ -268,6 +402,10 @@ export function OnboardingLlmStep({
       setOauthError("Select a discovered model or enter a default model ID to continue.");
       return;
     }
+    if (!oauthTitleModel.trim()) {
+      setOauthError("Select at least one model to generate thread titles.");
+      return;
+    }
     setOauthSaving(true);
     try {
       const { error } = await api.PUT("/api/providers/{id}", {
@@ -283,7 +421,22 @@ export function OnboardingLlmStep({
         setOauthError(await extractErrorMessage(error, "Failed to save default model"));
         return;
       }
+
+      const { error: settingsError } = await api.PUT("/api/workspace/settings", {
+        body: {
+          thread_title_provider_id: connectedProvider.id,
+          thread_title_model: oauthTitleModel.trim(),
+        },
+      });
+      if (settingsError) {
+        setOauthError(
+          await extractErrorMessage(settingsError, "Failed to save thread title generation model"),
+        );
+        return;
+      }
+
       await qc.invalidateQueries({ queryKey: ["providers"] });
+      await qc.invalidateQueries({ queryKey: ["workspace", "settings"] });
       await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
       onHoldRedirectChange(false);
       await onComplete();
@@ -305,18 +458,48 @@ export function OnboardingLlmStep({
     setTimeout(() => setCopiedCode(false), 1800);
   }
 
+  const showExistingTab = usableProviders.length > 0 && oauthStatus !== "connected";
+  const selectedExistingProvider = usableProviders.find((p) => p.id === existingProviderId) ?? null;
+
   return (
     <div className="space-y-4" data-testid="onboarding-llm-step">
-      {/* Provider kind switcher (locked once OAuth connects so user finishes picking a model) */}
-      <div className="grid grid-cols-2 gap-2" role="tablist" aria-label="LLM provider method">
+      {/* Provider kind switcher (locked once OAuth connects so user finishes picking models) */}
+      <div
+        className={`grid gap-2 ${showExistingTab ? "grid-cols-3" : "grid-cols-2"}`}
+        role="tablist"
+        aria-label="LLM provider method"
+      >
+        {showExistingTab ? (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={providerTab === "existing"}
+            data-testid="onboarding-tab-existing"
+            onClick={() => {
+              setUserPickedTab(true);
+              setProviderTab("existing");
+            }}
+            className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
+              providerTab === "existing"
+                ? "border-primary bg-primary/10 text-foreground"
+                : "border-border bg-muted/30 text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Existing Provider</span>
+          </button>
+        ) : null}
         <button
           type="button"
           role="tab"
           aria-selected={providerTab === "compatible"}
           disabled={oauthStatus === "connected"}
           data-testid="onboarding-tab-compatible"
-          onClick={() => setProviderTab("compatible")}
-          className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+          onClick={() => {
+            setUserPickedTab(true);
+            setProviderTab("compatible");
+          }}
+          className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
             providerTab === "compatible"
               ? "border-primary bg-primary/10 text-foreground"
               : "border-border bg-muted/30 text-muted-foreground hover:text-foreground"
@@ -330,8 +513,11 @@ export function OnboardingLlmStep({
           role="tab"
           aria-selected={providerTab === "oauth"}
           data-testid="onboarding-tab-oauth"
-          onClick={() => setProviderTab("oauth")}
-          className={`flex items-center justify-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+          onClick={() => {
+            setUserPickedTab(true);
+            setProviderTab("oauth");
+          }}
+          className={`flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer ${
             providerTab === "oauth"
               ? "border-primary bg-primary/10 text-foreground"
               : "border-border bg-muted/30 text-muted-foreground hover:text-foreground"
@@ -342,9 +528,107 @@ export function OnboardingLlmStep({
         </button>
       </div>
 
-      {providerTab === "compatible" ? (
+      {providerTab === "existing" && showExistingTab ? (
+        <form
+          onSubmit={handleSaveExistingTitleModel}
+          noValidate
+          className="space-y-3.5"
+          data-testid="onboarding-existing-provider-form"
+        >
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200 space-y-1">
+            <p className="font-medium">Select a model to generate thread titles</p>
+            <p className="text-muted-foreground">
+              Your workspace already has an LLM provider configured. Choose which model should be
+              used to automatically generate titles for new chat threads to complete onboarding.
+            </p>
+          </div>
+
+          <div className="space-y-1">
+            <label
+              className="text-xs font-medium text-muted-foreground"
+              htmlFor="onboarding-existing-provider"
+            >
+              LLM Provider *
+            </label>
+            <Select
+              id="onboarding-existing-provider"
+              data-testid="onboarding-existing-provider-select"
+              value={existingProviderId}
+              onChange={(e) => {
+                setExistingProviderId(e.target.value);
+                setExistingTitleModel("");
+              }}
+              required
+            >
+              {usableProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.kind === "openai_oauth" ? "OpenAI OAuth" : "OpenAI-Compatible"})
+                </option>
+              ))}
+            </Select>
+          </div>
+
+          <ModelSelectorField
+            id="onboarding-existing-title-model"
+            label="Thread Title Generation Model"
+            helperText="Required. Used to automatically generate concise titles for new chat threads."
+            value={existingTitleModel}
+            onChange={setExistingTitleModel}
+            placeholder="Select a discovered model or enter a model ID (e.g. gpt-4o-mini)"
+            selectPlaceholder="Select a model for thread titles..."
+            required
+            autoSelectFirst={false}
+            onDiscover={handleDiscoverExisting}
+            discoverDisabled={!existingProviderId}
+            autoDiscoverKey={existingProviderId || null}
+            resetKey={existingProviderId}
+            actionSlot={
+              selectedExistingProvider?.default_model &&
+              existingTitleModel.trim() !== selectedExistingProvider.default_model ? (
+                <button
+                  type="button"
+                  className="text-[11px] text-primary hover:underline cursor-pointer"
+                  data-testid="use-default-for-title-btn"
+                  onClick={() => setExistingTitleModel(selectedExistingProvider.default_model ?? "")}
+                >
+                  Use default ({selectedExistingProvider.default_model})
+                </button>
+              ) : null
+            }
+            inputTestId="onboarding-title-model-input"
+            selectTestId="onboarding-title-model-select"
+            discoverButtonTestId="discover-title-models-btn"
+          />
+
+          {existingError ? (
+            <p className="text-xs text-destructive" role="alert" data-testid="onboarding-form-error">
+              {existingError}
+            </p>
+          ) : null}
+
+          <Button
+            type="submit"
+            className="w-full"
+            disabled={existingSaving}
+            data-testid="onboarding-complete-btn"
+          >
+            {existingSaving ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Saving Model...
+              </>
+            ) : (
+              <>
+                Save Model &amp; Enter Workspace
+                <ArrowRight className="h-4 w-4" />
+              </>
+            )}
+          </Button>
+        </form>
+      ) : providerTab === "compatible" ? (
         <form
           onSubmit={handleSaveCompatible}
+          noValidate
           className="space-y-3.5"
           data-testid="onboarding-compatible-form"
         >
@@ -361,6 +645,8 @@ export function OnboardingLlmStep({
                   setCompatName(preset.name);
                   setCompatBaseUrl(preset.baseUrl);
                   setCompatApiMode(preset.apiMode);
+                  setCompatProbeResult(null);
+                  setCreatedCompatProviderId(null);
                 }}
               >
                 {preset.label}
@@ -398,7 +684,10 @@ export function OnboardingLlmStep({
                 data-testid="onboarding-base-url"
                 placeholder="https://api.openai.com/v1"
                 value={compatBaseUrl}
-                onChange={(e) => setCompatBaseUrl(e.target.value)}
+                onChange={(e) => {
+                  setCompatBaseUrl(e.target.value);
+                  setCreatedCompatProviderId(null);
+                }}
                 required
               />
             </div>
@@ -513,9 +802,10 @@ export function OnboardingLlmStep({
             label="Default Model"
             value={compatModel}
             onChange={setCompatModel}
-            placeholder="Click Discover Models or enter a model ID (e.g. gpt-4o-mini)"
+            placeholder="Click Discover Models or enter a model ID (e.g. gpt-4o)"
             required
             onDiscover={handleDiscoverCompatible}
+            onProbeResult={setCompatProbeResult}
             discoverDisabled={!compatBaseUrl.trim()}
             resetKey={compatBaseUrl.trim()}
             inputTestId="onboarding-model-input"
@@ -523,8 +813,46 @@ export function OnboardingLlmStep({
             discoverButtonTestId="discover-models-btn"
           />
 
+          <div className="rounded-lg border bg-muted/20 p-3 space-y-1.5">
+            <ModelSelectorField
+              id="onboarding-compatible-title-model"
+              label="Thread Title Generation Model"
+              helperText="Required. Used to automatically generate concise titles for new chat threads (a fast, lightweight model works best)."
+              value={compatTitleModel}
+              onChange={setCompatTitleModel}
+              placeholder="Select a discovered model or enter a model ID (e.g. gpt-4o-mini)"
+              selectPlaceholder="Select a model for thread titles..."
+              required
+              autoSelectFirst={false}
+              onDiscover={handleDiscoverCompatible}
+              externalProbeResult={compatProbeResult}
+              onProbeResult={setCompatProbeResult}
+              hideDiscoverButton={Boolean(
+                compatProbeResult?.ok && compatProbeResult.models.length > 0,
+              )}
+              hideStatusBanner={Boolean(compatProbeResult)}
+              discoverDisabled={!compatBaseUrl.trim()}
+              resetKey={compatBaseUrl.trim()}
+              actionSlot={
+                compatModel.trim() && compatTitleModel.trim() !== compatModel.trim() ? (
+                  <button
+                    type="button"
+                    className="text-[11px] text-primary hover:underline cursor-pointer"
+                    data-testid="use-default-for-title-btn"
+                    onClick={() => setCompatTitleModel(compatModel.trim())}
+                  >
+                    Use default ({compatModel.trim()})
+                  </button>
+                ) : null
+              }
+              inputTestId="onboarding-title-model-input"
+              selectTestId="onboarding-title-model-select"
+              discoverButtonTestId="discover-title-models-btn"
+            />
+          </div>
+
           {compatError ? (
-            <p className="text-xs text-destructive" role="alert">
+            <p className="text-xs text-destructive" role="alert" data-testid="onboarding-form-error">
               {compatError}
             </p>
           ) : null}
@@ -554,6 +882,7 @@ export function OnboardingLlmStep({
             <p
               className="text-xs text-destructive rounded-md border border-destructive/30 bg-destructive/10 p-2.5"
               role="alert"
+              data-testid="onboarding-form-error"
             >
               {oauthError}
             </p>
@@ -564,7 +893,7 @@ export function OnboardingLlmStep({
               <p className="text-xs text-muted-foreground">
                 Sign in with your ChatGPT Plus / Pro / Team / Enterprise subscription via OAuth 2.0
                 Device Code — works seamlessly on remote and headless servers. Once connected, you
-                can discover and select from your available models.
+                can discover and select your default model and thread title generation model.
               </p>
               <div className="space-y-1">
                 <label
@@ -664,6 +993,7 @@ export function OnboardingLlmStep({
           ) : oauthStatus === "connected" && connectedProvider ? (
             <form
               onSubmit={handleFinishOAuth}
+              noValidate
               className="space-y-3.5"
               data-testid="onboarding-oauth-connected-form"
             >
@@ -692,12 +1022,49 @@ export function OnboardingLlmStep({
                 placeholder="gpt-5.4"
                 required
                 onDiscover={handleDiscoverOAuth}
+                onProbeResult={setOauthProbeResult}
                 preferredDefault={connectedProvider.default_model}
                 autoDiscoverKey={connectedProvider.id}
                 inputTestId="onboarding-model-input"
                 selectTestId="discovered-model-select"
                 discoverButtonTestId="discover-models-btn"
               />
+
+              <div className="rounded-lg border bg-muted/20 p-3 space-y-1.5">
+                <ModelSelectorField
+                  id="onboarding-oauth-title-model"
+                  label="Thread Title Generation Model"
+                  helperText="Required. Used to automatically generate concise titles for new chat threads."
+                  value={oauthTitleModel}
+                  onChange={setOauthTitleModel}
+                  placeholder="Select a discovered model or enter a model ID (e.g. gpt-5.4-mini)"
+                  selectPlaceholder="Select a model for thread titles..."
+                  required
+                  autoSelectFirst={false}
+                  onDiscover={handleDiscoverOAuth}
+                  externalProbeResult={oauthProbeResult}
+                  onProbeResult={setOauthProbeResult}
+                  hideDiscoverButton={Boolean(
+                    oauthProbeResult?.ok && oauthProbeResult.models.length > 0,
+                  )}
+                  hideStatusBanner={Boolean(oauthProbeResult)}
+                  actionSlot={
+                    oauthModel.trim() && oauthTitleModel.trim() !== oauthModel.trim() ? (
+                      <button
+                        type="button"
+                        className="text-[11px] text-primary hover:underline cursor-pointer"
+                        data-testid="oauth-use-default-for-title-btn"
+                        onClick={() => setOauthTitleModel(oauthModel.trim())}
+                      >
+                        Use default ({oauthModel.trim()})
+                      </button>
+                    ) : null
+                  }
+                  inputTestId="onboarding-title-model-input"
+                  selectTestId="onboarding-title-model-select"
+                  discoverButtonTestId="discover-title-models-btn"
+                />
+              </div>
 
               <Button
                 type="submit"
@@ -708,11 +1075,11 @@ export function OnboardingLlmStep({
                 {oauthSaving ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Saving Model...
+                    Saving Models...
                   </>
                 ) : (
                   <>
-                    Save Model &amp; Enter Workspace
+                    Save Models &amp; Enter Workspace
                     <ArrowRight className="h-4 w-4" />
                   </>
                 )}

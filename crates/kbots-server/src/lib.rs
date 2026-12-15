@@ -531,6 +531,8 @@ pub struct HealthResponse {
         auth::delete_api_token,
         auth::list_workspace_users,
         auth::create_workspace_user,
+        auth::get_workspace_settings,
+        auth::update_workspace_settings,
         api::list_bots,
         api::create_bot,
         api::get_bot,
@@ -616,6 +618,8 @@ pub struct HealthResponse {
         auth::CreateApiTokenResponse,
         auth::CreateWorkspaceUserRequest,
         auth::CreateWorkspaceUserResponse,
+        auth::WorkspaceSettingsResponse,
+        auth::UpdateWorkspaceSettingsRequest,
         api::BotResponse,
         api::CreateBotRequest,
         api::UpdateBotRequest,
@@ -807,6 +811,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/workspace/users",
             get(auth::list_workspace_users).post(auth::create_workspace_user),
+        )
+        .route(
+            "/api/workspace/settings",
+            get(auth::get_workspace_settings).put(auth::update_workspace_settings),
         )
         // Bots
         .route("/api/bots", get(api::list_bots).post(api::create_bot))

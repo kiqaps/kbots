@@ -2813,6 +2813,60 @@
         }
       }
     },
+    "/api/workspace/settings": {
+      "get": {
+        "tags": [
+          "workspace"
+        ],
+        "operationId": "get_workspace_settings",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSettingsResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "workspace"
+        ],
+        "operationId": "update_workspace_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspaceSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/workspace/users": {
       "get": {
         "tags": [
@@ -5476,6 +5530,21 @@
           }
         }
       },
+      "UpdateWorkspaceSettingsRequest": {
+        "type": "object",
+        "required": [
+          "thread_title_provider_id",
+          "thread_title_model"
+        ],
+        "properties": {
+          "thread_title_model": {
+            "type": "string"
+          },
+          "thread_title_provider_id": {
+            "type": "string"
+          }
+        }
+      },
       "WakeItem": {
         "oneOf": [
           {
@@ -5610,8 +5679,37 @@
           "slug": {
             "type": "string"
           },
+          "thread_title_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_title_provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "updated_at": {
             "type": "string"
+          }
+        }
+      },
+      "WorkspaceSettingsResponse": {
+        "type": "object",
+        "properties": {
+          "thread_title_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "thread_title_provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
