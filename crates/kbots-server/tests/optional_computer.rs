@@ -488,6 +488,33 @@ async fn non_emulator_mode_defaults_new_bot_to_no_computer() {
         .json()
         .await
         .unwrap();
+    assert_eq!(bot["harness_type"], "rig");
     assert_eq!(bot["sandbox_provider"], "none");
     assert_eq!(bot["sandbox_state"], "disabled");
+
+    let probe: Value = http
+        .get(format!("{base}/api/system/sandboxes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["emulator_available"], false);
+}
+
+#[tokio::test]
+async fn emulator_mode_exposes_emulator_sandbox_in_system_probe() {
+    let (base, _state, _dir) = spawn_test_server(true).await;
+    let http = reqwest::Client::new();
+
+    let probe: Value = http
+        .get(format!("{base}/api/system/sandboxes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe["emulator_available"], true);
 }

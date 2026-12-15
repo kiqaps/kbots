@@ -19,9 +19,9 @@ async function createBotViaUi(page: Page, isMobile: boolean, name: string) {
   }
 
   await expect(page.getByTestId("bot-form")).toBeVisible();
+  await expect(page.locator("#bot-harness")).toHaveCount(0);
   await page.fill("#bot-name", name);
   await page.fill("#bot-desc", "Automated E2E verification bot");
-  await page.selectOption("#bot-harness", "emulator");
   await page.selectOption("#bot-sandbox", "emulator_cua");
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
 
@@ -382,9 +382,15 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
     });
   });
 
-  // 1. Docker unreachable -> warning shown, quick switch to Emulator Cua works
+  // 1. Docker unreachable -> warning shown, Docker option renamed from "Docker Cua" to "Docker",
+  //    and quick switch to Emulator Cua works in --emulator-mode
   await page.goto("/");
   await openNewBotDialog(page, isMobile);
+  await expect(page.locator("#bot-harness")).toHaveCount(0);
+  await expect(page.locator('#bot-sandbox option[value="docker_cua"]')).toHaveText(
+    "Docker (unavailable)",
+  );
+  await expect(page.locator('#bot-sandbox option[value="emulator_cua"]')).toHaveCount(1);
   await page.selectOption("#bot-sandbox", "docker_cua");
 
   const warning = page.getByTestId("sandbox-readiness-warning");
@@ -465,6 +471,51 @@ test("bot form dialog: displays Docker & Cua image readiness warnings and quick 
   await expect(page.getByTestId("sandbox-readiness-ready")).toContainText(
     "Docker v27.4.0 and Cua image ready",
   );
+  await expect(page.locator('#bot-sandbox option[value="docker_cua"]')).toContainText("Docker (");
+  await expect(page.locator('#bot-sandbox option[value="docker_cua"]')).not.toContainText(
+    "Docker Cua",
+  );
+  await assertNoHorizontalOverflow(page);
+  await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
+
+  // 4. Non-emulator mode -> Emulator Cua computer provider is hidden from bot setup
+  await page.route("**/api/health", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "ok",
+        version: "1.3.1",
+        emulator_mode: false,
+        dev_no_auth: true,
+        mcp_protocol_version: "2025-06-18",
+      }),
+    });
+  });
+  probePayload = {
+    docker_available: false,
+    docker_version: null,
+    docker_endpoint: "unix:///var/run/docker.sock",
+    cua_image_present: false,
+    default_image: "ghcr.io/trycua/linux:24.04",
+    emulator_available: false,
+    message: "Docker daemon is not reachable.",
+    pull_in_progress: false,
+    pull_status: null,
+    pull_progress_pct: null,
+    pull_error: null,
+  };
+
+  await page.goto("/");
+  await openNewBotDialog(page, isMobile);
+  await expect(page.locator("#bot-harness")).toHaveCount(0);
+  await expect(page.locator('#bot-sandbox option[value="emulator_cua"]')).toHaveCount(0);
+  await expect(page.locator('#bot-sandbox option[value="docker_cua"]')).toHaveText(
+    "Docker (unavailable)",
+  );
+  await page.selectOption("#bot-sandbox", "docker_cua");
+  await expect(page.getByTestId("sandbox-readiness-warning")).toBeVisible();
+  await expect(page.getByTestId("switch-emulator-sandbox-btn")).toHaveCount(0);
   await assertNoHorizontalOverflow(page);
 });
 
@@ -592,7 +643,7 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await openNewBotDialog(page, isMobile);
 
   await page.fill("#bot-name", botName);
-  await page.selectOption("#bot-harness", "rig");
+  await expect(page.locator("#bot-harness")).toHaveCount(0);
   await page.selectOption("#bot-sandbox", "emulator_cua");
 
   await expect(page.getByTestId("rig-config-section")).toBeVisible();
@@ -677,7 +728,6 @@ test("optional computer: bot with Computer disabled chats, saves memory, and ren
   await openNewBotDialog(page, isMobile);
   await page.fill("#bot-name", botName);
   await page.fill("#bot-desc", "Bot without Computer sandbox");
-  await page.selectOption("#bot-harness", "emulator");
   await page.selectOption("#bot-sandbox", "none");
   await expect(page.getByTestId("sandbox-disabled-info")).toBeVisible();
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
@@ -724,7 +774,6 @@ test("idle computer lifecycle: starts off, stays off for plain chat, wakes on de
   await openNewBotDialog(page, isMobile);
   await page.fill("#bot-name", botName);
   await page.fill("#bot-desc", "Bot with on-demand idle-shutdown Computer");
-  await page.selectOption("#bot-harness", "emulator");
   await page.selectOption("#bot-sandbox", "emulator_cua");
   await expect(page.getByTestId("bot-sandbox-idle-timeout")).toBeVisible();
   await page.selectOption("#bot-sandbox-idle-timeout", "300");

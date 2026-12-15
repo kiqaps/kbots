@@ -244,7 +244,7 @@ export function SystemSettingsPage({ auth, tab }: SystemSettingsPageProps) {
                     Host Runtime &amp; System Probes
                   </CardTitle>
                   <CardDescription>
-                    Embedded Rig agent runtime status and Docker Cua sandbox status
+                    Embedded Rig agent runtime status and Docker sandbox status
                   </CardDescription>
                 </div>
                 <Button
@@ -335,7 +335,7 @@ export function SystemSettingsPage({ auth, tab }: SystemSettingsPageProps) {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium">
-                          Docker Cua{" "}
+                          Docker{" "}
                           {sandboxesQuery.data?.docker_version
                             ? `(v${sandboxesQuery.data.docker_version})`
                             : ""}
