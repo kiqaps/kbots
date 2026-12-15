@@ -36,6 +36,7 @@ struct ThreadStreamInner {
 
 pub struct ThreadStreamHub {
     inner: Mutex<ThreadStreamInner>,
+    closed: CancellationToken,
 }
 
 impl Default for ThreadStreamHub {
@@ -53,7 +54,16 @@ impl ThreadStreamHub {
                 history: VecDeque::with_capacity(256),
                 tx,
             }),
+            closed: CancellationToken::new(),
         }
+    }
+
+    pub fn close(&self) {
+        self.closed.cancel();
+    }
+
+    pub fn closed_token(&self) -> CancellationToken {
+        self.closed.clone()
     }
 
     pub async fn publish(
@@ -245,6 +255,24 @@ impl TurnCoordinator {
             .entry(thread_id.to_string())
             .or_insert_with(|| Arc::new(ThreadStreamHub::new()))
             .clone()
+    }
+
+    pub async fn remove_thread_stream(&self, thread_id: &str) {
+        if let Some(hub) = self.streams.lock().await.remove(thread_id) {
+            hub.close();
+        }
+    }
+
+    pub async fn remove_bot_state(&self, bot_id: &str, thread_ids: &[String]) {
+        {
+            let mut streams = self.streams.lock().await;
+            for thread_id in thread_ids {
+                if let Some(hub) = streams.remove(thread_id) {
+                    hub.close();
+                }
+            }
+        }
+        self.bot_queues.lock().await.remove(bot_id);
     }
 
     pub async fn publish_computer_unavailable(

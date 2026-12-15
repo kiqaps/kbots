@@ -18,9 +18,11 @@ import {
   Plus,
   Settings,
   Sun,
+  Trash2,
 } from "lucide-react";
 import {
   api,
+  extractErrorMessage,
   type AuthStatusResponse,
   type BotResponse,
   type ThreadRow,
@@ -34,6 +36,13 @@ import { NotificationsPopover } from "@/components/NotificationsPopover";
 import { RoutinesPanel } from "@/components/RoutinesPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import { useTheme } from "@/hooks/useTheme";
 import { formatBotHarnessLabel } from "@/lib/harnessConfig";
@@ -115,6 +124,12 @@ export function WorkspaceShell({
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [botDialogOpen, setBotDialogOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<BotResponse | null>(null);
+  const [confirmDeleteBot, setConfirmDeleteBot] = useState<BotResponse | null>(null);
+  const [deletingBotId, setDeletingBotId] = useState<string | null>(null);
+  const [deleteBotError, setDeleteBotError] = useState<string | null>(null);
+  const [confirmDeleteThread, setConfirmDeleteThread] = useState<ThreadRow | null>(null);
+  const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
+  const [deleteThreadError, setDeleteThreadError] = useState<string | null>(null);
 
   const healthQuery = useQuery({
     queryKey: ["health"],
@@ -149,10 +164,11 @@ export function WorkspaceShell({
 
   const threadsQuery = useQuery({
     queryKey: ["threads", activeBot?.id],
-    enabled: Boolean(activeBot?.id),
-    queryFn: async () => {
+    enabled: Boolean(activeBot?.id) && deletingBotId !== activeBot?.id,
+    queryFn: async ({ signal }) => {
       const { data, error } = await api.GET("/api/bots/{id}/threads", {
         params: { path: { id: activeBot!.id } },
+        signal,
       });
       if (error) throw error;
       return data ?? [];
@@ -184,13 +200,17 @@ export function WorkspaceShell({
       body: { title: "New Chat" },
     });
     if (error || !data) return null;
-    await qc.invalidateQueries({ queryKey: ["threads", activeBot.id] });
+    qc.setQueryData<ThreadRow[]>(["threads", activeBot.id], (prev) => [
+      data,
+      ...(prev ?? []).filter((t) => t.id !== data.id),
+    ]);
     setSelectedThreadId(data.id);
     if (settingsView) {
       void navigate({ to: "/bots/$botId", params: { botId: activeBot.id } });
     }
     setMobileTab("chat");
     setDrawerOpen(false);
+    void qc.invalidateQueries({ queryKey: ["threads", activeBot.id] });
     return data;
   }
 
@@ -226,6 +246,113 @@ export function WorkspaceShell({
     setEditingBot(bot);
     setBotDialogOpen(true);
     setDrawerOpen(false);
+  }
+
+  function requestDeleteBot(bot: BotResponse) {
+    setDeleteBotError(null);
+    setConfirmDeleteBot(bot);
+    setDrawerOpen(false);
+  }
+
+  function requestDeleteThread(thread: ThreadRow) {
+    setDeleteThreadError(null);
+    setConfirmDeleteThread(thread);
+    setDrawerOpen(false);
+  }
+
+  async function handleConfirmDeleteBot() {
+    if (!confirmDeleteBot || deletingBotId) return;
+    const target = confirmDeleteBot;
+    setDeleteBotError(null);
+    setDeletingBotId(target.id);
+    try {
+      await Promise.all([
+        qc.cancelQueries({ queryKey: ["bots", target.id] }),
+        qc.cancelQueries({ queryKey: ["threads", target.id] }),
+        qc.cancelQueries({ queryKey: ["routines", target.id] }),
+      ]);
+      const cachedThreads = qc.getQueryData<ThreadRow[]>(["threads", target.id]) ?? [];
+      for (const t of cachedThreads) {
+        await qc.cancelQueries({ queryKey: ["threads", t.id] });
+      }
+
+      const { error } = await api.DELETE("/api/bots/{id}", {
+        params: { path: { id: target.id } },
+      });
+      if (error) {
+        setDeleteBotError(await extractErrorMessage(error, "Failed to delete bot"));
+        return;
+      }
+
+      const remainingBots = (qc.getQueryData<BotResponse[]>(["bots"]) ?? bots).filter(
+        (b) => b.id !== target.id,
+      );
+      qc.setQueryData<BotResponse[]>(["bots"], remainingBots);
+      qc.removeQueries({ queryKey: ["bots", target.id] });
+      qc.removeQueries({ queryKey: ["threads", target.id] });
+      qc.removeQueries({ queryKey: ["routines", target.id] });
+      for (const t of cachedThreads) {
+        qc.removeQueries({ queryKey: ["threads", t.id] });
+      }
+
+      if (editingBot?.id === target.id) {
+        setBotDialogOpen(false);
+        setEditingBot(null);
+      }
+      if (activeBot?.id === target.id || routeBotId === target.id) {
+        setSelectedThreadId(null);
+        if (!settingsView) {
+          if (remainingBots.length > 0) {
+            void navigate({
+              to: "/bots/$botId",
+              params: { botId: remainingBots[0].id },
+              replace: true,
+            });
+          } else {
+            void navigate({ to: "/", replace: true });
+          }
+        }
+      }
+      setConfirmDeleteBot(null);
+      void qc.invalidateQueries({ queryKey: ["bots"] });
+      void qc.invalidateQueries({ queryKey: ["notifications"] });
+    } finally {
+      setDeletingBotId(null);
+    }
+  }
+
+  async function handleConfirmDeleteThread() {
+    if (!confirmDeleteThread || deletingThreadId) return;
+    const target = confirmDeleteThread;
+    const botId = target.bot_id;
+    setDeleteThreadError(null);
+    setDeletingThreadId(target.id);
+    try {
+      await qc.cancelQueries({ queryKey: ["threads", target.id] });
+
+      const { error } = await api.DELETE("/api/threads/{id}", {
+        params: { path: { id: target.id } },
+      });
+      if (error) {
+        setDeleteThreadError(await extractErrorMessage(error, "Failed to delete thread"));
+        return;
+      }
+
+      const remainingThreads = (
+        qc.getQueryData<ThreadRow[]>(["threads", botId]) ?? threads
+      ).filter((t) => t.id !== target.id);
+      qc.setQueryData<ThreadRow[]>(["threads", botId], remainingThreads);
+      qc.removeQueries({ queryKey: ["threads", target.id] });
+
+      if (selectedThreadId === target.id) {
+        setSelectedThreadId(remainingThreads[0]?.id ?? null);
+      }
+      setConfirmDeleteThread(null);
+      void qc.invalidateQueries({ queryKey: ["threads", botId] });
+      void qc.invalidateQueries({ queryKey: ["notifications"] });
+    } finally {
+      setDeletingThreadId(null);
+    }
   }
 
   function openSystemSettings(tab?: SystemSettingsTab) {
@@ -346,14 +473,30 @@ export function WorkspaceShell({
                     ) : null}
                   </button>
                   {!isCollapsed ? (
-                    <button
-                      type="button"
-                      aria-label={`Edit ${b.name}`}
-                      className="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-background/60 cursor-pointer"
-                      onClick={() => openEditBot(b)}
-                    >
-                      <Pencil className="h-3 w-3" />
-                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`Edit ${b.name}`}
+                        title={`Edit ${b.name}`}
+                        data-testid={isDrawer ? `drawer-edit-bot-btn-${b.id}` : `edit-bot-btn-${b.id}`}
+                        className="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-background/60 cursor-pointer"
+                        onClick={() => openEditBot(b)}
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete ${b.name}`}
+                        title={`Delete ${b.name}`}
+                        data-testid={
+                          isDrawer ? `drawer-delete-bot-btn-${b.id}` : `delete-bot-btn-${b.id}`
+                        }
+                        className="opacity-60 hover:opacity-100 hover:text-destructive p-0.5 rounded hover:bg-background/60 cursor-pointer"
+                        onClick={() => requestDeleteBot(b)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   ) : null}
                 </div>
               );
@@ -386,25 +529,44 @@ export function WorkspaceShell({
             <div className="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
               {threads.map((t) => {
                 const isSelected = !settingsView && activeThread?.id === t.id;
+                const threadLabel = t.title || "Untitled Thread";
                 return (
-                  <button
+                  <div
                     key={t.id}
-                    type="button"
-                    onClick={() => handleSelectThread(t.id)}
-                    data-testid={`thread-item-${t.id}`}
-                    className={`w-full flex items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                    className={`group flex items-center gap-1 rounded-md px-2 py-1.5 text-xs transition-colors ${
                       isSelected
                         ? "bg-primary/10 text-foreground font-medium"
                         : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                     }`}
                   >
-                    <span className="truncate">{t.title || "Untitled Thread"}</span>
-                    {t.origin && t.origin !== "chat" ? (
-                      <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">
-                        {t.origin}
-                      </Badge>
-                    ) : null}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectThread(t.id)}
+                      data-testid={`thread-item-${t.id}`}
+                      className="flex flex-1 items-center justify-between gap-1.5 min-w-0 text-left cursor-pointer"
+                    >
+                      <span className="truncate">{threadLabel}</span>
+                      {t.origin && t.origin !== "chat" ? (
+                        <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">
+                          {t.origin}
+                        </Badge>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete thread ${threadLabel}`}
+                      title="Delete thread"
+                      data-testid={
+                        isDrawer
+                          ? `drawer-delete-thread-btn-${t.id}`
+                          : `delete-thread-btn-${t.id}`
+                      }
+                      className="opacity-60 hover:opacity-100 hover:text-destructive p-0.5 rounded hover:bg-background/60 shrink-0 cursor-pointer"
+                      onClick={() => requestDeleteThread(t)}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
                 );
               })}
               {threads.length === 0 ? (
@@ -610,6 +772,11 @@ export function WorkspaceShell({
                   bot={activeBot}
                   thread={activeThread}
                   onCreateThread={handleCreateThread}
+                  onDeleteThread={requestDeleteThread}
+                  suspendStream={
+                    deletingBotId === activeBot.id ||
+                    (Boolean(activeThread?.id) && deletingThreadId === activeThread?.id)
+                  }
                   onOpenSystemSettings={openSystemSettings}
                 />
               </div>
@@ -658,6 +825,7 @@ export function WorkspaceShell({
                     {rightTab === "computer" ? (
                       <ComputerPanel
                         botId={activeBot.id}
+                        suspendLive={deletingBotId === activeBot.id}
                         onOpenSystemSettings={() => openSystemSettings("runtime")}
                         onEditBot={() => openEditBot(activeBot)}
                       />
@@ -719,11 +887,17 @@ export function WorkspaceShell({
               bot={activeBot}
               thread={activeThread}
               onCreateThread={handleCreateThread}
+              onDeleteThread={requestDeleteThread}
+              suspendStream={
+                deletingBotId === activeBot.id ||
+                (Boolean(activeThread?.id) && deletingThreadId === activeThread?.id)
+              }
               onOpenSystemSettings={openSystemSettings}
             />
           ) : mobileTab === "computer" ? (
             <ComputerPanel
               botId={activeBot.id}
+              suspendLive={deletingBotId === activeBot.id}
               onOpenSystemSettings={() => openSystemSettings("runtime")}
               onEditBot={() => openEditBot(activeBot)}
             />
@@ -878,12 +1052,111 @@ export function WorkspaceShell({
         onOpenChange={setBotDialogOpen}
         editingBot={editingBot}
         emulatorMode={emulatorMode}
+        onDeleteBot={requestDeleteBot}
         onOpenSystemSettings={openSystemSettings}
         onSaved={(saved) => {
           void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
           setMobileTab("chat");
         }}
       />
+
+      {/* Confirm Delete Bot Modal */}
+      <Dialog
+        open={Boolean(confirmDeleteBot)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deletingBotId) {
+            setConfirmDeleteBot(null);
+            setDeleteBotError(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md" data-testid="delete-bot-dialog">
+          <DialogHeader>
+            <DialogTitle>Delete bot &ldquo;{confirmDeleteBot?.name}&rdquo;?</DialogTitle>
+            <DialogDescription>
+              This permanently deletes the bot, all of its threads and messages, OptMem memory,
+              routines, and any associated Computer sandbox. This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          {deleteBotError ? (
+            <p className="text-xs text-destructive mb-3" role="alert">
+              {deleteBotError}
+            </p>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={Boolean(deletingBotId)}
+              onClick={() => {
+                setConfirmDeleteBot(null);
+                setDeleteBotError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={Boolean(deletingBotId)}
+              data-testid="confirm-delete-bot-btn"
+              onClick={() => void handleConfirmDeleteBot()}
+            >
+              {deletingBotId ? "Deleting..." : "Delete Bot"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm Delete Thread Modal */}
+      <Dialog
+        open={Boolean(confirmDeleteThread)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && !deletingThreadId) {
+            setConfirmDeleteThread(null);
+            setDeleteThreadError(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-md" data-testid="delete-thread-dialog">
+          <DialogHeader>
+            <DialogTitle>
+              Delete thread &ldquo;{confirmDeleteThread?.title || "Untitled Thread"}&rdquo;?
+            </DialogTitle>
+            <DialogDescription>
+              This permanently deletes this thread and all of its messages. This action cannot be
+              undone.
+            </DialogDescription>
+          </DialogHeader>
+          {deleteThreadError ? (
+            <p className="text-xs text-destructive mb-3" role="alert">
+              {deleteThreadError}
+            </p>
+          ) : null}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={Boolean(deletingThreadId)}
+              onClick={() => {
+                setConfirmDeleteThread(null);
+                setDeleteThreadError(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={Boolean(deletingThreadId)}
+              data-testid="confirm-delete-thread-btn"
+              onClick={() => void handleConfirmDeleteThread()}
+            >
+              {deletingThreadId ? "Deleting..." : "Delete Thread"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
