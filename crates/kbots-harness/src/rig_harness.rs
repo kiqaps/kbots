@@ -33,6 +33,35 @@ const MAX_TITLE_PROMPT_CHARS: usize = 1000;
 const MAX_GENERATED_TITLE_CHARS: usize = 80;
 const THREAD_TITLE_SYSTEM_PROMPT: &str = "Generate a concise, descriptive title (3-6 words, max 60 characters) summarizing the user's message. Match the language of the user's message. Respond with ONLY the title text — no quotes, no markdown, no prefixes, and no trailing punctuation.";
 
+/// Resolved display metadata for the LLM provider and model used by a Rig turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBotLlmInfo {
+    pub provider_name: String,
+    pub provider_kind: LlmProviderKind,
+    pub model: String,
+}
+
+/// Resolves the effective LLM provider metadata and model name for a bot turn using the exact
+/// same resolution priority as [`RigAgentHarness::run_turn`].
+pub async fn resolve_bot_llm_info(
+    db: &DbPool,
+    cipher: &SecretCipher,
+    workspace_id: &str,
+    bot_model: Option<&str>,
+    harness_config: &serde_json::Value,
+) -> Result<ResolvedBotLlmInfo> {
+    let bot_cfg = parse_bot_config(harness_config, &RigBotHarnessConfig::default());
+    let resolved =
+        resolve_workspace_provider(db, cipher, workspace_id, bot_cfg.provider_id.as_deref())
+            .await?;
+    let model = resolve_model_name(bot_model, bot_cfg.model.as_deref(), &resolved)?;
+    Ok(ResolvedBotLlmInfo {
+        provider_name: resolved.name().to_string(),
+        provider_kind: resolved.kind(),
+        model,
+    })
+}
+
 /// In-process Rig agent runtime implementing `kbots_core::AgentHarness`.
 ///
 /// Strictly enforces `HostSecurityPolicy::SandboxOnly` by registering only the turn's
