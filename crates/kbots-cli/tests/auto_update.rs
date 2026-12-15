@@ -1,7 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
+use std::process::{Output, Stdio};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -118,16 +122,58 @@ fn current_asset_name(tag: &str) -> String {
     )
 }
 
+/// Serializes copying the `kbots` test executable against spawning child processes.
+///
+/// On Linux, a concurrent `fork`/`exec` in another test thread can inherit the
+/// writable file descriptor opened by `fs::copy` before the child finishes `execve`,
+/// causing a subsequent `execve` of the copied binary to fail with `ETXTBSY`
+/// (`ErrorKind::ExecutableFileBusy`). Holding a write lock while writing and closing
+/// the copied binary and a read lock across `Command::spawn` prevents child processes
+/// from inheriting writable descriptors to test executables.
+#[cfg(unix)]
+static EXEC_COPY_LOCK: RwLock<()> = RwLock::new(());
+
+#[cfg(unix)]
 fn copy_kbots_binary(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _write_guard = EXEC_COPY_LOCK.write().unwrap_or_else(|e| e.into_inner());
     let src = PathBuf::from(env!("CARGO_BIN_EXE_kbots"));
     let dst = dir.join("kbots");
     fs::copy(&src, &dst).expect("copy compiled kbots binary into temp dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
     dst
+}
+
+#[cfg(unix)]
+fn run_kbots_command(cmd: &mut Command) -> Output {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let child = {
+        let mut attempt = 0;
+        loop {
+            let spawn_result = {
+                let _read_guard = EXEC_COPY_LOCK.read().unwrap_or_else(|e| e.into_inner());
+                cmd.spawn()
+            };
+            match spawn_result {
+                Ok(child) => break child,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => panic!("run kbots binary: {err:?}"),
+            }
+        }
+    };
+
+    child
+        .wait_with_output()
+        .expect("wait for kbots binary output")
 }
 
 fn make_release_state(
@@ -185,15 +231,14 @@ async fn startup_auto_update_downloads_replaces_and_reexecs_real_binary() {
     let db_path = tmp.path().join("test.db");
 
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_path)
-            .args(["db", "migrate", "--db-path"])
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(["db", "migrate", "--db-path"])
             .arg(&db_path)
             .env(ENV_UPDATE_API_BASE, &base_url)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .expect("run kbots binary")
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
@@ -234,52 +279,48 @@ async fn startup_auto_update_respects_reexec_guard_and_opt_out_flags() {
 
     // 1. Loop guard: KBOTS_AUTO_UPDATE_REEXEC=1
     let db1 = tmp.path().join("guard.db");
-    let out1 = Command::new(&bin_path)
-        .args(["db", "migrate", "--db-path"])
+    let mut cmd1 = Command::new(&bin_path);
+    cmd1.args(["db", "migrate", "--db-path"])
         .arg(&db1)
         .env(ENV_UPDATE_API_BASE, &base_url)
         .env(ENV_UPDATE_REPO, "test/kbots")
         .env(ENV_REEXEC_GUARD, "1")
-        .env_remove(ENV_NO_AUTO_UPDATE)
-        .output()
-        .unwrap();
+        .env_remove(ENV_NO_AUTO_UPDATE);
+    let out1 = run_kbots_command(&mut cmd1);
     assert!(out1.status.success());
 
     // 2. CLI flag: --no-auto-update
     let db2 = tmp.path().join("flag.db");
-    let out2 = Command::new(&bin_path)
-        .args(["--no-auto-update", "db", "migrate", "--db-path"])
+    let mut cmd2 = Command::new(&bin_path);
+    cmd2.args(["--no-auto-update", "db", "migrate", "--db-path"])
         .arg(&db2)
         .env(ENV_UPDATE_API_BASE, &base_url)
         .env(ENV_UPDATE_REPO, "test/kbots")
         .env_remove(ENV_REEXEC_GUARD)
-        .env_remove(ENV_NO_AUTO_UPDATE)
-        .output()
-        .unwrap();
+        .env_remove(ENV_NO_AUTO_UPDATE);
+    let out2 = run_kbots_command(&mut cmd2);
     assert!(out2.status.success());
 
     // 3. Env var: KBOTS_NO_AUTO_UPDATE=1
     let db3 = tmp.path().join("env.db");
-    let out3 = Command::new(&bin_path)
-        .args(["db", "migrate", "--db-path"])
+    let mut cmd3 = Command::new(&bin_path);
+    cmd3.args(["db", "migrate", "--db-path"])
         .arg(&db3)
         .env(ENV_UPDATE_API_BASE, &base_url)
         .env(ENV_UPDATE_REPO, "test/kbots")
         .env(ENV_NO_AUTO_UPDATE, "1")
-        .env_remove(ENV_REEXEC_GUARD)
-        .output()
-        .unwrap();
+        .env_remove(ENV_REEXEC_GUARD);
+    let out3 = run_kbots_command(&mut cmd3);
     assert!(out3.status.success());
 
     // 4. OpenAPI subcommand must skip auto-update and emit clean JSON
-    let out4 = Command::new(&bin_path)
-        .arg("openapi")
+    let mut cmd4 = Command::new(&bin_path);
+    cmd4.arg("openapi")
         .env(ENV_UPDATE_API_BASE, &base_url)
         .env(ENV_UPDATE_REPO, "test/kbots")
         .env_remove(ENV_REEXEC_GUARD)
-        .env_remove(ENV_NO_AUTO_UPDATE)
-        .output()
-        .unwrap();
+        .env_remove(ENV_NO_AUTO_UPDATE);
+    let out4 = run_kbots_command(&mut cmd4);
     assert!(out4.status.success());
     let parsed: serde_json::Value =
         serde_json::from_slice(&out4.stdout).expect("openapi stdout must be pure valid JSON");
@@ -306,15 +347,14 @@ async fn startup_auto_update_skips_download_when_already_up_to_date() {
 
     let bin_clone = bin_path.clone();
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_clone)
-            .args(["db", "migrate", "--db-path"])
+        let mut cmd = Command::new(&bin_clone);
+        cmd.args(["db", "migrate", "--db-path"])
             .arg(&db_path)
             .env(ENV_UPDATE_API_BASE, &base_url)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .unwrap()
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
@@ -349,15 +389,14 @@ async fn checksum_mismatch_fails_open_on_startup_and_errors_on_explicit_update()
     let bin_clone = bin_path.clone();
     let base_clone = base_url.clone();
     let startup_out = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_clone)
-            .args(["db", "migrate", "--db-path"])
+        let mut cmd = Command::new(&bin_clone);
+        cmd.args(["db", "migrate", "--db-path"])
             .arg(&db_path)
             .env(ENV_UPDATE_API_BASE, &base_clone)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .unwrap()
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
@@ -371,14 +410,13 @@ async fn checksum_mismatch_fails_open_on_startup_and_errors_on_explicit_update()
     // Explicit `kbots update`: must fail loudly with checksum error.
     let bin_clone2 = bin_path.clone();
     let explicit_out = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_clone2)
-            .arg("update")
+        let mut cmd = Command::new(&bin_clone2);
+        cmd.arg("update")
             .env(ENV_UPDATE_API_BASE, &base_url)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .unwrap()
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
@@ -412,15 +450,14 @@ async fn startup_auto_update_fails_open_when_api_errors() {
     let db_path = tmp.path().join("ratelimit.db");
 
     let output = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_path)
-            .args(["db", "migrate", "--db-path"])
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(["db", "migrate", "--db-path"])
             .arg(&db_path)
             .env(ENV_UPDATE_API_BASE, &base_url)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .unwrap()
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
@@ -446,14 +483,13 @@ async fn update_subcommand_check_and_install_work_end_to_end() {
     let bin_clone = bin_path.clone();
     let base_clone = base_url.clone();
     let check_out = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_clone)
-            .args(["update", "--check"])
+        let mut cmd = Command::new(&bin_clone);
+        cmd.args(["update", "--check"])
             .env(ENV_UPDATE_API_BASE, &base_clone)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .unwrap()
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
@@ -470,14 +506,13 @@ async fn update_subcommand_check_and_install_work_end_to_end() {
     // 2. `kbots update` installs the new binary without re-executing
     let bin_clone2 = bin_path.clone();
     let install_out = tokio::task::spawn_blocking(move || {
-        Command::new(&bin_clone2)
-            .arg("update")
+        let mut cmd = Command::new(&bin_clone2);
+        cmd.arg("update")
             .env(ENV_UPDATE_API_BASE, &base_url)
             .env(ENV_UPDATE_REPO, "test/kbots")
             .env_remove(ENV_NO_AUTO_UPDATE)
-            .env_remove(ENV_REEXEC_GUARD)
-            .output()
-            .unwrap()
+            .env_remove(ENV_REEXEC_GUARD);
+        run_kbots_command(&mut cmd)
     })
     .await
     .unwrap();
