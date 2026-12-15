@@ -51,6 +51,7 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
     await page.getByTestId("nav-system").click();
   }
 
+  await page.getByTestId("system-settings-tab-members").click();
   await expect(page.getByTestId("workspace-users-section")).toBeVisible();
   await page
     .getByTestId("workspace-users-section")
@@ -98,8 +99,12 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   } else {
     await page.getByTestId("nav-system").click();
   }
-  await expect(page.getByTestId("change-password-form")).toBeVisible();
+  await expect(page.getByTestId("system-settings-tab-providers")).toHaveCount(0);
+  await expect(page.getByTestId("system-settings-tab-logs")).toHaveCount(0);
+  await expect(page.getByTestId("system-settings-tab-members")).toHaveCount(0);
   await expect(page.getByTestId("workspace-users-section")).toHaveCount(0);
+  await page.getByTestId("system-settings-tab-password").click();
+  await expect(page.getByTestId("change-password-form")).toBeVisible();
 
   // Verify API enforces 403 for member on owner-only endpoints (using authenticated page context)
   const usersRes = await page.request.get("/api/workspace/users");

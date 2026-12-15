@@ -13,6 +13,7 @@ import { WorkspaceShell } from "@/components/AppShell";
 import { BrandIcon } from "@/components/BrandIcon";
 import { useAuthStatus } from "@/hooks/useAuth";
 import { LoginPage, SetupPage } from "@/pages/AuthPages";
+import { isSystemSettingsTab, type SystemSettingsTab } from "@/pages/SystemSettingsPage";
 
 function RootLayout() {
   const location = useLocation();
@@ -99,8 +100,9 @@ function IntegrationsRouteComponent() {
 
 function SystemSettingsRouteComponent() {
   const { data: auth } = useAuthStatus();
+  const { tab } = systemSettingsRoute.useSearch();
   if (!auth?.authenticated) return null;
-  return <WorkspaceShell auth={auth} settingsView="system" />;
+  return <WorkspaceShell auth={auth} settingsView="system" systemSettingsTab={tab} />;
 }
 
 const rootRoute = createRootRoute({
@@ -140,6 +142,11 @@ const integrationsRoute = createRoute({
 const systemSettingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings/system",
+  validateSearch: (search: Record<string, unknown>): { tab?: SystemSettingsTab } => {
+    const tab =
+      typeof search.tab === "string" && isSystemSettingsTab(search.tab) ? search.tab : undefined;
+    return tab ? { tab } : {};
+  },
   component: SystemSettingsRouteComponent,
 });
 

@@ -38,7 +38,7 @@ import { Drawer, DrawerContent, DrawerTitle } from "@/components/ui/drawer";
 import { useTheme } from "@/hooks/useTheme";
 import { formatBotHarnessLabel } from "@/lib/harnessConfig";
 import { IntegrationsPage } from "@/pages/IntegrationsPage";
-import { SystemSettingsPage } from "@/pages/SystemSettingsPage";
+import { SystemSettingsPage, type SystemSettingsTab } from "@/pages/SystemSettingsPage";
 
 type RightTab = "computer" | "routines" | "memory";
 type MobileTab = "chat" | "computer" | "routines" | "settings";
@@ -75,6 +75,7 @@ interface WorkspaceShellProps {
   auth: AuthStatusResponse;
   routeBotId?: string;
   settingsView?: "integrations" | "system" | null;
+  systemSettingsTab?: SystemSettingsTab;
 }
 
 function useIsDesktop(): boolean {
@@ -95,6 +96,7 @@ export function WorkspaceShell({
   auth,
   routeBotId,
   settingsView = null,
+  systemSettingsTab,
 }: WorkspaceShellProps) {
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -224,6 +226,13 @@ export function WorkspaceShell({
     setEditingBot(bot);
     setBotDialogOpen(true);
     setDrawerOpen(false);
+  }
+
+  function openSystemSettings(tab?: SystemSettingsTab) {
+    void navigate({
+      to: "/settings/system",
+      search: tab && tab !== "runtime" ? { tab } : {},
+    });
   }
 
   const emulatorMode = Boolean(healthQuery.data?.emulator_mode);
@@ -590,7 +599,7 @@ export function WorkspaceShell({
             </div>
           ) : settingsView === "system" ? (
             <div className="flex-1 overflow-y-auto">
-              <SystemSettingsPage auth={auth} />
+              <SystemSettingsPage auth={auth} tab={systemSettingsTab} />
             </div>
           ) : !activeBot ? (
             emptyBotCard
@@ -601,7 +610,7 @@ export function WorkspaceShell({
                   bot={activeBot}
                   thread={activeThread}
                   onCreateThread={handleCreateThread}
-                  onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+                  onOpenSystemSettings={openSystemSettings}
                 />
               </div>
 
@@ -649,7 +658,7 @@ export function WorkspaceShell({
                     {rightTab === "computer" ? (
                       <ComputerPanel
                         botId={activeBot.id}
-                        onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+                        onOpenSystemSettings={() => openSystemSettings("runtime")}
                         onEditBot={() => openEditBot(activeBot)}
                       />
                     ) : rightTab === "routines" ? (
@@ -697,7 +706,7 @@ export function WorkspaceShell({
               </div>
               <div className="flex-1 overflow-y-auto">
                 {settingsView === "system" ? (
-                  <SystemSettingsPage auth={auth} />
+                  <SystemSettingsPage auth={auth} tab={systemSettingsTab} />
                 ) : (
                   <IntegrationsPage auth={auth} />
                 )}
@@ -710,12 +719,12 @@ export function WorkspaceShell({
               bot={activeBot}
               thread={activeThread}
               onCreateThread={handleCreateThread}
-              onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+              onOpenSystemSettings={openSystemSettings}
             />
           ) : mobileTab === "computer" ? (
             <ComputerPanel
               botId={activeBot.id}
-              onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+              onOpenSystemSettings={() => openSystemSettings("runtime")}
               onEditBot={() => openEditBot(activeBot)}
             />
           ) : (
@@ -869,7 +878,7 @@ export function WorkspaceShell({
         onOpenChange={setBotDialogOpen}
         editingBot={editingBot}
         emulatorMode={emulatorMode}
-        onOpenSystemSettings={() => void navigate({ to: "/settings/system" })}
+        onOpenSystemSettings={openSystemSettings}
         onSaved={(saved) => {
           void navigate({ to: "/bots/$botId", params: { botId: saved.id } });
           setMobileTab("chat");
