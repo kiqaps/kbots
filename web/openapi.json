@@ -3724,12 +3724,6 @@
               "type": "string"
             }
           },
-          "default_model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "enabled": {
             "type": "boolean"
           },
@@ -4486,12 +4480,6 @@
             "items": {
               "type": "string"
             }
-          },
-          "default_model": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "enabled": {
             "type": "boolean"
@@ -5961,12 +5949,6 @@
       "StartDeviceAuthRequest": {
         "type": "object",
         "properties": {
-          "default_model": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "is_default": {
             "type": [
               "boolean",
@@ -6222,12 +6204,6 @@
             "propertyNames": {
               "type": "string"
             }
-          },
-          "default_model": {
-            "type": [
-              "string",
-              "null"
-            ]
           },
           "enabled": {
             "type": [

@@ -563,7 +563,6 @@ const MOCK_PROVIDERS = [
     enabled: true,
     base_url: "https://api.openai.com/v1",
     api_mode: "chat",
-    default_model: "gpt-4o-mini",
     has_api_key: true,
     has_custom_headers: true,
     custom_header_keys: ["X-Gateway-Key"],
@@ -584,7 +583,6 @@ const MOCK_PROVIDERS = [
     enabled: true,
     base_url: null,
     api_mode: null,
-    default_model: "gpt-5.4",
     has_api_key: false,
     has_custom_headers: false,
     custom_header_keys: [],
@@ -692,7 +690,7 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await expect(page.locator('label[for="bot-model"]')).toHaveText("Model *");
   const modelInput = page.getByTestId("bot-model-combobox");
   await expect(modelInput).toHaveAttribute("required", "");
-  await expect(modelInput).toHaveValue("gpt-4o-mini");
+  await expect(modelInput).toHaveValue("claude-3.5-sonnet");
   await expect(page.getByTestId("bot-model-count")).toContainText("4 models");
   expect(discoverPayloads.some((p) => p.provider_id === "prov_compat_1")).toBe(true);
 
@@ -704,7 +702,7 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
 
   // Filterable combobox shows discovered models and filters as user types
   await page.getByTestId("bot-provider-select").selectOption("prov_compat_1");
-  await expect(modelInput).toHaveValue("gpt-4o-mini");
+  await expect(modelInput).toHaveValue("claude-3.5-sonnet");
   await page.getByTestId("bot-model-trigger").click();
   await expect(page.getByTestId("bot-model-listbox")).toBeVisible();
   // Opening combobox with pre-selected value still shows all discovered models
@@ -753,23 +751,23 @@ test("bot form dialog & system settings: Rig provider selection, sampling rules,
   await page.getByTestId("bot-provider-select").selectOption("prov_oauth_1");
   await expect(page.getByTestId("compatible-sampling-fields")).toHaveCount(0);
   await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
-  await expect(modelInput).toHaveValue("gpt-5.4");
+  await expect(modelInput).toHaveValue("gpt-5.3-codex");
   await expect(page.getByTestId("bot-model-count")).toContainText("3 models");
   expect(discoverPayloads.some((p) => p.provider_id === "prov_oauth_1")).toBe(true);
 
-  // Filter OAuth models via combobox and pick gpt-5.3-codex
-  await modelInput.fill("codex");
-  await expect(page.getByTestId("bot-model-option-gpt-5.3-codex")).toBeVisible();
-  await expect(page.getByTestId("bot-model-option-gpt-5.4")).toHaveCount(0);
-  await page.getByTestId("bot-model-option-gpt-5.3-codex").click();
-  await expect(modelInput).toHaveValue("gpt-5.3-codex");
+  // Filter OAuth models via combobox and pick gpt-5.4
+  await modelInput.fill("5.4");
+  await expect(page.getByTestId("bot-model-option-gpt-5.4")).toBeVisible();
+  await expect(page.getByTestId("bot-model-option-gpt-5.3-codex")).toHaveCount(0);
+  await page.getByTestId("bot-model-option-gpt-5.4").click();
+  await expect(modelInput).toHaveValue("gpt-5.4");
 
   await page.getByTestId("bot-form").locator('button[type="submit"]').click();
   await expect(page.getByTestId("bot-form")).toHaveCount(0);
 
   await openEditBotDialog(page, isMobile, botName);
   await expect(page.getByTestId("bot-provider-select")).toHaveValue("prov_oauth_1");
-  await expect(modelInput).toHaveValue("gpt-5.3-codex");
+  await expect(modelInput).toHaveValue("gpt-5.4");
   await expect(page.getByTestId("oauth-sampling-hidden-note")).toBeVisible();
   await page.getByTestId("bot-form").getByRole("button", { name: "Cancel" }).click();
 

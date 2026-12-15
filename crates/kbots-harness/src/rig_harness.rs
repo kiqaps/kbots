@@ -15,7 +15,6 @@ use rig::completion::{Effort, GenerationOptions, OnUnsupported, Reasoning};
 use rig::effect::HandlerKey;
 use rig::handlers::Handlers;
 use rig::message::{Message, ToolResultContent};
-use rig::providers::chatgpt;
 use rig::streaming::{Item, StreamEvent};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -498,26 +497,16 @@ fn resolve_model_name(
     let explicit = req_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| cfg_model.map(str::trim).filter(|s| !s.is_empty()))
-        .or_else(|| {
-            provider
-                .default_model()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| cfg_model.map(str::trim).filter(|s| !s.is_empty()));
 
     if let Some(m) = explicit {
         return Ok(m.to_string());
     }
 
-    match provider {
-        ResolvedLlmProvider::OpenAiOAuth { .. } => Ok(chatgpt::DEFAULT_MODEL.to_string()),
-        ResolvedLlmProvider::OpenAiCompatible { name, .. } => {
-            Err(CoreError::InvalidInput(format!(
-                "No model specified for bot or provider '{name}'. Set a default model on the provider or select a model in Bot Settings."
-            )))
-        }
-    }
+    Err(CoreError::InvalidInput(format!(
+        "No model specified for bot (provider '{}'). Select a model in Bot Settings.",
+        provider.name()
+    )))
 }
 
 fn parse_reasoning_effort(raw: &str) -> Option<Effort> {

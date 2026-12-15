@@ -207,6 +207,23 @@ impl StreamableHttpMcpClient {
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
+
+    /// Best-effort MCP Streamable-HTTP session termination (`DELETE` with `Mcp-Session-Id`).
+    pub async fn close(&mut self) {
+        if self.session_id.is_none() {
+            return;
+        }
+        if let Ok(headers) = self.build_headers() {
+            let _ = self
+                .http
+                .delete(&self.url)
+                .headers(headers)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+        }
+        self.session_id = None;
+    }
 }
 
 fn parse_sse_json_rpc(body: &str) -> Result<Value> {

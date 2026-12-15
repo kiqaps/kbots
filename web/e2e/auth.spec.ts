@@ -80,32 +80,14 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   await assertNoHorizontalOverflow(page);
   await page.getByTestId("onboarding-tab-compatible").click();
 
-  // Fill OpenAI-compatible provider details, run model discovery, pick from combobox & complete onboarding
+  // Fill OpenAI-compatible provider details, run model discovery & verify no per-provider default model field exists
   await page.getByTestId("onboarding-provider-name").fill("Acme OpenAI");
   await page.getByTestId("onboarding-base-url").fill("https://api.openai.com/v1");
   await page.getByTestId("onboarding-api-key").fill("sk-e2e-test-key");
-  await page.getByTestId("discover-models-btn").click();
+  await expect(page.getByTestId("onboarding-model-combobox")).toHaveCount(0);
+  await page.getByTestId("discover-title-models-btn").click();
 
-  const modelCombobox = page.getByTestId("onboarding-model-combobox");
-  await expect(modelCombobox).toBeVisible();
   await expect(page.getByTestId("model-discovery-status")).toContainText("3 models available");
-  await expect(page.getByTestId("onboarding-model-combobox-count")).toContainText("3 models");
-  await expect(modelCombobox).toHaveValue("gpt-4o");
-
-  // Opening combobox with pre-selected value still shows all discovered models, and typing filters live
-  await page.getByTestId("onboarding-model-combobox-trigger").click();
-  await expect(page.getByTestId("onboarding-model-combobox-listbox")).toBeVisible();
-  await expect(page.getByTestId("onboarding-model-combobox-option-gpt-4o")).toBeVisible();
-  await expect(page.getByTestId("onboarding-model-combobox-option-o3-mini")).toBeVisible();
-  await modelCombobox.fill("o3");
-  await expect(page.getByTestId("onboarding-model-combobox-option-o3-mini")).toBeVisible();
-  await expect(page.getByTestId("onboarding-model-combobox-option-gpt-4o")).toHaveCount(0);
-  await page.getByTestId("onboarding-model-combobox-option-o3-mini").click();
-  await expect(modelCombobox).toHaveValue("o3-mini");
-
-  await page.getByTestId("onboarding-model-combobox-trigger").click();
-  await page.getByTestId("onboarding-model-combobox-option-gpt-4o").click();
-  await expect(modelCombobox).toHaveValue("gpt-4o");
 
   // Thread Title Generation model is required: submitting without selecting one stays on /setup with an alert
   const titleModelCombobox = page.getByTestId("onboarding-title-model-combobox");
@@ -118,9 +100,12 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
     "Select at least one model to generate thread titles",
   );
 
-  // Filter and select a dedicated model for generating thread titles via combobox and complete onboarding
-  await titleModelCombobox.fill("4o-mini");
+  // Opening combobox shows all discovered models, and typing filters live
+  await page.getByTestId("onboarding-title-model-combobox-trigger").click();
   await expect(page.getByTestId("onboarding-title-model-combobox-listbox")).toBeVisible();
+  await expect(page.getByTestId("onboarding-title-model-combobox-option-gpt-4o")).toBeVisible();
+  await expect(page.getByTestId("onboarding-title-model-combobox-option-o3-mini")).toBeVisible();
+  await titleModelCombobox.fill("4o-mini");
   await expect(page.getByTestId("onboarding-title-model-combobox-option-gpt-4o-mini")).toBeVisible();
   await expect(page.getByTestId("onboarding-title-model-combobox-option-gpt-4o")).toHaveCount(0);
   await page.getByTestId("onboarding-title-model-combobox-option-gpt-4o-mini").click();
@@ -147,7 +132,6 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   await page.getByTestId("system-settings-tab-providers").click();
   await expect(page.getByTestId("llm-providers-section")).toBeVisible();
   await expect(page.getByTestId("llm-providers-list")).toContainText("Acme OpenAI");
-  await expect(page.getByTestId("llm-providers-list")).toContainText("gpt-4o");
 
   // Verify Thread Title Generation settings card displays the onboarding selection and allows updating it
   await expect(page.getByTestId("thread-title-settings-card")).toBeVisible();
@@ -165,8 +149,7 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   await expect(page.getByTestId("thread-title-saved-msg")).toBeVisible();
   await expect(page.getByTestId("thread-title-current-config")).toContainText("gpt-5.4-mini");
 
-  // Verify OpenAI OAuth Device Code flow auto-discovers models and presents dropdown in System Settings
-  let oauthUpdatedModel: string | null = null;
+  // Verify OpenAI OAuth Device Code flow connects cleanly in System Settings without per-provider default model
   await page.route("**/api/providers/openai-oauth/device/start", async (route) => {
     await route.fulfill({
       status: 200,
@@ -195,7 +178,6 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
           enabled: true,
           base_url: null,
           api_mode: null,
-          default_model: "gpt-5.4",
           has_api_key: false,
           has_custom_headers: false,
           custom_header_keys: [],
@@ -210,51 +192,13 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
       }),
     });
   });
-  await page.route("**/api/providers/prov_oauth_e2e", async (route) => {
-    const body = route.request().postDataJSON() as { default_model?: string };
-    oauthUpdatedModel = body?.default_model ?? null;
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        id: "prov_oauth_e2e",
-        workspace_id: "ws_e2e",
-        kind: "openai_oauth",
-        name: "OpenAI ChatGPT",
-        is_default: false,
-        enabled: true,
-        base_url: null,
-        api_mode: null,
-        default_model: oauthUpdatedModel,
-        has_api_key: false,
-        has_custom_headers: false,
-        custom_header_keys: [],
-        oauth_connected: true,
-        oauth_account_id: "acct_e2e",
-        oauth_email: "owner@acme.local",
-        oauth_plan_type: "plus",
-        oauth_expires_at: new Date(Date.now() + 86_400_000).toISOString(),
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }),
-    });
-  });
 
   await page.getByTestId("connect-openai-oauth-btn").click();
   await page.getByTestId("start-device-flow-btn").click();
   await expect(page.getByTestId("oauth-device-connected")).toBeVisible({ timeout: 10_000 });
-  const oauthModelCombobox = page.getByTestId("oauth-connected-model-combobox");
-  await expect(oauthModelCombobox).toBeVisible();
-  await expect(oauthModelCombobox).toHaveValue("gpt-5.4");
-  await expect(page.getByTestId("oauth-connected-model-combobox-count")).toContainText("3 models");
-  await oauthModelCombobox.fill("codex");
-  await expect(page.getByTestId("oauth-connected-model-combobox-option-gpt-5.3-codex")).toBeVisible();
-  await expect(page.getByTestId("oauth-connected-model-combobox-option-gpt-5.4")).toHaveCount(0);
-  await page.getByTestId("oauth-connected-model-combobox-option-gpt-5.3-codex").click();
-  await expect(oauthModelCombobox).toHaveValue("gpt-5.3-codex");
+  await expect(page.getByTestId("oauth-connected-model-combobox")).toHaveCount(0);
   await page.getByTestId("oauth-connected-done-btn").click();
   await expect(page.getByTestId("oauth-device-dialog")).toHaveCount(0);
-  expect(oauthUpdatedModel).toBe("gpt-5.3-codex");
 
   await page.getByTestId("system-settings-tab-members").click();
   await expect(page.getByTestId("workspace-users-section")).toBeVisible();

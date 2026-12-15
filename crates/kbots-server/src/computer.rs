@@ -79,6 +79,7 @@ pub async fn stop_sandbox(
     // Cancel active agent turns before stopping the container
     state.turns.cancel_bot_turns(&bot_id).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    state.cua_mcp.evict_bot(&bot_id).await;
     state
         .sandboxes
         .stop_bot_sandbox(&auth.workspace_id, &bot_id)
@@ -106,6 +107,7 @@ pub async fn restart_sandbox(
     // Cancel active agent turns before restarting
     state.turns.cancel_bot_turns(&bot_id).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    state.cua_mcp.evict_bot(&bot_id).await;
     let _ = state
         .sandboxes
         .restart_bot_sandbox(&auth.workspace_id, &bot_id)

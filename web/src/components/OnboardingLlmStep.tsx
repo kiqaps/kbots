@@ -104,10 +104,7 @@ export function OnboardingLlmStep({
   const [compatBaseUrl, setCompatBaseUrl] = useState("https://api.openai.com/v1");
   const [compatApiMode, setCompatApiMode] = useState<OpenAiApiMode>("chat");
   const [compatApiKey, setCompatApiKey] = useState("");
-  const [compatModel, setCompatModel] = useState("");
   const [compatTitleModel, setCompatTitleModel] = useState("");
-  const [compatProbeResult, setCompatProbeResult] = useState<ProviderProbeResult | null>(null);
-  const [compatDiscovering, setCompatDiscovering] = useState(false);
   const [createdCompatProviderId, setCreatedCompatProviderId] = useState<string | null>(null);
   const [headersExpanded, setHeadersExpanded] = useState(false);
   const [headerRows, setHeaderRows] = useState<HeaderRow[]>([]);
@@ -116,10 +113,7 @@ export function OnboardingLlmStep({
 
   // OpenAI OAuth Device-Code state
   const [oauthName, setOauthName] = useState("OpenAI ChatGPT");
-  const [oauthModel, setOauthModel] = useState("");
   const [oauthTitleModel, setOauthTitleModel] = useState("");
-  const [oauthProbeResult, setOauthProbeResult] = useState<ProviderProbeResult | null>(null);
-  const [oauthDiscovering, setOauthDiscovering] = useState(false);
   const [oauthStarting, setOauthStarting] = useState(false);
   const [oauthSession, setOauthSession] = useState<StartDeviceAuthResponse | null>(null);
   const [oauthStatus, setOauthStatus] = useState<
@@ -253,10 +247,6 @@ export function OnboardingLlmStep({
       setCompatError("Base URL is required.");
       return;
     }
-    if (!compatModel.trim()) {
-      setCompatError("Select a discovered model or enter a default model ID to continue.");
-      return;
-    }
     if (!compatTitleModel.trim()) {
       setCompatError("Select at least one model to generate thread titles.");
       return;
@@ -273,7 +263,6 @@ export function OnboardingLlmStep({
             name: compatName.trim(),
             base_url: compatBaseUrl.trim(),
             api_mode: compatApiMode,
-            default_model: compatModel.trim(),
             api_key: compatApiKey.trim() || undefined,
             custom_headers: Object.keys(headersRecord).length > 0 ? headersRecord : undefined,
             is_default: true,
@@ -368,13 +357,11 @@ export function OnboardingLlmStep({
           return;
         }
         if (data.status === "connected" && data.provider) {
-          // Hold automatic redirect while the user discovers and picks their models.
+          // Hold automatic redirect while the user discovers and picks their thread title model.
           onHoldRedirectChange(true);
           setConnectedProvider(data.provider);
           setOauthName(data.provider.name);
-          setOauthModel(data.provider.default_model ?? "");
           setOauthTitleModel("");
-          setOauthProbeResult(null);
           setOauthStatus("connected");
           await qc.invalidateQueries({ queryKey: ["providers"] });
           await qc.invalidateQueries({ queryKey: ["system", "harnesses"] });
@@ -400,10 +387,6 @@ export function OnboardingLlmStep({
     e.preventDefault();
     if (!connectedProvider) return;
     setOauthError(null);
-    if (!oauthModel.trim()) {
-      setOauthError("Select a discovered model or enter a default model ID to continue.");
-      return;
-    }
     if (!oauthTitleModel.trim()) {
       setOauthError("Select at least one model to generate thread titles.");
       return;
@@ -414,13 +397,12 @@ export function OnboardingLlmStep({
         params: { path: { id: connectedProvider.id } },
         body: {
           name: oauthName.trim() || connectedProvider.name,
-          default_model: oauthModel.trim(),
           is_default: true,
           enabled: true,
         },
       });
       if (error) {
-        setOauthError(await extractErrorMessage(error, "Failed to save default model"));
+        setOauthError(await extractErrorMessage(error, "Failed to save provider settings"));
         return;
       }
 
@@ -461,7 +443,6 @@ export function OnboardingLlmStep({
   }
 
   const showExistingTab = usableProviders.length > 0 && oauthStatus !== "connected";
-  const selectedExistingProvider = usableProviders.find((p) => p.id === existingProviderId) ?? null;
 
   return (
     <div className="space-y-4" data-testid="onboarding-llm-step">
@@ -584,19 +565,6 @@ export function OnboardingLlmStep({
             discoverDisabled={!existingProviderId}
             autoDiscoverKey={existingProviderId || null}
             resetKey={existingProviderId}
-            actionSlot={
-              selectedExistingProvider?.default_model &&
-              existingTitleModel.trim() !== selectedExistingProvider.default_model ? (
-                <button
-                  type="button"
-                  className="text-[11px] text-primary hover:underline cursor-pointer"
-                  data-testid="use-default-for-title-btn"
-                  onClick={() => setExistingTitleModel(selectedExistingProvider.default_model ?? "")}
-                >
-                  Use default ({selectedExistingProvider.default_model})
-                </button>
-              ) : null
-            }
             inputTestId="onboarding-title-model-combobox"
             discoverButtonTestId="discover-title-models-btn"
           />
@@ -646,7 +614,6 @@ export function OnboardingLlmStep({
                   setCompatName(preset.name);
                   setCompatBaseUrl(preset.baseUrl);
                   setCompatApiMode(preset.apiMode);
-                  setCompatProbeResult(null);
                   setCreatedCompatProviderId(null);
                 }}
               >
@@ -798,23 +765,6 @@ export function OnboardingLlmStep({
             ) : null}
           </div>
 
-          <ModelSelectorField
-            id="onboarding-compatible-model"
-            label="Default Model"
-            value={compatModel}
-            onChange={setCompatModel}
-            placeholder="Click Discover Models or enter a model ID (e.g. gpt-4o)"
-            selectPlaceholder="Search or select a default model..."
-            required
-            onDiscover={handleDiscoverCompatible}
-            onProbeResult={setCompatProbeResult}
-            onLoadingChange={setCompatDiscovering}
-            discoverDisabled={!compatBaseUrl.trim()}
-            resetKey={compatBaseUrl.trim()}
-            inputTestId="onboarding-model-combobox"
-            discoverButtonTestId="discover-models-btn"
-          />
-
           <div className="rounded-lg border bg-muted/20 p-3 space-y-1.5">
             <ModelSelectorField
               id="onboarding-compatible-title-model"
@@ -822,32 +772,13 @@ export function OnboardingLlmStep({
               helperText="Required. Used to automatically generate concise titles for new chat threads (a fast, lightweight model works best)."
               value={compatTitleModel}
               onChange={setCompatTitleModel}
-              placeholder="Search or enter a model ID (e.g. gpt-4o-mini)"
+              placeholder="Click Discover Models or enter a model ID (e.g. gpt-4o-mini)"
               selectPlaceholder="Search or select a model for thread titles..."
               required
               autoSelectFirst={false}
               onDiscover={handleDiscoverCompatible}
-              externalProbeResult={compatProbeResult}
-              onProbeResult={setCompatProbeResult}
-              externalLoading={compatDiscovering}
-              hideDiscoverButton={Boolean(
-                compatProbeResult?.ok && compatProbeResult.models.length > 0,
-              )}
-              hideStatusBanner={Boolean(compatProbeResult)}
               discoverDisabled={!compatBaseUrl.trim()}
               resetKey={compatBaseUrl.trim()}
-              actionSlot={
-                compatModel.trim() && compatTitleModel.trim() !== compatModel.trim() ? (
-                  <button
-                    type="button"
-                    className="text-[11px] text-primary hover:underline cursor-pointer"
-                    data-testid="use-default-for-title-btn"
-                    onClick={() => setCompatTitleModel(compatModel.trim())}
-                  >
-                    Use default ({compatModel.trim()})
-                  </button>
-                ) : null
-              }
               inputTestId="onboarding-title-model-combobox"
               discoverButtonTestId="discover-title-models-btn"
             />
@@ -895,7 +826,7 @@ export function OnboardingLlmStep({
               <p className="text-xs text-muted-foreground">
                 Sign in with your ChatGPT Plus / Pro / Team / Enterprise subscription via OAuth 2.0
                 Device Code — works seamlessly on remote and headless servers. Once connected, you
-                can discover and select your default model and thread title generation model.
+                can discover and select your thread title generation model.
               </p>
               <div className="space-y-1">
                 <label
@@ -1016,23 +947,6 @@ export function OnboardingLlmStep({
                 </div>
               </div>
 
-              <ModelSelectorField
-                id="onboarding-oauth-model"
-                label="Default Model"
-                value={oauthModel}
-                onChange={setOauthModel}
-                placeholder="gpt-5.4"
-                selectPlaceholder="Search or select a default model..."
-                required
-                onDiscover={handleDiscoverOAuth}
-                onProbeResult={setOauthProbeResult}
-                onLoadingChange={setOauthDiscovering}
-                preferredDefault={connectedProvider.default_model}
-                autoDiscoverKey={connectedProvider.id}
-                inputTestId="onboarding-model-combobox"
-                discoverButtonTestId="discover-models-btn"
-              />
-
               <div className="rounded-lg border bg-muted/20 p-3 space-y-1.5">
                 <ModelSelectorField
                   id="onboarding-oauth-title-model"
@@ -1045,25 +959,7 @@ export function OnboardingLlmStep({
                   required
                   autoSelectFirst={false}
                   onDiscover={handleDiscoverOAuth}
-                  externalProbeResult={oauthProbeResult}
-                  onProbeResult={setOauthProbeResult}
-                  externalLoading={oauthDiscovering}
-                  hideDiscoverButton={Boolean(
-                    oauthProbeResult?.ok && oauthProbeResult.models.length > 0,
-                  )}
-                  hideStatusBanner={Boolean(oauthProbeResult)}
-                  actionSlot={
-                    oauthModel.trim() && oauthTitleModel.trim() !== oauthModel.trim() ? (
-                      <button
-                        type="button"
-                        className="text-[11px] text-primary hover:underline cursor-pointer"
-                        data-testid="oauth-use-default-for-title-btn"
-                        onClick={() => setOauthTitleModel(oauthModel.trim())}
-                      >
-                        Use default ({oauthModel.trim()})
-                      </button>
-                    ) : null
-                  }
+                  autoDiscoverKey={connectedProvider.id}
                   inputTestId="onboarding-title-model-combobox"
                   discoverButtonTestId="discover-title-models-btn"
                 />
@@ -1078,11 +974,11 @@ export function OnboardingLlmStep({
                 {oauthSaving ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Saving Models...
+                    Saving Model...
                   </>
                 ) : (
                   <>
-                    Save Models &amp; Enter Workspace
+                    Save Model &amp; Enter Workspace
                     <ArrowRight className="h-4 w-4" />
                   </>
                 )}

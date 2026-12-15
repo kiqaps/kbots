@@ -611,6 +611,25 @@ impl SandboxManager {
         drop(removed);
     }
 
+    /// Synchronously releases a lazy Computer lease for a single `(turn_id, bot_id)` pair
+    /// without bumping activity timestamps (e.g. when an agent explicitly powers off its own Computer).
+    pub fn release_turn_lease_for_bot(&self, turn_id: &str, bot_id: &str) {
+        let mut removed = {
+            let mut guard = self.turn_leases.lock().unwrap_or_else(|e| e.into_inner());
+            let lease = guard
+                .get_mut(turn_id)
+                .and_then(|per_turn| per_turn.remove(bot_id));
+            if guard.get(turn_id).is_some_and(|m| m.is_empty()) {
+                guard.remove(turn_id);
+            }
+            lease
+        };
+        if let Some(ref mut lease) = removed {
+            lease.touch_on_drop = false;
+        }
+        drop(removed);
+    }
+
     pub async fn stop_bot_sandbox(&self, workspace_id: &str, bot_id: &str) -> Result<()> {
         let lock = self.bot_lock(bot_id).await;
         let _guard = lock.lock().await;

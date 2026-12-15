@@ -257,7 +257,6 @@ async fn provider_crud_encryption_at_rest_adr004_guardrail_and_system_probe() {
                         "name": "Gateway Primary",
                         "base_url": mock_v1,
                         "api_mode": "chat",
-                        "default_model": "gpt-mock",
                         "api_key": "sk-test-secret-key-999",
                         "custom_headers": { "X-Proxy-Secret": "hdr-secret-42" },
                         "is_default": true,
@@ -753,7 +752,6 @@ async fn openai_oauth_device_code_poll_reconnect_and_disconnect() {
                 .body(Body::from(
                     json!({
                         "name": "ChatGPT Sub",
-                        "default_model": "gpt-5.4",
                         "is_default": true
                     })
                     .to_string(),
@@ -975,7 +973,6 @@ async fn rig_end_to_end_chat_mcp_tools_metrics_thinking_and_routine_run() {
             "name": "Mock OpenAI Rig",
             "base_url": mock_v1,
             "api_mode": "chat",
-            "default_model": "gpt-mock",
             "api_key": "sk-e2e-mock-key-123",
             "is_default": true
         }))
@@ -1487,7 +1484,6 @@ async fn rig_bot_requires_harness_model_and_member_can_discover_saved_provider_m
                             "name": "Workspace OpenAI",
                             "base_url": mock_v1,
                             "api_mode": "chat",
-                            "default_model": "gpt-4o-mini",
                             "api_key": "sk-member-discover-secret",
                             "is_default": true,
                             "enabled": true
@@ -1744,7 +1740,6 @@ async fn automatic_thread_title_generation_uses_configured_model_and_emits_sse()
                             "name": "Title Test Gateway",
                             "base_url": mock_v1,
                             "api_mode": "chat",
-                            "default_model": "chat-main-model",
                             "is_default": true,
                             "enabled": true
                         })

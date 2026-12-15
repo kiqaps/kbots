@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use utoipa::ToSchema;
 
 const MAX_SANDBOX_FILE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -939,10 +939,19 @@ enum DockerBackend {
     Auto,
 }
 
+struct CachedDockerMcpClient {
+    mcp_url: String,
+    cua_env_token: String,
+    client: StreamableHttpMcpClient,
+}
+
+type DockerMcpSlot = Arc<AsyncMutex<Option<CachedDockerMcpClient>>>;
+
 pub struct DockerCuaProvider {
     backend: DockerBackend,
     http: reqwest::Client,
     pull_tracker: Arc<ImagePullTracker>,
+    mcp_clients: AsyncMutex<HashMap<String, DockerMcpSlot>>,
 }
 
 impl DockerCuaProvider {
@@ -966,6 +975,7 @@ impl DockerCuaProvider {
             backend: DockerBackend::Fixed { docker, endpoint },
             http,
             pull_tracker: global_pull_tracker(),
+            mcp_clients: AsyncMutex::new(HashMap::new()),
         })
     }
 
@@ -976,6 +986,7 @@ impl DockerCuaProvider {
             backend: DockerBackend::Fixed { docker, endpoint },
             http,
             pull_tracker: Arc::new(ImagePullTracker::default()),
+            mcp_clients: AsyncMutex::new(HashMap::new()),
         })
     }
 
@@ -988,6 +999,7 @@ impl DockerCuaProvider {
             backend: DockerBackend::Auto,
             http,
             pull_tracker: global_pull_tracker(),
+            mcp_clients: AsyncMutex::new(HashMap::new()),
         })
     }
 
@@ -1364,6 +1376,7 @@ impl DockerCuaProvider {
             if let Ok(mut client) = StreamableHttpMcpClient::new(mcp_url.clone(), headers)
                 && client.initialize().await.is_ok()
             {
+                client.close().await;
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1453,6 +1466,84 @@ impl DockerCuaProvider {
         let mut client = StreamableHttpMcpClient::new(handle.mcp_url.clone(), headers)?;
         client.initialize().await?;
         Ok(client)
+    }
+
+    async fn mcp_slot(&self, external_id: &str) -> DockerMcpSlot {
+        let mut guard = self.mcp_clients.lock().await;
+        guard
+            .entry(external_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .clone()
+    }
+
+    async fn evict_mcp_client(&self, external_id: &str) {
+        let slot = self.mcp_clients.lock().await.remove(external_id);
+        if let Some(slot) = slot
+            && let Some(mut cached) = slot.lock().await.take()
+        {
+            cached.client.close().await;
+        }
+    }
+
+    /// Calls a Cua MCP tool reusing a persistent per-container session (avoiding leaking
+    /// `mcp_stdio` sessions on every screenshot/input), reconnecting once if the session went stale.
+    async fn call_cua_tool_pooled(
+        &self,
+        handle: &SandboxHandle,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value> {
+        let slot = self.mcp_slot(&handle.external_id).await;
+        let mut guard = slot.lock().await;
+
+        let needs_reconnect = match guard.as_ref() {
+            Some(c) => c.mcp_url != handle.mcp_url || c.cua_env_token != handle.cua_env_token,
+            None => true,
+        };
+        if needs_reconnect {
+            if let Some(mut stale) = guard.take() {
+                stale.client.close().await;
+            }
+            let client = self.mcp_client(handle).await?;
+            *guard = Some(CachedDockerMcpClient {
+                mcp_url: handle.mcp_url.clone(),
+                cua_env_token: handle.cua_env_token.clone(),
+                client,
+            });
+        }
+
+        let res = guard
+            .as_mut()
+            .expect("cached MCP client initialized")
+            .client
+            .call_tool(tool, args.clone())
+            .await;
+
+        match res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                let is_session_err = (lower.contains("http 404")
+                    || lower.contains("http 400")
+                    || lower.contains("mcp error"))
+                    && (lower.contains("session") || lower.contains("not initialized"));
+                *guard = None;
+                if is_session_err {
+                    let mut fresh = self.mcp_client(handle).await?;
+                    let retry = fresh.call_tool(tool, args).await;
+                    if retry.is_ok() {
+                        *guard = Some(CachedDockerMcpClient {
+                            mcp_url: handle.mcp_url.clone(),
+                            cua_env_token: handle.cua_env_token.clone(),
+                            client: fresh,
+                        });
+                    }
+                    retry
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     /// Lists all `kbots.managed=true` containers (useful for orphan reconciliation on boot).
@@ -1585,6 +1676,7 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn stop(&self, external_id: &str) -> Result<()> {
+        self.evict_mcp_client(external_id).await;
         if let Ok((docker, _)) = self.resolve_client() {
             let _ = docker
                 .stop_container(external_id, Some(StopContainerOptions { t: 5 }))
@@ -1594,6 +1686,7 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn pause(&self, external_id: &str) -> Result<()> {
+        self.evict_mcp_client(external_id).await;
         if let Ok((docker, _)) = self.resolve_client() {
             let _ = docker.pause_container(external_id).await;
         }
@@ -1601,6 +1694,7 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn destroy(&self, external_id: &str) -> Result<()> {
+        self.evict_mcp_client(external_id).await;
         if let Ok((docker, _)) = self.resolve_client() {
             let _ = docker
                 .remove_container(
@@ -1660,8 +1754,9 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn screenshot(&self, handle: &SandboxHandle) -> Result<Vec<u8>> {
-        let mut client = self.mcp_client(handle).await?;
-        let res = client.call_tool("get_desktop_state", json!({})).await?;
+        let res = self
+            .call_cua_tool_pooled(handle, "get_desktop_state", json!({}))
+            .await?;
         if let Some(arr) = res.get("content").and_then(|v| v.as_array()) {
             for item in arr {
                 if item.get("type").and_then(|v| v.as_str()) == Some("image")
@@ -1681,33 +1776,38 @@ impl SandboxProvider for DockerCuaProvider {
     }
 
     async fn send_input(&self, handle: &SandboxHandle, input: DesktopInput) -> Result<()> {
-        let mut client = self.mcp_client(handle).await?;
         match input {
             DesktopInput::Click { x, y, .. } => {
-                client
-                    .call_tool("click", json!({ "x": x, "y": y, "scope": "desktop" }))
-                    .await?;
+                self.call_cua_tool_pooled(
+                    handle,
+                    "click",
+                    json!({ "x": x, "y": y, "scope": "desktop" }),
+                )
+                .await?;
             }
             DesktopInput::DoubleClick { x, y } => {
-                client
-                    .call_tool(
-                        "double_click",
-                        json!({ "x": x, "y": y, "scope": "desktop" }),
-                    )
-                    .await?;
+                self.call_cua_tool_pooled(
+                    handle,
+                    "double_click",
+                    json!({ "x": x, "y": y, "scope": "desktop" }),
+                )
+                .await?;
             }
             DesktopInput::RightClick { x, y } => {
-                client
-                    .call_tool("right_click", json!({ "x": x, "y": y, "scope": "desktop" }))
-                    .await?;
+                self.call_cua_tool_pooled(
+                    handle,
+                    "right_click",
+                    json!({ "x": x, "y": y, "scope": "desktop" }),
+                )
+                .await?;
             }
             DesktopInput::TypeText { text } => {
-                client
-                    .call_tool("type_text", json!({ "text": text }))
+                self.call_cua_tool_pooled(handle, "type_text", json!({ "text": text }))
                     .await?;
             }
             DesktopInput::PressKey { key } => {
-                client.call_tool("press_key", json!({ "key": key })).await?;
+                self.call_cua_tool_pooled(handle, "press_key", json!({ "key": key }))
+                    .await?;
             }
         }
         Ok(())

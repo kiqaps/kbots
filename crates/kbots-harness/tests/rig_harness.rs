@@ -500,7 +500,6 @@ async fn openai_compatible_chat_and_responses_streaming_tools_usage_errors_timeo
     let compat_cfg = OpenAiCompatibleConfig {
         base_url: base_url.clone(),
         api_mode: OpenAiApiMode::Chat,
-        default_model: Some("mock-gpt-chat".to_string()),
     };
     let compat_secrets_keyless = OpenAiCompatibleSecrets {
         api_key: None,
@@ -556,7 +555,10 @@ for line in sys.stdin:
         Arc::clone(&cipher),
         Arc::clone(&oauth),
         &ws.id,
-        RigBotHarnessConfig::default(),
+        RigBotHarnessConfig {
+            model: Some("mock-gpt-chat".to_string()),
+            ..Default::default()
+        },
     );
 
     let mut req = make_turn_request(
@@ -704,7 +706,6 @@ for line in sys.stdin:
         &OpenAiCompatibleConfig {
             base_url: bad_auth_url,
             api_mode: OpenAiApiMode::Chat,
-            default_model: Some("m".into()),
         },
         &OpenAiCompatibleSecrets::default(),
         None,
@@ -726,7 +727,6 @@ for line in sys.stdin:
             &serde_json::to_string(&OpenAiCompatibleConfig {
                 base_url: err_url,
                 api_mode: OpenAiApiMode::Chat,
-                default_model: Some("m".into()),
             })
             .unwrap(),
         ),
@@ -764,7 +764,6 @@ for line in sys.stdin:
             &serde_json::to_string(&OpenAiCompatibleConfig {
                 base_url: slow_url,
                 api_mode: OpenAiApiMode::Chat,
-                default_model: Some("m".into()),
             })
             .unwrap(),
         ),
@@ -1022,7 +1021,6 @@ async fn openai_oauth_device_flow_single_flight_refresh_revoke_and_codex_wire() 
             .any(|w| w == initial_access.as_bytes())
     );
     let cfg = OpenAiOAuthConfig {
-        default_model: Some("gpt-5.4".to_string()),
         account_id: secrets.account_id.clone(),
         email: secrets.email.clone(),
         plan_type: secrets.plan_type.clone(),
@@ -1093,7 +1091,10 @@ async fn openai_oauth_device_flow_single_flight_refresh_revoke_and_codex_wire() 
         Arc::clone(&cipher),
         Arc::clone(&oauth),
         &ws.id,
-        RigBotHarnessConfig::default(),
+        RigBotHarnessConfig {
+            model: Some("gpt-5.4".to_string()),
+            ..Default::default()
+        },
     );
     let (tx, _rx) = mpsc::channel(32);
     let codex_turn = harness
@@ -1258,7 +1259,6 @@ async fn rig_harness_emits_text_deltas_incrementally_before_stream_ends() {
     let cfg = OpenAiCompatibleConfig {
         base_url: format!("http://{addr}/v1"),
         api_mode: OpenAiApiMode::Chat,
-        default_model: Some("mock-stream".to_string()),
     };
     let secrets = OpenAiCompatibleSecrets::default();
     let blob = encrypt_typed_secrets(&cipher, &secrets).unwrap();
@@ -1282,7 +1282,10 @@ async fn rig_harness_emits_text_deltas_incrementally_before_stream_ends() {
         Arc::clone(&cipher),
         Arc::clone(&oauth),
         &ws.id,
-        RigBotHarnessConfig::default(),
+        RigBotHarnessConfig {
+            model: Some("mock-stream".to_string()),
+            ..Default::default()
+        },
     );
 
     let (tx, mut rx) = mpsc::channel(32);
