@@ -32,24 +32,174 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
   const setupShot = await captureVerificationScreenshot(page, testInfo, "auth-setup");
   expect(fs.statSync(setupShot).size).toBeGreaterThan(1000);
 
-  // 3. Complete Owner Setup
+  // 3. Complete Step 1 (Owner Setup) -> stays on /setup for enforced Step 2 (First LLM)
   await page.fill("#setup-ws", "Acme Ops");
   await page.fill("#setup-name", "Ada Owner");
   await page.fill("#setup-email", "owner@acme.local");
   await page.fill("#setup-pw", "OwnerPass123!");
   await page.getByTestId("setup-form").locator('button[type="submit"]').click();
 
+  await expect(page).toHaveURL(/\/setup$/);
+  await expect(page.getByTestId("onboarding-llm-step")).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+
+  // Attempting to bypass Step 2 by navigating directly to "/" redirects back to /setup
+  await page.goto("/");
+  await expect(page).toHaveURL(/\/setup$/);
+  await expect(page.getByTestId("onboarding-llm-step")).toBeVisible();
+
+  // Mock model discovery endpoint to verify OpenAI-compatible discovery + dropdown selection
+  await page.route("**/api/providers/discover-models", async (route) => {
+    const body = route.request().postDataJSON() as { provider_id?: string };
+    if (body?.provider_id) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          models: ["gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"],
+          message: "Connected to OpenAI ChatGPT subscription (3 models available)",
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ok: true,
+        models: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
+        message: "Connected to https://api.openai.com/v1 (3 models available)",
+      }),
+    });
+  });
+
+  // Verify OAuth tab renders Device Code sign-in option cleanly, then switch back to OpenAI-Compatible
+  await page.getByTestId("onboarding-tab-oauth").click();
+  await expect(page.getByTestId("onboarding-oauth-start-btn")).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+  await page.getByTestId("onboarding-tab-compatible").click();
+
+  // Fill OpenAI-compatible provider details, run model discovery, pick from dropdown & complete onboarding
+  await page.getByTestId("onboarding-provider-name").fill("Acme OpenAI");
+  await page.getByTestId("onboarding-base-url").fill("https://api.openai.com/v1");
+  await page.getByTestId("onboarding-api-key").fill("sk-e2e-test-key");
+  await page.getByTestId("discover-models-btn").click();
+
+  const modelDropdown = page.getByTestId("discovered-model-select");
+  await expect(modelDropdown).toBeVisible();
+  await expect(page.getByTestId("model-discovery-status")).toContainText("3 models available");
+  await modelDropdown.selectOption("gpt-4o");
+  await expect(modelDropdown).toHaveValue("gpt-4o");
+  await assertNoHorizontalOverflow(page);
+
+  const llmSetupShot = await captureVerificationScreenshot(page, testInfo, "auth-onboarding-llm");
+  expect(fs.statSync(llmSetupShot).size).toBeGreaterThan(1000);
+
+  await page.getByTestId("onboarding-complete-btn").click();
+
   await expect(page).toHaveURL(/\/$/);
   await expect(page.getByTestId("theme-toggle-btn")).toBeVisible();
   await assertNoHorizontalOverflow(page);
 
-  // 4. Owner navigates to System Settings -> sees Workspace Members section -> creates member
+  // 4. Owner navigates to System Settings -> verifies saved LLM provider, tests OAuth model discovery dropdown & creates member
   if (isMobile) {
     await page.getByTestId("mobile-tab-settings").click();
     await page.getByTestId("mobile-settings-system").click();
   } else {
     await page.getByTestId("nav-system").click();
   }
+
+  await page.getByTestId("system-settings-tab-providers").click();
+  await expect(page.getByTestId("llm-providers-section")).toBeVisible();
+  await expect(page.getByTestId("llm-providers-list")).toContainText("Acme OpenAI");
+  await expect(page.getByTestId("llm-providers-list")).toContainText("gpt-4o");
+
+  // Verify OpenAI OAuth Device Code flow auto-discovers models and presents dropdown in System Settings
+  let oauthUpdatedModel: string | null = null;
+  await page.route("**/api/providers/openai-oauth/device/start", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        session_id: "oauthdev_e2e_1",
+        verification_uri: "https://auth.openai.com/codex/device",
+        user_code: "ABCD-EFGH",
+        interval_secs: 1,
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+      }),
+    });
+  });
+  await page.route("**/api/providers/openai-oauth/device/poll", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "connected",
+        provider: {
+          id: "prov_oauth_e2e",
+          workspace_id: "ws_e2e",
+          kind: "openai_oauth",
+          name: "OpenAI ChatGPT",
+          is_default: false,
+          enabled: true,
+          base_url: null,
+          api_mode: null,
+          default_model: "gpt-5.4",
+          has_api_key: false,
+          has_custom_headers: false,
+          custom_header_keys: [],
+          oauth_connected: true,
+          oauth_account_id: "acct_e2e",
+          oauth_email: "owner@acme.local",
+          oauth_plan_type: "plus",
+          oauth_expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      }),
+    });
+  });
+  await page.route("**/api/providers/prov_oauth_e2e", async (route) => {
+    const body = route.request().postDataJSON() as { default_model?: string };
+    oauthUpdatedModel = body?.default_model ?? null;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "prov_oauth_e2e",
+        workspace_id: "ws_e2e",
+        kind: "openai_oauth",
+        name: "OpenAI ChatGPT",
+        is_default: false,
+        enabled: true,
+        base_url: null,
+        api_mode: null,
+        default_model: oauthUpdatedModel,
+        has_api_key: false,
+        has_custom_headers: false,
+        custom_header_keys: [],
+        oauth_connected: true,
+        oauth_account_id: "acct_e2e",
+        oauth_email: "owner@acme.local",
+        oauth_plan_type: "plus",
+        oauth_expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }),
+    });
+  });
+
+  await page.getByTestId("connect-openai-oauth-btn").click();
+  await page.getByTestId("start-device-flow-btn").click();
+  await expect(page.getByTestId("oauth-device-connected")).toBeVisible({ timeout: 10_000 });
+  const oauthModelDropdown = page.getByTestId("oauth-connected-model-select");
+  await expect(oauthModelDropdown).toBeVisible();
+  await expect(oauthModelDropdown).toHaveValue("gpt-5.4");
+  await oauthModelDropdown.selectOption("gpt-5.3-codex");
+  await page.getByTestId("oauth-connected-done-btn").click();
+  await expect(page.getByTestId("oauth-device-dialog")).toHaveCount(0);
+  expect(oauthUpdatedModel).toBe("gpt-5.3-codex");
 
   await page.getByTestId("system-settings-tab-members").click();
   await expect(page.getByTestId("workspace-users-section")).toBeVisible();
@@ -67,6 +217,7 @@ test("auth lifecycle: owner setup, member creation, login, RBAC enforcement & pa
     .click();
 
   await expect(page.getByTestId("member-initial-password-banner")).toBeVisible();
+  await expect(page.getByTestId("workspace-users-section")).toContainText("member@acme.local");
   const initialPassword = (
     await page.getByTestId("member-initial-password").textContent()
   )?.trim();

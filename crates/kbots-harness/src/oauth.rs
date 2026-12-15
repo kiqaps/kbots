@@ -719,7 +719,13 @@ impl OAuthManager {
         }
 
         match account_models(&ctx, &self.http).await {
-            Ok(models) => {
+            Ok(raw_models) => {
+                let mut seen = std::collections::HashSet::new();
+                let models: Vec<String> = raw_models
+                    .into_iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+                    .collect();
                 let count = models.len();
                 Ok(ProviderProbeResult {
                     ok: true,

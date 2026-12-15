@@ -196,10 +196,28 @@ fn is_https_request(headers: &HeaderMap) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuthStatusResponse {
     pub needs_setup: bool,
+    pub needs_llm_setup: bool,
     pub authenticated: bool,
     pub user: Option<PublicUser>,
     pub workspace: Option<WorkspaceRow>,
     pub dev_no_auth: bool,
+}
+
+async fn workspace_has_usable_llm_provider(
+    state: &AppState,
+    workspace_id: &str,
+) -> ApiResult<bool> {
+    let providers = repos::list_llm_providers(&state.db, workspace_id).await?;
+    Ok(providers.iter().any(|row| {
+        if row.enabled == 0 {
+            return false;
+        }
+        match kbots_core::LlmProviderKind::parse(&row.kind) {
+            Some(kbots_core::LlmProviderKind::OpenAiOAuth) => row.encrypted_secrets_blob.is_some(),
+            Some(kbots_core::LlmProviderKind::OpenAiCompatible) => true,
+            None => false,
+        }
+    }))
 }
 
 #[utoipa::path(
@@ -221,8 +239,14 @@ pub async fn auth_status(
 
     if let Some(ctx) = ctx {
         let ws = repos::get_workspace(&state.db, &ctx.workspace_id).await?;
+        let needs_llm_setup = if state.dev_no_auth || !ctx.is_owner() {
+            false
+        } else {
+            !workspace_has_usable_llm_provider(&state, &ctx.workspace_id).await?
+        };
         return Ok(Json(AuthStatusResponse {
             needs_setup: false,
+            needs_llm_setup,
             authenticated: true,
             user: Some(PublicUser::from(ctx.user)),
             workspace: Some(ws),
@@ -232,6 +256,7 @@ pub async fn auth_status(
 
     Ok(Json(AuthStatusResponse {
         needs_setup,
+        needs_llm_setup: needs_setup,
         authenticated: false,
         user: None,
         workspace: None,

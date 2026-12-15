@@ -1659,6 +1659,45 @@
         }
       }
     },
+    "/api/providers/discover-models": {
+      "post": {
+        "tags": [
+          "providers"
+        ],
+        "operationId": "discover_provider_models",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscoverModelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderProbeResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        }
+      }
+    },
     "/api/providers/openai-oauth/device/poll": {
       "post": {
         "tags": [
@@ -2892,6 +2931,7 @@
         "type": "object",
         "required": [
           "needs_setup",
+          "needs_llm_setup",
           "authenticated",
           "dev_no_auth"
         ],
@@ -2900,6 +2940,9 @@
             "type": "boolean"
           },
           "dev_no_auth": {
+            "type": "boolean"
+          },
+          "needs_llm_setup": {
             "type": "boolean"
           },
           "needs_setup": {
@@ -3441,6 +3484,57 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "DiscoverModelsRequest": {
+        "type": "object",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/OpenAiApiMode"
+              }
+            ]
+          },
+          "base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_api_key": {
+            "type": "boolean"
+          },
+          "clear_custom_headers": {
+            "type": "boolean"
+          },
+          "custom_headers": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "provider_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

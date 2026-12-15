@@ -561,6 +561,7 @@ pub struct HealthResponse {
         providers::update_provider,
         providers::delete_provider,
         providers::probe_provider,
+        providers::discover_provider_models,
         providers::start_openai_oauth_device,
         providers::poll_openai_oauth_device,
         providers::disconnect_provider,
@@ -664,6 +665,7 @@ pub struct HealthResponse {
         providers::LlmProviderResponse,
         providers::CreateLlmProviderRequest,
         providers::UpdateLlmProviderRequest,
+        providers::DiscoverModelsRequest,
         providers::StartDeviceAuthRequest,
         providers::StartDeviceAuthResponse,
         providers::PollDeviceAuthRequest,
@@ -873,6 +875,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(providers::update_provider).delete(providers::delete_provider),
         )
         .route("/api/providers/{id}/probe", post(providers::probe_provider))
+        .route(
+            "/api/providers/discover-models",
+            post(providers::discover_provider_models),
+        )
         .route(
             "/api/providers/{id}/disconnect",
             post(providers::disconnect_provider),

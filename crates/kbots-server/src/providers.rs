@@ -237,6 +237,24 @@ pub struct UpdateLlmProviderRequest {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct DiscoverModelsRequest {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_mode: Option<OpenAiApiMode>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub custom_headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    #[serde(default)]
+    pub clear_custom_headers: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct StartDeviceAuthRequest {
     #[serde(default)]
     pub provider_id: Option<String>,
@@ -575,6 +593,115 @@ pub async fn probe_provider(
                 .await?
         }
     };
+    Ok(Json(result))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/providers/discover-models",
+    tag = "providers",
+    request_body = DiscoverModelsRequest,
+    responses(
+        (status = 200, body = ProviderProbeResult),
+        (status = 400),
+        (status = 403),
+        (status = 404)
+    )
+)]
+pub async fn discover_provider_models(
+    State(state): State<Arc<AppState>>,
+    auth: AuthContext,
+    Json(req): Json<DiscoverModelsRequest>,
+) -> ApiResult<Json<ProviderProbeResult>> {
+    require_owner(&auth)?;
+
+    if let Some(pid) = clean_opt(req.provider_id) {
+        let row = repos::get_llm_provider(&state.db, &auth.workspace_id, &pid).await?;
+        let kind = LlmProviderKind::parse(&row.kind)
+            .ok_or_else(|| ApiError::internal("corrupt provider kind"))?;
+
+        let result = match kind {
+            LlmProviderKind::OpenAiOAuth => {
+                let cipher = Arc::new(state.cipher.clone());
+                state
+                    .oauth
+                    .probe_oauth_provider(&state.db, &cipher, &auth.workspace_id, &row.id)
+                    .await?
+            }
+            LlmProviderKind::OpenAiCompatible => {
+                let old_cfg: OpenAiCompatibleConfig = serde_json::from_str(&row.config_json)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                let base_url = match clean_opt(req.base_url) {
+                    Some(u) => normalize_base_url(&u)?,
+                    None => old_cfg.base_url.clone(),
+                };
+                let cfg = OpenAiCompatibleConfig {
+                    base_url: base_url.clone(),
+                    api_mode: req.api_mode.unwrap_or(old_cfg.api_mode),
+                    default_model: old_cfg.default_model,
+                };
+
+                // ADR-004 guardrail: changing base_url origin never reuses stored secrets
+                // from the original endpoint.
+                let origin_changed =
+                    base_url_origin(&old_cfg.base_url) != base_url_origin(&base_url);
+                let new_api_key_given = clean_opt(req.api_key);
+                let new_headers_given = req.custom_headers.map(clean_headers).transpose()?;
+
+                let secrets = if origin_changed {
+                    OpenAiCompatibleSecrets {
+                        api_key: if req.clear_api_key {
+                            None
+                        } else {
+                            new_api_key_given
+                        },
+                        custom_headers: if req.clear_custom_headers {
+                            BTreeMap::new()
+                        } else {
+                            new_headers_given.unwrap_or_default()
+                        },
+                    }
+                } else {
+                    let mut existing_secrets: OpenAiCompatibleSecrets = row
+                        .encrypted_secrets_blob
+                        .as_deref()
+                        .and_then(|b| decrypt_typed_secrets(&state.cipher, b).ok())
+                        .unwrap_or_default();
+
+                    if req.clear_api_key {
+                        existing_secrets.api_key = None;
+                    } else if let Some(k) = new_api_key_given {
+                        existing_secrets.api_key = Some(k);
+                    }
+
+                    if req.clear_custom_headers {
+                        existing_secrets.custom_headers.clear();
+                    } else if let Some(h) = new_headers_given {
+                        existing_secrets.custom_headers = h;
+                    }
+                    existing_secrets
+                };
+
+                probe_openai_compatible(&cfg, &secrets, None).await?
+            }
+        };
+        return Ok(Json(result));
+    }
+
+    let raw_url = clean_opt(req.base_url).ok_or_else(|| {
+        ApiError::bad_request("base_url is required when provider_id is not provided")
+    })?;
+    let base_url = normalize_base_url(&raw_url)?;
+    let cfg = OpenAiCompatibleConfig {
+        base_url,
+        api_mode: req.api_mode.unwrap_or_default(),
+        default_model: None,
+    };
+    let secrets = OpenAiCompatibleSecrets {
+        api_key: clean_opt(req.api_key),
+        custom_headers: clean_headers(req.custom_headers.unwrap_or_default())?,
+    };
+    let result = probe_openai_compatible(&cfg, &secrets, None).await?;
     Ok(Json(result))
 }
 

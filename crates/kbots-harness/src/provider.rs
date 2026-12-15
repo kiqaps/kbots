@@ -343,7 +343,14 @@ pub async fn probe_openai_compatible(
     let client = build_openai_compatible_client(config, secrets, None, http_override)?;
     match client.list_models().await {
         Ok(list) => {
-            let models: Vec<String> = list.data.into_iter().map(|m| m.id).collect();
+            let mut models: Vec<String> = list
+                .data
+                .into_iter()
+                .map(|m| m.id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            models.sort();
+            models.dedup();
             let count = models.len();
             Ok(ProviderProbeResult {
                 ok: true,
