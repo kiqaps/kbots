@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-cli"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-core"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3651,7 +3651,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-db"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3668,7 +3668,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-emulators"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3690,7 +3690,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-harness"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3721,7 +3721,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-integrations"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-memory"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "chrono",
  "kbots-core",
@@ -3753,7 +3753,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-routines"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3778,7 +3778,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-sandbox"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3802,7 +3802,7 @@ dependencies = [
 
 [[package]]
 name = "kbots-server"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "anyhow",
  "argon2",
