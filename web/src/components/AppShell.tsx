@@ -228,223 +228,249 @@ export function WorkspaceShell({
 
   const emulatorMode = Boolean(healthQuery.data?.emulator_mode);
 
-  const sidebarContent = (isDrawer: boolean) => (
-    <div className="flex flex-col h-full min-h-0 gap-3">
-      {/* Workspace Header */}
-      <div className="flex items-center justify-between gap-2 px-1">
-        <div className="flex items-center gap-2 min-w-0">
-          <BrandIcon className="h-7 w-7" />
-          {!railCollapsed || isDrawer ? (
-            <div className="min-w-0">
-              <p className="text-sm font-semibold leading-tight truncate">
-                {auth.workspace?.name ?? "kbots"}
-              </p>
-              {emulatorMode ? (
-                <Badge variant="warning" className="text-[10px] px-1.5 py-0">
-                  Emulator
-                </Badge>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-        {!isDrawer ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 shrink-0"
-            onClick={() => setRailCollapsed((v) => !v)}
-            aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          >
-            {railCollapsed ? (
-              <PanelLeftOpen className="h-4 w-4" />
-            ) : (
-              <PanelLeftClose className="h-4 w-4" />
-            )}
-          </Button>
-        ) : null}
-      </div>
-
-      {/* Bots Section */}
-      <div className="space-y-1.5">
-        {!railCollapsed || isDrawer ? (
-          <div className="flex items-center justify-between px-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Bots
-            </span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-6 px-1.5 text-xs"
-              data-testid={isDrawer ? "drawer-new-bot-btn" : "new-bot-btn"}
-              onClick={openNewBot}
-            >
-              <Plus className="h-3.5 w-3.5 mr-0.5" />
-              New
-            </Button>
-          </div>
-        ) : (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="w-full h-8"
-            onClick={openNewBot}
-            title="New Bot"
-          >
-            <Plus className="h-4 w-4" />
-          </Button>
-        )}
-
-        <div className="space-y-0.5 max-h-44 overflow-y-auto">
-          {bots.map((b) => {
-            const isActive = !settingsView && activeBot?.id === b.id;
-            return (
-              <div
-                key={b.id}
-                className={`group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-sm transition-colors ${
-                  isActive
-                    ? "bg-accent text-accent-foreground font-medium"
-                    : "hover:bg-accent/60 text-foreground"
-                }`}
-              >
-                <button
-                  type="button"
-                  className="flex flex-1 items-center gap-2 min-w-0 text-left cursor-pointer"
-                  onClick={() => handleSelectBot(b)}
-                  data-testid={`bot-item-${b.id}`}
-                >
-                  <SandboxDot status={b.sandbox_state} provider={b.sandbox_provider} />
-                  {!railCollapsed || isDrawer ? (
-                    <span className="truncate">{b.name}</span>
-                  ) : null}
-                </button>
-                {!railCollapsed || isDrawer ? (
-                  <button
-                    type="button"
-                    aria-label={`Edit ${b.name}`}
-                    className="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-background/60 cursor-pointer"
-                    onClick={() => openEditBot(b)}
-                  >
-                    <Pencil className="h-3 w-3" />
-                  </button>
+  const sidebarContent = (isDrawer: boolean) => {
+    const isCollapsed = railCollapsed && !isDrawer;
+    return (
+      <div className="flex flex-col h-full min-h-0 gap-3">
+        {/* Workspace Header */}
+        <div
+          className={`flex items-center gap-2 ${
+            isCollapsed ? "flex-col justify-center" : "justify-between px-1"
+          }`}
+        >
+          <div className={`flex items-center gap-2 ${isCollapsed ? "shrink-0" : "min-w-0"}`}>
+            <BrandIcon
+              className="h-7 w-7"
+              data-testid={isDrawer ? "drawer-app-icon" : "sidebar-app-icon"}
+            />
+            {!isCollapsed ? (
+              <div className="min-w-0">
+                <p className="text-sm font-semibold leading-tight truncate">
+                  {auth.workspace?.name ?? "kbots"}
+                </p>
+                {emulatorMode ? (
+                  <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+                    Emulator
+                  </Badge>
                 ) : null}
               </div>
-            );
-          })}
-          {bots.length === 0 && (!railCollapsed || isDrawer) ? (
-            <p className="px-2 py-1 text-xs text-muted-foreground">No bots yet.</p>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Threads Section */}
-      {activeBot && (!railCollapsed || isDrawer) ? (
-        <div className="flex-1 min-h-0 flex flex-col space-y-1.5 border-t pt-2.5">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Threads
-            </span>
+            ) : null}
+          </div>
+          {!isDrawer ? (
             <Button
               type="button"
               variant="ghost"
-              size="sm"
-              className="h-6 px-1.5 text-xs"
-              data-testid={isDrawer ? "drawer-new-thread-btn" : "new-thread-btn"}
-              onClick={() => void handleCreateThread()}
+              size="icon"
+              className="h-7 w-7 shrink-0"
+              onClick={() => setRailCollapsed((v) => !v)}
+              aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              title={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              data-testid="sidebar-toggle-btn"
             >
-              <Plus className="h-3.5 w-3.5 mr-0.5" />
-              New
+              {railCollapsed ? (
+                <PanelLeftOpen className="h-4 w-4" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4" />
+              )}
             </Button>
-          </div>
-          <div className="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
-            {threads.map((t) => {
-              const isSelected = !settingsView && activeThread?.id === t.id;
+          ) : null}
+        </div>
+
+        {/* Bots Section */}
+        <div className="space-y-1.5">
+          {!isCollapsed ? (
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Bots
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-1.5 text-xs"
+                data-testid={isDrawer ? "drawer-new-bot-btn" : "new-bot-btn"}
+                onClick={openNewBot}
+              >
+                <Plus className="h-3.5 w-3.5 mr-0.5" />
+                New
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="w-full h-8"
+              onClick={openNewBot}
+              title="New Bot"
+            >
+              <Plus className="h-4 w-4" />
+            </Button>
+          )}
+
+          <div className="space-y-0.5 max-h-44 overflow-y-auto">
+            {bots.map((b) => {
+              const isActive = !settingsView && activeBot?.id === b.id;
               return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => handleSelectThread(t.id)}
-                  data-testid={`thread-item-${t.id}`}
-                  className={`w-full flex items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                    isSelected
-                      ? "bg-primary/10 text-foreground font-medium"
-                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                <div
+                  key={b.id}
+                  className={`group flex items-center gap-1.5 rounded-md py-1.5 text-sm transition-colors ${
+                    isCollapsed ? "justify-center px-1" : "px-2"
+                  } ${
+                    isActive
+                      ? "bg-accent text-accent-foreground font-medium"
+                      : "hover:bg-accent/60 text-foreground"
                   }`}
                 >
-                  <span className="truncate">{t.title || "Untitled Thread"}</span>
-                  {t.origin && t.origin !== "chat" ? (
-                    <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">
-                      {t.origin}
-                    </Badge>
+                  <button
+                    type="button"
+                    className={`flex flex-1 items-center gap-2 min-w-0 cursor-pointer ${
+                      isCollapsed ? "justify-center" : "text-left"
+                    }`}
+                    onClick={() => handleSelectBot(b)}
+                    title={isCollapsed ? b.name : undefined}
+                    data-testid={`bot-item-${b.id}`}
+                  >
+                    <SandboxDot status={b.sandbox_state} provider={b.sandbox_provider} />
+                    {!isCollapsed ? (
+                      <span className="truncate">{b.name}</span>
+                    ) : null}
+                  </button>
+                  {!isCollapsed ? (
+                    <button
+                      type="button"
+                      aria-label={`Edit ${b.name}`}
+                      className="opacity-60 hover:opacity-100 p-0.5 rounded hover:bg-background/60 cursor-pointer"
+                      onClick={() => openEditBot(b)}
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
                   ) : null}
-                </button>
+                </div>
               );
             })}
-            {threads.length === 0 ? (
-              <p className="px-2 py-1 text-xs text-muted-foreground">
-                Start chatting to create a thread.
-              </p>
+            {bots.length === 0 && !isCollapsed ? (
+              <p className="px-2 py-1 text-xs text-muted-foreground">No bots yet.</p>
             ) : null}
           </div>
         </div>
-      ) : (
-        <div className="flex-1" />
-      )}
 
-      {/* Footer Nav */}
-      <div className="border-t pt-2.5 space-y-1 shrink-0">
-        <button
-          type="button"
-          onClick={() => {
-            setDrawerOpen(false);
-            void navigate({ to: "/settings/integrations" });
-          }}
-          data-testid={isDrawer ? "drawer-nav-integrations" : "nav-integrations"}
-          className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
-            settingsView === "integrations"
-              ? "bg-accent text-accent-foreground font-medium"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-          }`}
-        >
-          <Plug className="h-4 w-4 shrink-0" />
-          {!railCollapsed || isDrawer ? <span>Integrations</span> : null}
-        </button>
+        {/* Threads Section */}
+        {activeBot && !isCollapsed ? (
+          <div className="flex-1 min-h-0 flex flex-col space-y-1.5 border-t pt-2.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Threads
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 px-1.5 text-xs"
+                data-testid={isDrawer ? "drawer-new-thread-btn" : "new-thread-btn"}
+                onClick={() => void handleCreateThread()}
+              >
+                <Plus className="h-3.5 w-3.5 mr-0.5" />
+                New
+              </Button>
+            </div>
+            <div className="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
+              {threads.map((t) => {
+                const isSelected = !settingsView && activeThread?.id === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => handleSelectThread(t.id)}
+                    data-testid={`thread-item-${t.id}`}
+                    className={`w-full flex items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                      isSelected
+                        ? "bg-primary/10 text-foreground font-medium"
+                        : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                    }`}
+                  >
+                    <span className="truncate">{t.title || "Untitled Thread"}</span>
+                    {t.origin && t.origin !== "chat" ? (
+                      <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0">
+                        {t.origin}
+                      </Badge>
+                    ) : null}
+                  </button>
+                );
+              })}
+              {threads.length === 0 ? (
+                <p className="px-2 py-1 text-xs text-muted-foreground">
+                  Start chatting to create a thread.
+                </p>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1" />
+        )}
 
-        <button
-          type="button"
-          onClick={() => {
-            setDrawerOpen(false);
-            void navigate({ to: "/settings/system" });
-          }}
-          data-testid={isDrawer ? "drawer-nav-system" : "nav-system"}
-          className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
-            settingsView === "system"
-              ? "bg-accent text-accent-foreground font-medium"
-              : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
-          }`}
-        >
-          <Settings className="h-4 w-4 shrink-0" />
-          {!railCollapsed || isDrawer ? <span>System Settings</span> : null}
-        </button>
-
-        {!auth.dev_no_auth && auth.user ? (
+        {/* Footer Nav */}
+        <div className="border-t pt-2.5 space-y-1 shrink-0">
           <button
             type="button"
-            onClick={() => void handleLogout()}
-            data-testid={isDrawer ? "drawer-logout-btn" : "logout-btn"}
-            className="w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground cursor-pointer"
+            onClick={() => {
+              setDrawerOpen(false);
+              void navigate({ to: "/settings/integrations" });
+            }}
+            title={isCollapsed ? "Integrations" : undefined}
+            data-testid={isDrawer ? "drawer-nav-integrations" : "nav-integrations"}
+            className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
+              isCollapsed ? "justify-center" : ""
+            } ${
+              settingsView === "integrations"
+                ? "bg-accent text-accent-foreground font-medium"
+                : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+            }`}
           >
-            <LogOut className="h-4 w-4 shrink-0" />
-            {!railCollapsed || isDrawer ? (
-              <span className="truncate">Sign out ({auth.user.display_name || auth.user.email})</span>
-            ) : null}
+            <Plug className="h-4 w-4 shrink-0" />
+            {!isCollapsed ? <span>Integrations</span> : null}
           </button>
-        ) : null}
+
+          <button
+            type="button"
+            onClick={() => {
+              setDrawerOpen(false);
+              void navigate({ to: "/settings/system" });
+            }}
+            title={isCollapsed ? "System Settings" : undefined}
+            data-testid={isDrawer ? "drawer-nav-system" : "nav-system"}
+            className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors cursor-pointer ${
+              isCollapsed ? "justify-center" : ""
+            } ${
+              settingsView === "system"
+                ? "bg-accent text-accent-foreground font-medium"
+                : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+            }`}
+          >
+            <Settings className="h-4 w-4 shrink-0" />
+            {!isCollapsed ? <span>System Settings</span> : null}
+          </button>
+
+          {!auth.dev_no_auth && auth.user ? (
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title={isCollapsed ? `Sign out (${auth.user.display_name || auth.user.email})` : undefined}
+              data-testid={isDrawer ? "drawer-logout-btn" : "logout-btn"}
+              className={`w-full flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground cursor-pointer ${
+                isCollapsed ? "justify-center" : ""
+              }`}
+            >
+              <LogOut className="h-4 w-4 shrink-0" />
+              {!isCollapsed ? (
+                <span className="truncate">Sign out ({auth.user.display_name || auth.user.email})</span>
+              ) : null}
+            </button>
+          ) : null}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   const emptyBotCard = (
     <div className="flex flex-1 items-center justify-center p-6">
