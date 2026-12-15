@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "1.4.3"
+    "version": "1.5.0"
   },
   "paths": {
     "/api/auth/change-password": {
