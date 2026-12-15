@@ -9,6 +9,7 @@ pub mod mentions;
 pub mod observability;
 pub mod providers;
 pub mod routines;
+pub mod skills;
 pub mod teams;
 
 use std::collections::BTreeMap;
@@ -29,7 +30,10 @@ use kbots_db::{BotRow, DbPool, repos};
 use kbots_emulators::{EmulatorCluster, EmulatorClusterInfo};
 use kbots_harness::{OAuthManager, resolve_bot_llm_info};
 use kbots_integrations::IntegrationRegistry;
-use kbots_memory::BotWorkspaceManager;
+use kbots_memory::{
+    BotWorkspaceManager, extract_explicit_skill_mentions, render_activated_skill_content,
+    render_skills_catalog_section,
+};
 use kbots_routines::{
     InternalMcpState, RoutineScheduler, handle_internal_mcp, mint_internal_mcp_token_for_team_turn,
 };
@@ -221,6 +225,7 @@ impl TurnContextHook for SandboxTurnHook {
         thread_id: &str,
         team_id: Option<&str>,
         turn_id: &str,
+        user_message: &str,
     ) -> CoreResult<PreparedTurnContext> {
         let mut servers = Vec::new();
         let mut lease_guard: Option<Box<dyn Send + Sync>> = None;
@@ -415,12 +420,88 @@ impl TurnContextHook for SandboxTurnHook {
         let workspaces = self.workspaces.clone();
         let ws_owned = workspace_id.to_string();
         let bot_owned = bot.id.clone();
-        let memory_section = tokio::task::spawn_blocking(move || {
+        let (memory_section, discovered_skills) = tokio::task::spawn_blocking(move || {
             let store = workspaces.open_memory(&ws_owned, &bot_owned)?;
-            store.render_wake_system_prompt()
+            let mem = store.render_wake_system_prompt()?;
+            let skills = workspaces.discover_bot_skills(&ws_owned, &bot_owned)?;
+            Ok::<_, kbots_core::CoreError>((mem, skills))
         })
         .await
-        .map_err(|e| kbots_core::CoreError::Internal(format!("memory wake task failed: {e}")))??;
+        .map_err(|e| {
+            kbots_core::CoreError::Internal(format!("memory/skills wake task failed: {e}"))
+        })??;
+
+        // Log any lenient skill discovery diagnostics (warnings/errors) without blocking the turn
+        for diag in &discovered_skills.diagnostics {
+            if diag.level == "error" {
+                tracing::warn!(
+                    target: "kbots_server::skills",
+                    workspace_id,
+                    bot_id = %bot.id,
+                    path = %diag.path,
+                    message = %diag.message,
+                    "skipped invalid skill during bot workspace discovery"
+                );
+            } else {
+                tracing::debug!(
+                    target: "kbots_server::skills",
+                    workspace_id,
+                    bot_id = %bot.id,
+                    path = %diag.path,
+                    message = %diag.message,
+                    "skill discovery diagnostic"
+                );
+            }
+        }
+
+        // 6. Agent Skills: Tier 1 catalog + explicit `/skill-name` activation + Step 5 thread persistence
+        let skills_catalog_section = render_skills_catalog_section(&discovered_skills.skills);
+        let available_skill_names: Vec<String> = discovered_skills
+            .skills
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let explicit_mentions =
+            extract_explicit_skill_mentions(user_message, &available_skill_names);
+        for mentioned in &explicit_mentions {
+            let _ = repos::add_thread_active_skill(&self.db, thread_id, mentioned).await;
+        }
+
+        let active_skill_section = if !discovered_skills.skills.is_empty() {
+            let active_rows = repos::list_thread_active_skills(&self.db, thread_id)
+                .await
+                .unwrap_or_default();
+            if active_rows.is_empty() {
+                None
+            } else {
+                let skills_by_name = discovered_skills.skills;
+                let active_names: Vec<String> =
+                    active_rows.into_iter().map(|r| r.skill_name).collect();
+                let sb_enabled = sandbox_available;
+                tokio::task::spawn_blocking(move || {
+                    let mut blocks = Vec::new();
+                    for name in &active_names {
+                        if let Some(skill) = skills_by_name.iter().find(|s| &s.name == name)
+                            && let Ok(rendered) = render_activated_skill_content(skill, sb_enabled)
+                        {
+                            blocks.push(rendered);
+                        }
+                    }
+                    if blocks.is_empty() {
+                        None
+                    } else {
+                        Some(format!(
+                            "## Active Skills\n\nThe following skills are active for this conversation. Follow their instructions until the task is complete:\n\n{}",
+                            blocks.join("\n\n")
+                        ))
+                    }
+                })
+                .await
+                .unwrap_or(None)
+            }
+        } else {
+            None
+        };
 
         let mut sections = Vec::new();
         if let Some(identity) = identity_section {
@@ -430,6 +511,12 @@ impl TurnContextHook for SandboxTurnHook {
             sections.push(team_ctx);
         }
         sections.push(memory_section);
+        if let Some(catalog) = skills_catalog_section {
+            sections.push(catalog);
+        }
+        if let Some(active_skills) = active_skill_section {
+            sections.push(active_skills);
+        }
         if let Some(note) = system_context_note {
             sections.push(note);
         }
@@ -561,6 +648,11 @@ impl AppState {
         } else {
             SandboxKind::DockerCua
         };
+        let workspaces = Arc::new(match data_dir {
+            Some(dir) => BotWorkspaceManager::new(dir),
+            None => BotWorkspaceManager::new_temp()
+                .expect("failed to initialize temporary bot workspace directory"),
+        });
         let mut sb_mgr = SandboxManager::new(
             db.clone(),
             cipher.clone(),
@@ -571,13 +663,12 @@ impl AppState {
         if let Ok(docker_provider) = DockerCuaProvider::new_auto() {
             sb_mgr.register_provider(Arc::new(docker_provider));
         }
+        let ws_for_skills = workspaces.clone();
+        sb_mgr.set_skills_loader(Arc::new(move |ws_id, bot_id| {
+            ws_for_skills.collect_bot_skill_files(ws_id, bot_id)
+        }));
         let sandboxes = Arc::new(sb_mgr);
         let integrations = Arc::new(IntegrationRegistry::new());
-        let workspaces = Arc::new(match data_dir {
-            Some(dir) => BotWorkspaceManager::new(dir),
-            None => BotWorkspaceManager::new_temp()
-                .expect("failed to initialize temporary bot workspace directory"),
-        });
         let internal_base_url = Arc::new(RwLock::new(None));
         let emulator_cluster_info = Arc::new(RwLock::new(None));
         let cipher_arc = Arc::new(cipher.clone());
@@ -787,6 +878,19 @@ pub struct HealthResponse {
         integrations::create_integration_subscription,
         integrations::delete_integration_subscription,
         integrations::system_emulators,
+        skills::list_skills,
+        skills::create_skill,
+        skills::get_skill,
+        skills::update_skill,
+        skills::delete_skill,
+        skills::read_skill_file,
+        skills::upsert_skill_file,
+        skills::delete_skill_file,
+        skills::list_bot_skills,
+        skills::set_bot_skills,
+        skills::attach_bot_skill,
+        skills::detach_bot_skill,
+        skills::list_thread_active_skills,
     ),
     components(schemas(
         HealthResponse,
@@ -879,6 +983,17 @@ pub struct HealthResponse {
         kbots_core::LogLevelCounts,
         observability::SystemLogsResponse,
         observability::UpdateLogFilterRequest,
+        kbots_db::SkillBotRef,
+        kbots_db::ThreadActiveSkillRow,
+        kbots_memory::SkillResourceFile,
+        kbots_memory::SkillFileInput,
+        skills::SkillSummaryResponse,
+        skills::SkillDetailResponse,
+        skills::CreateSkillRequest,
+        skills::UpdateSkillRequest,
+        skills::UpsertSkillFileRequest,
+        skills::SkillFileContentResponse,
+        skills::SetBotSkillsRequest,
     ))
 )]
 pub struct ApiDoc;
@@ -1066,6 +1181,35 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/threads/{id}/stream", get(api::stream_thread))
         .route("/api/threads/{id}/cancel", post(api::cancel_thread_turn))
+        .route(
+            "/api/threads/{id}/skills",
+            get(skills::list_thread_active_skills),
+        )
+        // Platform Agent Skills & Per-Bot Skill Sync
+        .route(
+            "/api/skills",
+            get(skills::list_skills).post(skills::create_skill),
+        )
+        .route(
+            "/api/skills/{id}",
+            get(skills::get_skill)
+                .patch(skills::update_skill)
+                .delete(skills::delete_skill),
+        )
+        .route(
+            "/api/skills/{id}/files",
+            get(skills::read_skill_file)
+                .put(skills::upsert_skill_file)
+                .delete(skills::delete_skill_file),
+        )
+        .route(
+            "/api/bots/{id}/skills",
+            get(skills::list_bot_skills).put(skills::set_bot_skills),
+        )
+        .route(
+            "/api/bots/{id}/skills/{skill_id}",
+            put(skills::attach_bot_skill).delete(skills::detach_bot_skill),
+        )
         // Bot OptMem Memory (host-only per-bot workspace)
         .route("/api/bots/{id}/memory", get(api::get_bot_memory))
         .route("/api/bots/{id}/memory/recall", get(api::recall_bot_memory))
@@ -1233,7 +1377,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/mcp/integrations/{id}",
             post(integrations::handle_integration_mcp),
         )
-        .route("/mcp/cua", post(cua_mcp::handle_cua_mcp))
+        .route(
+            "/mcp/cua",
+            post(cua_mcp::handle_cua_mcp).delete(cua_mcp::handle_cua_mcp_delete),
+        )
         .route(
             "/api/webhooks/integrations/slack/{id}",
             post(integrations::inbound_slack_webhook),

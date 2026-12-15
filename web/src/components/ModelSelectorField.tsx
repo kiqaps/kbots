@@ -21,7 +21,6 @@ export interface ModelSelectorFieldProps {
   required?: boolean;
   onDiscover: () => Promise<ProviderProbeResult | null>;
   discoverDisabled?: boolean;
-  preferredDefault?: string | null;
   /** When false, discovering models populates the combobox without auto-selecting the first item. */
   autoSelectFirst?: boolean;
   /** Optional shared discovery result supplied by a parent form. */
@@ -53,7 +52,7 @@ export interface ModelSelectorFieldProps {
 
 export function ModelSelectorField({
   id,
-  label = "Default Model",
+  label = "Model",
   helperText,
   value,
   onChange,
@@ -62,7 +61,6 @@ export function ModelSelectorField({
   required = false,
   onDiscover,
   discoverDisabled = false,
-  preferredDefault = null,
   autoSelectFirst = true,
   externalProbeResult = null,
   onProbeResult,
@@ -94,8 +92,6 @@ export function ModelSelectorField({
   onChangeRef.current = onChange;
   const onDiscoverRef = useRef(onDiscover);
   onDiscoverRef.current = onDiscover;
-  const preferredDefaultRef = useRef(preferredDefault);
-  preferredDefaultRef.current = preferredDefault;
   const autoSelectFirstRef = useRef(autoSelectFirst);
   autoSelectFirstRef.current = autoSelectFirst;
   const onProbeResultRef = useRef(onProbeResult);
@@ -127,11 +123,7 @@ export function ModelSelectorField({
       if (result.ok && result.models.length > 0) {
         const current = valueRef.current.trim();
         if (autoSelectFirstRef.current && (!current || !result.models.includes(current))) {
-          const preferred = preferredDefaultRef.current?.trim();
-          const nextModel =
-            preferred && result.models.includes(preferred)
-              ? preferred
-              : result.models[0];
+          const nextModel = result.models[0];
           if (nextModel) {
             onChangeRef.current(nextModel);
           }

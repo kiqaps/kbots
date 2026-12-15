@@ -424,7 +424,6 @@ async fn onboarding_requires_first_llm_provider_for_owner_until_configured() {
                         "kind": "openai_compatible",
                         "name": "Disabled Provider",
                         "base_url": "https://api.openai.com/v1",
-                        "default_model": "gpt-4o-mini",
                         "enabled": false
                     })
                     .to_string(),

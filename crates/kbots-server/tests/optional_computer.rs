@@ -164,6 +164,7 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
     assert!(!tool_names.contains(&"sandbox_file_read"));
     assert!(!tool_names.contains(&"sandbox_file_write"));
     assert!(!tool_names.contains(&"sandbox_file_delete"));
+    assert!(!tool_names.contains(&"sandbox_stop"));
     assert!(tool_names.contains(&"memory_note"));
     assert!(tool_names.contains(&"memory_nap"));
     assert!(tool_names.contains(&"memory_recall"));
@@ -179,6 +180,9 @@ async fn disabled_computer_bot_chat_memory_routines_notifications_and_proxy_guar
         .await
         .unwrap();
     assert_eq!(exec_res["isError"], true);
+
+    let stop_res = mcp.call_tool("sandbox_stop", json!({})).await.unwrap();
+    assert_eq!(stop_res["isError"], true);
 
     // 5. Chat turn with memory_note, routines_create, and notify_user succeeds without any sandbox
     let th: Value = http

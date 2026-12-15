@@ -90,6 +90,7 @@ export function BotFormDialog({
   );
   const [sandboxIdleTimeout, setSandboxIdleTimeout] = useState("");
   const [selectedIntIds, setSelectedIntIds] = useState<string[]>([]);
+  const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
 
   // Rig runtime & provider configuration state
   const [providerId, setProviderId] = useState("");
@@ -148,8 +149,29 @@ export function BotFormDialog({
   const botIntegrationsQuery = useQuery({
     queryKey: ["bots", editingBot?.id, "integrations"],
     enabled: open && Boolean(editingBot?.id),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const { data } = await api.GET("/api/bots/{id}/integrations", {
+        params: { path: { id: editingBot!.id } },
+        signal,
+      });
+      return data ?? [];
+    },
+  });
+
+  const skillsQuery = useQuery({
+    queryKey: ["skills"],
+    enabled: open,
+    queryFn: async () => {
+      const { data } = await api.GET("/api/skills");
+      return data ?? [];
+    },
+  });
+
+  const botSkillsQuery = useQuery({
+    queryKey: ["bots", editingBot?.id, "skills"],
+    enabled: open && Boolean(editingBot?.id),
+    queryFn: async () => {
+      const { data } = await api.GET("/api/bots/{id}/skills", {
         params: { path: { id: editingBot!.id } },
       });
       return data ?? [];
@@ -216,6 +238,7 @@ export function BotFormDialog({
       setSandboxProvider(emulatorMode ? "emulator_cua" : "none");
       setSandboxIdleTimeout("");
       setSelectedIntIds([]);
+      setSelectedSkillIds([]);
       setProviderId("");
       setApiMode("");
       setTemperature("");
@@ -251,6 +274,12 @@ export function BotFormDialog({
     }
   }, [editingBot, botIntegrationsQuery.data]);
 
+  useEffect(() => {
+    if (editingBot && botSkillsQuery.data) {
+      setSelectedSkillIds(botSkillsQuery.data.map((s) => s.id));
+    }
+  }, [editingBot, botSkillsQuery.data]);
+
   function clearProbe() {
     setProbeResult(null);
     setProbeError(null);
@@ -274,6 +303,12 @@ export function BotFormDialog({
 
   function toggleInt(id: string) {
     setSelectedIntIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+
+  function toggleSkill(id: string) {
+    setSelectedSkillIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
   }
@@ -389,6 +424,15 @@ export function BotFormDialog({
         });
       }
 
+      if (saved && (skillsQuery.data?.length ?? 0) > 0) {
+        await api.PUT("/api/bots/{id}/skills", {
+          params: { path: { id: saved.id } },
+          body: { skill_ids: selectedSkillIds },
+        });
+        await qc.invalidateQueries({ queryKey: ["bots", saved.id, "skills"] });
+        await qc.invalidateQueries({ queryKey: ["skills"] });
+      }
+
       void qc.invalidateQueries({ queryKey: ["teams"] });
       await qc.invalidateQueries({ queryKey: ["bots"] });
       onOpenChange(false);
@@ -441,17 +485,12 @@ export function BotFormDialog({
     if (userEditedModelRef.current) return;
     if (modelsDiscoveryQuery.isFetching) return;
 
-    const targetChanged = lastDiscoveryTargetRef.current !== discoveryTargetKey;
     const current = harnessModel.trim();
-    const preferred = effectiveProvider?.default_model?.trim() || "";
 
     if (discoveredModels.length > 0) {
       lastDiscoveryTargetRef.current = discoveryTargetKey;
       if (!current || !discoveredModels.includes(current)) {
-        const nextModel =
-          preferred && discoveredModels.includes(preferred)
-            ? preferred
-            : discoveredModels[0];
+        const nextModel = discoveredModels[0];
         if (nextModel) {
           setHarnessModel(nextModel);
         }
@@ -459,21 +498,16 @@ export function BotFormDialog({
       return;
     }
 
-    if (targetChanged) {
+    if (lastDiscoveryTargetRef.current !== discoveryTargetKey) {
       lastDiscoveryTargetRef.current = discoveryTargetKey;
-      if (preferred && (!current || !editingBot)) {
-        setHarnessModel(preferred);
-      }
     }
   }, [
     open,
-    editingBot,
     providerId,
     providersQuery.isFetched,
     modelsDiscoveryQuery.isFetching,
     discoveryTargetKey,
     discoveredModels,
-    effectiveProvider?.default_model,
     harnessModel,
   ]);
 
@@ -616,11 +650,7 @@ export function BotFormDialog({
                   models={discoveredModels}
                   loading={modelsDiscoveryQuery.isFetching}
                   required
-                  placeholder={
-                    effectiveProvider?.default_model
-                      ? `Search models (e.g. ${effectiveProvider.default_model})`
-                      : "Search or enter model ID..."
-                  }
+                  placeholder="Search or enter model ID..."
                   onRefresh={() => {
                     void modelsDiscoveryQuery.refetch();
                   }}
@@ -1080,6 +1110,36 @@ export function BotFormDialog({
                     />
                     <span className="truncate">{item.name}</span>
                     <span className="text-xs text-muted-foreground">({item.kind})</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {(skillsQuery.data?.length ?? 0) > 0 ? (
+            <div className="space-y-1.5 pt-1" data-testid="bot-form-skills-section">
+              <p className="text-xs font-medium text-muted-foreground">
+                Attached Skills (copied to bot workspace)
+              </p>
+              <div className="space-y-1.5 max-h-36 overflow-y-auto rounded-md border p-2">
+                {skillsQuery.data!.map((skill) => (
+                  <label
+                    key={skill.id}
+                    className="flex items-start gap-2 text-xs cursor-pointer select-none"
+                    data-testid={`bot-form-skill-option-${skill.name}`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={selectedSkillIds.includes(skill.id)}
+                      onChange={() => toggleSkill(skill.id)}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <span className="font-mono font-medium">{skill.name}</span>
+                      <p className="text-[11px] text-muted-foreground line-clamp-1">
+                        {skill.description}
+                      </p>
+                    </div>
                   </label>
                 ))}
               </div>

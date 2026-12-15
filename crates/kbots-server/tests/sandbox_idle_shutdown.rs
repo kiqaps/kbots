@@ -520,3 +520,179 @@ async fn paused_sandbox_stopped_by_sweeper_and_creating_reconciled_on_startup() 
         SandboxState::Stopped
     );
 }
+
+#[tokio::test]
+async fn cua_mcp_proxy_reuses_upstream_session_for_named_sessions_and_sandbox_stop_tool_powers_off()
+{
+    let (base, _ws_base, state, _dir) = spawn_test_server(Duration::from_secs(900)).await;
+    let http = reqwest::Client::new();
+
+    let bot: Value = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "name": "Cua Session & Stop Bot",
+            "sandbox_provider": "emulator_cua"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_string();
+    let ws_id = bot["workspace_id"].as_str().unwrap().to_string();
+
+    let thread: Value = http
+        .post(format!("{base}/api/bots/{bot_id}/threads"))
+        .json(&json!({ "title": "Session & Stop Thread" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    // 1. Calling sandbox_stop via /mcp/internal while Computer is already stopped MUST NOT wake it
+    let tok1 = kbots_routines::mint_internal_mcp_token_for_turn(
+        &state.cipher,
+        &ws_id,
+        &bot_id,
+        &thread_id,
+        Some("turn-1"),
+        Duration::from_secs(60),
+        true,
+    )
+    .unwrap();
+    let mut hdrs1 = BTreeMap::new();
+    hdrs1.insert("Authorization".to_string(), format!("Bearer {tok1}"));
+
+    let mut internal_mcp =
+        StreamableHttpMcpClient::new(format!("{base}/mcp/internal"), hdrs1.clone()).unwrap();
+    internal_mcp.initialize().await.unwrap();
+    let internal_tools = internal_mcp.list_tools().await.unwrap();
+    let internal_names: Vec<&str> = internal_tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert!(
+        internal_names.contains(&"sandbox_stop"),
+        "expected sandbox_stop in /mcp/internal tools: {internal_names:?}"
+    );
+
+    let stop_when_off = internal_mcp
+        .call_tool("sandbox_stop", json!({}))
+        .await
+        .unwrap();
+    assert_ne!(stop_when_off["isError"], true);
+    let stop_when_off_text = stop_when_off["content"][0]["text"].as_str().unwrap();
+    let stop_when_off_json: Value = serde_json::from_str(stop_when_off_text).unwrap();
+    assert_eq!(stop_when_off_json["already_stopped"], true);
+    assert_eq!(
+        state
+            .sandboxes
+            .get_status(&ws_id, &bot_id, false)
+            .await
+            .unwrap()
+            .state,
+        SandboxState::Stopped,
+        "sandbox_stop on already-stopped computer must not wake it"
+    );
+
+    // 2. Repeated /mcp/cua tool calls with a named Cua `session` ("whatsapp") MUST reuse the same
+    //    upstream MCP session — both within a single proxy client AND across separate proxy clients (turns).
+    let mut cua1 = StreamableHttpMcpClient::new(format!("{base}/mcp/cua"), hdrs1.clone()).unwrap();
+    cua1.initialize().await.unwrap();
+
+    let call1 = cua1
+        .call_tool("get_desktop_state", json!({ "session": "whatsapp" }))
+        .await
+        .unwrap();
+    assert_ne!(
+        call1["isError"], true,
+        "first named session call failed: {call1}"
+    );
+
+    let call2 = cua1
+        .call_tool("list_windows", json!({ "session": "whatsapp" }))
+        .await
+        .unwrap();
+    assert_ne!(
+        call2["isError"], true,
+        "second named session call on same proxy client must not fail with session_owned_by_other_transport: {call2}"
+    );
+
+    // Simulate end-of-turn MCP DELETE + brand new turn client connecting to /mcp/cua
+    cua1.close().await;
+
+    let mut cua2 = StreamableHttpMcpClient::new(format!("{base}/mcp/cua"), hdrs1.clone()).unwrap();
+    cua2.initialize().await.unwrap();
+    let call3 = cua2
+        .call_tool("get_desktop_state", json!({ "session": "whatsapp" }))
+        .await
+        .unwrap();
+    assert_ne!(
+        call3["isError"], true,
+        "named session call across a new turn/proxy session must reuse the persistent upstream connection: {call3}"
+    );
+
+    // 3. Write a workspace file, then call sandbox_stop during the active turn -> stops container,
+    //    releases turn lease, preserves workspace files, and invalidates the upstream Cua session.
+    let write_res = internal_mcp
+        .call_tool(
+            "sandbox_file_write",
+            json!({ "path": "persist.txt", "content": "survived-stop" }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(write_res["isError"], true);
+    assert_eq!(
+        state
+            .sandboxes
+            .get_status(&ws_id, &bot_id, false)
+            .await
+            .unwrap()
+            .state,
+        SandboxState::Running
+    );
+    assert!(state.sandboxes.active_lease_count(&bot_id) >= 1);
+
+    let stop_live = internal_mcp
+        .call_tool("sandbox_stop", json!({}))
+        .await
+        .unwrap();
+    assert_ne!(stop_live["isError"], true);
+    let stop_live_json: Value =
+        serde_json::from_str(stop_live["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stop_live_json["status"], "stopped");
+    assert_eq!(stop_live_json["already_stopped"], false);
+
+    let status_after_stop = state
+        .sandboxes
+        .get_status(&ws_id, &bot_id, false)
+        .await
+        .unwrap();
+    assert_eq!(status_after_stop.state, SandboxState::Stopped);
+    assert_eq!(status_after_stop.active_leases, 0);
+
+    // 4. Subsequent Cua call wakes the Computer again with a fresh upstream connection and
+    //    workspace files remain intact!
+    let call4 = cua2
+        .call_tool("get_desktop_state", json!({ "session": "whatsapp" }))
+        .await
+        .unwrap();
+    assert_ne!(
+        call4["isError"], true,
+        "Cua call after sandbox_stop must reconnect cleanly on wake: {call4}"
+    );
+
+    let read_res = internal_mcp
+        .call_tool("sandbox_file_read", json!({ "path": "persist.txt" }))
+        .await
+        .unwrap();
+    assert_ne!(read_res["isError"], true);
+    assert_eq!(read_res["content"][0]["text"], "survived-stop");
+
+    // Clean up turn lease
+    state.sandboxes.release_turn_leases("turn-1");
+}

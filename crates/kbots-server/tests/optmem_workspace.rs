@@ -450,7 +450,6 @@ async fn turn_hook_injects_memory_wake_and_pending_nap_into_system_prompt() {
             "name": "Mock OpenAI",
             "base_url": mock_url,
             "api_mode": "chat",
-            "default_model": "gpt-mock",
             "api_key": "sk-test",
             "is_default": true
         }))
@@ -629,7 +628,7 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
 
     let http = reqwest::Client::new();
 
-    // Configure default workspace provider with a default_model
+    // Configure default workspace provider (no per-provider default model)
     let prov = http
         .post(format!("{base}/api/providers"))
         .json(&json!({
@@ -637,7 +636,6 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
             "name": "Workspace Primary",
             "base_url": mock_url,
             "api_mode": "chat",
-            "default_model": "gpt-default-fallback",
             "api_key": "sk-test",
             "is_default": true
         }))
@@ -649,9 +647,8 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
     let prov_json: Value = prov.json().await.unwrap();
     let ws_id = prov_json["workspace_id"].as_str().unwrap().to_string();
 
-    // Seed a legacy/existing bot directly in SQLite with empty system_prompt and no explicit
-    // provider_id or harness_model so turn hook falls back to the workspace default provider/model
-    // (POST /api/bots requires a non-empty harness_model for newly created non-emulator bots).
+    // Seed a bot with empty system_prompt and no explicit provider_id so turn hook resolves
+    // the workspace default provider alongside the bot's explicit model.
     let bot = repos::create_bot(
         &state.db,
         CreateBotParams {
@@ -660,7 +657,7 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
             description: "",
             system_prompt: "",
             harness_type: "rig",
-            harness_model: None,
+            harness_model: Some("gpt-default-fallback"),
             harness_config_json: "{}",
             sandbox_provider: "none",
             sandbox_config_json: "{}",

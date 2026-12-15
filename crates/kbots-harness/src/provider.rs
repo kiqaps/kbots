@@ -76,13 +76,6 @@ impl ResolvedLlmProvider {
             Self::OpenAiOAuth { .. } => LlmProviderKind::OpenAiOAuth,
         }
     }
-
-    pub fn default_model(&self) -> Option<&str> {
-        match self {
-            Self::OpenAiCompatible { config, .. } => config.default_model.as_deref(),
-            Self::OpenAiOAuth { config, .. } => config.default_model.as_deref(),
-        }
-    }
 }
 
 /// Validates and normalizes an OpenAI-compatible HTTP `base_url` without a trailing slash.
@@ -153,7 +146,7 @@ pub fn decode_provider_row(
 /// Resolves an LLM provider for a workspace turn using the canonical 4-step priority order:
 /// 1. Explicit `requested_provider_id` from bot config (must belong to `workspace_id` and be enabled);
 /// 2. Enabled workspace default provider (`is_default = 1`, or earliest enabled provider);
-/// 3. Server environment fallback (`KBOTS_LLM_BASE_URL`, `KBOTS_LLM_API_KEY`/`OPENAI_API_KEY`, `KBOTS_LLM_API_MODE`, `KBOTS_LLM_MODEL`);
+/// 3. Server environment fallback (`KBOTS_LLM_BASE_URL`, `KBOTS_LLM_API_KEY`/`OPENAI_API_KEY`, `KBOTS_LLM_API_MODE`);
 /// 4. Actionable configuration error directing operators to System Settings -> LLM Providers.
 pub async fn resolve_workspace_provider(
     db: &DbPool,
@@ -232,19 +225,10 @@ fn env_fallback_provider() -> Result<Option<ResolvedLlmProvider>> {
             OpenAiApiMode::Chat
         }
     };
-    let default_model = std::env::var("KBOTS_LLM_MODEL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
     Ok(Some(ResolvedLlmProvider::OpenAiCompatible {
         provider_id: None,
         name: "Environment (KBOTS_LLM)".to_string(),
-        config: OpenAiCompatibleConfig {
-            base_url,
-            api_mode,
-            default_model,
-        },
+        config: OpenAiCompatibleConfig { base_url, api_mode },
         secrets: OpenAiCompatibleSecrets {
             api_key: api_key_env,
             custom_headers: BTreeMap::new(),
@@ -367,17 +351,14 @@ pub async fn probe_openai_compatible(
             message: format!("Authentication rejected by {}: {err}", config.base_url),
         }),
         Err(err) if is_unsupported_listing(&err) => match client.verify().await {
-            Ok(()) => {
-                let models = config.default_model.iter().cloned().collect();
-                Ok(ProviderProbeResult {
-                    ok: true,
-                    models,
-                    message: format!(
-                        "Connected to {} (model listing endpoint not exposed, credentials verified)",
-                        config.base_url
-                    ),
-                })
-            }
+            Ok(()) => Ok(ProviderProbeResult {
+                ok: true,
+                models: Vec::new(),
+                message: format!(
+                    "Connected to {} (model listing endpoint not exposed, credentials verified)",
+                    config.base_url
+                ),
+            }),
             Err(verify_err) => Ok(ProviderProbeResult {
                 ok: false,
                 models: Vec::new(),

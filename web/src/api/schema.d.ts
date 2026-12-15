@@ -452,6 +452,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/bots/{id}/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_bot_skills"];
+        put: operations["set_bot_skills"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/bots/{id}/skills/{skill_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["attach_bot_skill"];
+        post?: never;
+        delete: operations["detach_bot_skill"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/bots/{id}/threads": {
         parameters: {
             query?: never;
@@ -783,6 +815,54 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_skills"];
+        put?: never;
+        post: operations["create_skill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_skill"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_skill"];
+        options?: never;
+        head?: never;
+        patch: operations["update_skill"];
+        trace?: never;
+    };
+    "/api/skills/{id}/files": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["read_skill_file"];
+        put: operations["upsert_skill_file"];
+        post?: never;
+        delete: operations["delete_skill_file"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1124,6 +1204,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/threads/{id}/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_thread_active_skills"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/threads/{id}/stream": {
         parameters: {
             query?: never;
@@ -1287,7 +1383,6 @@ export interface components {
             custom_headers?: {
                 [key: string]: string;
             } | null;
-            default_model?: string | null;
             enabled?: boolean;
             is_default?: boolean;
             kind: components["schemas"]["LlmProviderKind"];
@@ -1312,6 +1407,22 @@ export interface components {
             routine: components["schemas"]["RoutineResponse"];
             /** @description Displayed once when creating a `webhook` routine. */
             webhook_secret?: string | null;
+        };
+        CreateSkillRequest: {
+            body?: string | null;
+            compatibility?: string | null;
+            description?: string | null;
+            files?: components["schemas"]["SkillFileInput"][];
+            license?: string | null;
+            metadata?: {
+                [key: string]: string;
+            } | null;
+            name?: string | null;
+            /**
+             * @description Optional full raw `SKILL.md` content (YAML frontmatter + Markdown body).
+             *     When provided, frontmatter fields and body are parsed from it.
+             */
+            raw_skill_md?: string | null;
         };
         CreateSubscriptionRequest: {
             enabled?: boolean | null;
@@ -1460,7 +1571,6 @@ export interface components {
             base_url?: string | null;
             created_at: string;
             custom_header_keys: string[];
-            default_model?: string | null;
             enabled: boolean;
             has_api_key: boolean;
             has_custom_headers: boolean;
@@ -1763,14 +1873,68 @@ export interface components {
         SetBotIntegrationsRequest: {
             integration_ids: string[];
         };
+        SetBotSkillsRequest: {
+            skill_ids: string[];
+        };
         SetupRequest: {
             display_name: string;
             email: string;
             password: string;
             workspace_name: string;
         };
+        SkillBotRef: {
+            id: string;
+            name: string;
+        };
+        SkillDetailResponse: {
+            attached_bots: components["schemas"]["SkillBotRef"][];
+            body: string;
+            compatibility?: string | null;
+            created_at: string;
+            description: string;
+            files: components["schemas"]["SkillResourceFile"][];
+            id: string;
+            license?: string | null;
+            metadata?: {
+                [key: string]: string;
+            };
+            name: string;
+            raw_skill_md: string;
+            updated_at: string;
+            workspace_id: string;
+        };
+        SkillFileContentResponse: {
+            content: string;
+            path: string;
+            size_bytes: number;
+        };
+        /** @description Input payload when creating/updating extra supporting files in bulk. */
+        SkillFileInput: {
+            content: string;
+            path: string;
+        };
+        /** @description Summary metadata for a supporting file inside a skill directory. */
+        SkillResourceFile: {
+            path: string;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        SkillSummaryResponse: {
+            attached_bots: components["schemas"]["SkillBotRef"][];
+            compatibility?: string | null;
+            created_at: string;
+            description: string;
+            file_count: number;
+            id: string;
+            license?: string | null;
+            metadata?: {
+                [key: string]: string;
+            };
+            name: string;
+            updated_at: string;
+            workspace_id: string;
+        };
         StartDeviceAuthRequest: {
-            default_model?: string | null;
             is_default?: boolean | null;
             name?: string | null;
             provider_id?: string | null;
@@ -1805,6 +1969,11 @@ export interface components {
             system_prompt: string;
             updated_at: string;
             workspace_id: string;
+        };
+        ThreadActiveSkillRow: {
+            activated_at: string;
+            skill_name: string;
+            thread_id: string;
         };
         ThreadRow: {
             archived_at?: string | null;
@@ -1847,7 +2016,6 @@ export interface components {
             custom_headers?: {
                 [key: string]: string;
             } | null;
-            default_model?: string | null;
             enabled?: boolean | null;
             is_default?: boolean | null;
             name?: string | null;
@@ -1871,6 +2039,18 @@ export interface components {
             timeout_secs?: number | null;
             timezone?: string | null;
         };
+        UpdateSkillRequest: {
+            body?: string | null;
+            compatibility?: string | null;
+            description?: string | null;
+            license?: string | null;
+            metadata?: {
+                [key: string]: string;
+            } | null;
+            name?: string | null;
+            /** @description Optional full raw `SKILL.md` content replacing frontmatter + body. */
+            raw_skill_md?: string | null;
+        };
         UpdateTeamRequest: {
             bot_ids?: string[] | null;
             description?: string | null;
@@ -1883,6 +2063,10 @@ export interface components {
         UpdateWorkspaceSettingsRequest: {
             thread_title_model: string;
             thread_title_provider_id: string;
+        };
+        UpsertSkillFileRequest: {
+            content: string;
+            path: string;
         };
         WakeItem: {
             date: string;
@@ -2902,6 +3086,124 @@ export interface operations {
             };
         };
     };
+    list_bot_skills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSummaryResponse"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_bot_skills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetBotSkillsRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSummaryResponse"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    attach_bot_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+                /** @description Skill ID */
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSummaryResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    detach_bot_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bot ID */
+                id: string;
+                /** @description Skill ID */
+                skill_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_bot_threads: {
         parameters: {
             query?: never;
@@ -3727,6 +4029,268 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RoutineRunRow"][];
                 };
+            };
+        };
+    };
+    list_skills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSummaryResponse"][];
+                };
+            };
+        };
+    };
+    create_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSkillRequest"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skill ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skill ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_skill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skill ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSkillRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    read_skill_file: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                /** @description Skill ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillFileContentResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    upsert_skill_file: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Skill ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertSkillFileRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    delete_skill_file: {
+        parameters: {
+            query: {
+                path: string;
+            };
+            header?: never;
+            path: {
+                /** @description Skill ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -4623,6 +5187,34 @@ export interface operations {
             };
             /** @description Active turn already in progress for thread */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_thread_active_skills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Thread ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThreadActiveSkillRow"][];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

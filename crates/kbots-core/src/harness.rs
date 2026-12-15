@@ -74,8 +74,6 @@ pub struct OpenAiCompatibleConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_mode: OpenAiApiMode,
-    #[serde(default)]
-    pub default_model: Option<String>,
 }
 
 /// Encrypted secrets stored for an `openai_compatible` provider.
@@ -90,8 +88,6 @@ pub struct OpenAiCompatibleSecrets {
 /// Non-secret metadata stored for an `openai_oauth` (ChatGPT/Codex Device Code) provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct OpenAiOAuthConfig {
-    #[serde(default)]
-    pub default_model: Option<String>,
     #[serde(default)]
     pub account_id: Option<String>,
     #[serde(default)]

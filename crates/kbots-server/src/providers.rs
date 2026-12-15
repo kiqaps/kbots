@@ -13,9 +13,9 @@ use kbots_core::{
 use kbots_db::models::LlmProviderRow;
 use kbots_db::repos::{self, CreateLlmProviderParams, UpdateLlmProviderParams};
 use kbots_harness::{
-    DEFAULT_CHATGPT_MODEL, DeviceAuthPollOutcome, ProviderProbeResult, ResolvedLlmProvider,
-    base_url_origin, decrypt_typed_secrets, encrypt_typed_secrets, normalize_base_url,
-    probe_openai_compatible, resolve_workspace_provider,
+    DeviceAuthPollOutcome, ProviderProbeResult, ResolvedLlmProvider, base_url_origin,
+    decrypt_typed_secrets, encrypt_typed_secrets, normalize_base_url, probe_openai_compatible,
+    resolve_workspace_provider,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -46,7 +46,6 @@ struct PendingDeviceAuthSession {
     workspace_id: String,
     provider_id: Option<String>,
     explicit_name: Option<String>,
-    default_model: Option<String>,
     is_default: Option<bool>,
     encrypted_payload: Vec<u8>,
     interval_secs: u64,
@@ -95,7 +94,6 @@ pub struct LlmProviderResponse {
     pub enabled: bool,
     pub base_url: Option<String>,
     pub api_mode: Option<OpenAiApiMode>,
-    pub default_model: Option<String>,
     pub has_api_key: bool,
     pub has_custom_headers: bool,
     pub custom_header_keys: Vec<String>,
@@ -138,7 +136,6 @@ impl LlmProviderResponse {
                     enabled: row.enabled != 0,
                     base_url: cfg.as_ref().map(|c| c.base_url.clone()),
                     api_mode: cfg.as_ref().map(|c| c.api_mode),
-                    default_model: cfg.and_then(|c| c.default_model),
                     has_api_key,
                     has_custom_headers,
                     custom_header_keys,
@@ -175,7 +172,6 @@ impl LlmProviderResponse {
                     enabled: row.enabled != 0,
                     base_url: None,
                     api_mode: None,
-                    default_model: cfg.default_model,
                     has_api_key: false,
                     has_custom_headers: false,
                     custom_header_keys: Vec::new(),
@@ -206,8 +202,6 @@ pub struct CreateLlmProviderRequest {
     #[serde(default)]
     pub api_mode: OpenAiApiMode,
     #[serde(default)]
-    pub default_model: Option<String>,
-    #[serde(default)]
     pub api_key: Option<String>,
     #[serde(default)]
     pub custom_headers: Option<BTreeMap<String, String>>,
@@ -226,7 +220,6 @@ pub struct UpdateLlmProviderRequest {
     pub name: Option<String>,
     pub base_url: Option<String>,
     pub api_mode: Option<OpenAiApiMode>,
-    pub default_model: Option<String>,
     pub api_key: Option<String>,
     pub custom_headers: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -263,8 +256,6 @@ pub struct StartDeviceAuthRequest {
     pub provider_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub default_model: Option<String>,
     #[serde(default)]
     pub is_default: Option<bool>,
 }
@@ -372,7 +363,6 @@ pub async fn create_provider(
     let cfg = OpenAiCompatibleConfig {
         base_url,
         api_mode: req.api_mode,
-        default_model: clean_opt(req.default_model),
     };
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| ApiError::internal(e.to_string()))?;
 
@@ -444,10 +434,6 @@ pub async fn update_provider(
             let new_cfg = OpenAiCompatibleConfig {
                 base_url: new_base_url.clone(),
                 api_mode: req.api_mode.unwrap_or(old_cfg.api_mode),
-                default_model: match req.default_model {
-                    Some(m) => clean_opt(Some(m)),
-                    None => old_cfg.default_model,
-                },
             };
             let cfg_json =
                 serde_json::to_string(&new_cfg).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -517,20 +503,13 @@ pub async fn update_provider(
             Ok(Json(LlmProviderResponse::from_row(&updated, &state.cipher)))
         }
         LlmProviderKind::OpenAiOAuth => {
-            let mut cfg: OpenAiOAuthConfig =
-                serde_json::from_str(&existing.config_json).unwrap_or_default();
-            if let Some(m) = req.default_model {
-                cfg.default_model = clean_opt(Some(m));
-            }
-            let cfg_json =
-                serde_json::to_string(&cfg).map_err(|e| ApiError::internal(e.to_string()))?;
             let updated = repos::update_llm_provider(
                 &state.db,
                 &auth.workspace_id,
                 &id,
                 UpdateLlmProviderParams {
                     name: name_trimmed.as_deref(),
-                    config_json: Some(&cfg_json),
+                    config_json: None,
                     encrypted_secrets_blob: None,
                     is_default: req.is_default,
                     enabled: req.enabled,
@@ -656,7 +635,6 @@ pub async fn discover_provider_models(
                 let cfg = OpenAiCompatibleConfig {
                     base_url: base_url.clone(),
                     api_mode: req.api_mode.unwrap_or(old_cfg.api_mode),
-                    default_model: old_cfg.default_model,
                 };
 
                 // ADR-004 guardrail: changing base_url origin never reuses stored secrets
@@ -749,7 +727,6 @@ pub async fn discover_provider_models(
     let cfg = OpenAiCompatibleConfig {
         base_url,
         api_mode: req.api_mode.unwrap_or_default(),
-        default_model: None,
     };
     let secrets = OpenAiCompatibleSecrets {
         api_key: clean_opt(req.api_key),
@@ -798,7 +775,6 @@ pub async fn start_openai_oauth_device(
                 workspace_id: auth.workspace_id,
                 provider_id: clean_opt(req.provider_id),
                 explicit_name: clean_opt(req.name),
-                default_model: clean_opt(req.default_model),
                 is_default: req.is_default,
                 encrypted_payload,
                 interval_secs: started.interval_secs,
@@ -831,7 +807,7 @@ pub async fn poll_openai_oauth_device(
 ) -> ApiResult<Json<PollDeviceAuthResponse>> {
     require_owner(&auth)?;
 
-    let (provider_id, explicit_name, default_model, is_default, encrypted_payload) = {
+    let (provider_id, explicit_name, is_default, encrypted_payload) = {
         let mut guard = state.device_auth_sessions.sessions.lock().await;
         let Some(entry) = guard.get_mut(&req.session_id) else {
             return Ok(Json(PollDeviceAuthResponse {
@@ -867,7 +843,6 @@ pub async fn poll_openai_oauth_device(
         (
             entry.provider_id.clone(),
             entry.explicit_name.clone(),
-            entry.default_model.clone(),
             entry.is_default,
             entry.encrypted_payload.clone(),
         )
@@ -896,11 +871,9 @@ pub async fn poll_openai_oauth_device(
 
             let blob = encrypt_typed_secrets(&state.cipher, &oauth_secrets)?;
             let row = if let Some(pid) = provider_id {
-                let existing = repos::get_llm_provider(&state.db, &auth.workspace_id, &pid).await?;
-                let existing_cfg: OpenAiOAuthConfig =
-                    serde_json::from_str(&existing.config_json).unwrap_or_default();
+                let _existing =
+                    repos::get_llm_provider(&state.db, &auth.workspace_id, &pid).await?;
                 let new_cfg = OpenAiOAuthConfig {
-                    default_model: default_model.or(existing_cfg.default_model),
                     account_id: oauth_secrets.account_id.clone(),
                     email: oauth_secrets.email.clone(),
                     plan_type: oauth_secrets.plan_type.clone(),
@@ -930,8 +903,6 @@ pub async fn poll_openai_oauth_device(
                     None => pick_unique_oauth_name(&existing_providers),
                 };
                 let new_cfg = OpenAiOAuthConfig {
-                    default_model: default_model
-                        .or_else(|| Some(DEFAULT_CHATGPT_MODEL.to_string())),
                     account_id: oauth_secrets.account_id.clone(),
                     email: oauth_secrets.email.clone(),
                     plan_type: oauth_secrets.plan_type.clone(),

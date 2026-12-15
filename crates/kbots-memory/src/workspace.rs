@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -6,6 +7,11 @@ use chrono::{DateTime, Utc};
 use kbots_core::{CoreError, FileEntry, Result};
 
 use crate::optmem::OptMemStore;
+use crate::skills::{
+    SKILL_MD_FILENAME, SkillDiscoveryResult, SkillFileInput, StoredSkillContent,
+    collect_all_files_under, copy_dir_replace, discover_bot_skills, list_skill_resource_files,
+    parse_skill_md, validate_skill_file_content, validate_skill_name, validate_skill_resource_path,
+};
 
 const MAX_SEGMENT_LEN: usize = 128;
 pub const MAX_TEAM_FILE_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -207,6 +213,299 @@ impl BotWorkspaceManager {
     pub fn delete_team_workspace(&self, workspace_id: &str, team_id: &str) -> Result<()> {
         let ws = self.team_workspace(workspace_id, team_id)?;
         ws.delete()
+    }
+
+    // ---------- Platform Skill Library & Bot Workspace Sync ----------
+
+    /// Root directory for platform skills in a workspace: `<data_dir>/workspaces/<workspace_id>/skills/`.
+    pub fn platform_skills_dir(&self, workspace_id: &str) -> Result<PathBuf> {
+        validate_path_segment("workspace_id", workspace_id)?;
+        Ok(self
+            .data_dir
+            .join("workspaces")
+            .join(workspace_id)
+            .join("skills"))
+    }
+
+    /// Directory for a single platform skill: `<data_dir>/workspaces/<workspace_id>/skills/<skill_name>/`.
+    pub fn platform_skill_dir(&self, workspace_id: &str, skill_name: &str) -> Result<PathBuf> {
+        validate_skill_name(skill_name)?;
+        Ok(self.platform_skills_dir(workspace_id)?.join(skill_name))
+    }
+
+    /// Writes `SKILL.md` (and optionally replaces/populates extra files) for a platform skill.
+    pub fn write_platform_skill(
+        &self,
+        workspace_id: &str,
+        skill_name: &str,
+        raw_skill_md: &str,
+        extra_files: Option<&[SkillFileInput]>,
+    ) -> Result<()> {
+        validate_skill_file_content(raw_skill_md)?;
+        let dir = self.platform_skill_dir(workspace_id, skill_name)?;
+        fs::create_dir_all(&dir).map_err(|e| {
+            CoreError::Internal(format!("failed to create platform skill dir: {e}"))
+        })?;
+        fs::write(dir.join(SKILL_MD_FILENAME), raw_skill_md)
+            .map_err(|e| CoreError::Internal(format!("failed to write platform SKILL.md: {e}")))?;
+        if let Some(files) = extra_files {
+            for f in files {
+                self.write_platform_skill_file(workspace_id, skill_name, &f.path, &f.content)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a platform skill's `SKILL.md` and supporting resource file list.
+    pub fn read_platform_skill(
+        &self,
+        workspace_id: &str,
+        skill_name: &str,
+    ) -> Result<StoredSkillContent> {
+        let dir = self.platform_skill_dir(workspace_id, skill_name)?;
+        let md_path = dir.join(SKILL_MD_FILENAME);
+        let raw_skill_md = fs::read_to_string(&md_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CoreError::NotFound(format!("skill '{skill_name}' SKILL.md not found on disk"))
+            } else {
+                CoreError::Internal(format!("failed to read platform SKILL.md: {e}"))
+            }
+        })?;
+        let parsed = parse_skill_md(&raw_skill_md)?;
+        let files = list_skill_resource_files(&dir)?;
+        Ok(StoredSkillContent {
+            frontmatter: parsed.frontmatter,
+            body: parsed.body,
+            raw_skill_md,
+            files,
+        })
+    }
+
+    /// Renames a platform skill directory on disk.
+    pub fn rename_platform_skill(
+        &self,
+        workspace_id: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        if old_name == new_name {
+            return Ok(());
+        }
+        let old_dir = self.platform_skill_dir(workspace_id, old_name)?;
+        let new_dir = self.platform_skill_dir(workspace_id, new_name)?;
+        if new_dir.exists() {
+            return Err(CoreError::Conflict(format!(
+                "skill directory '{new_name}' already exists"
+            )));
+        }
+        if old_dir.is_dir() {
+            if let Some(parent) = new_dir.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CoreError::Internal(format!("failed to create skills root dir: {e}"))
+                })?;
+            }
+            fs::rename(&old_dir, &new_dir).map_err(|e| {
+                CoreError::Internal(format!(
+                    "failed to rename skill dir '{}' -> '{}': {e}",
+                    old_dir.display(),
+                    new_dir.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a platform skill directory from disk (idempotent if already absent).
+    pub fn delete_platform_skill(&self, workspace_id: &str, skill_name: &str) -> Result<()> {
+        let dir = self.platform_skill_dir(workspace_id, skill_name)?;
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CoreError::Internal(format!(
+                "failed to delete platform skill dir {}: {e}",
+                dir.display()
+            ))),
+        }
+    }
+
+    /// Reads an extra supporting file inside a platform skill directory.
+    pub fn read_platform_skill_file(
+        &self,
+        workspace_id: &str,
+        skill_name: &str,
+        rel_path: &str,
+    ) -> Result<String> {
+        let clean = validate_skill_resource_path(rel_path)?;
+        let dir = self.platform_skill_dir(workspace_id, skill_name)?;
+        let target = dir.join(&clean);
+        if !target.is_file() {
+            return Err(CoreError::NotFound(format!(
+                "resource file '{clean}' not found in skill '{skill_name}'"
+            )));
+        }
+        fs::read_to_string(&target).map_err(|e| {
+            CoreError::InvalidInput(format!("failed to read resource file '{clean}': {e}"))
+        })
+    }
+
+    /// Creates or updates a supporting file inside a platform skill directory.
+    pub fn write_platform_skill_file(
+        &self,
+        workspace_id: &str,
+        skill_name: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<String> {
+        let clean = validate_skill_resource_path(rel_path)?;
+        validate_skill_file_content(content)?;
+        let dir = self.platform_skill_dir(workspace_id, skill_name)?;
+        if !dir.is_dir() {
+            return Err(CoreError::NotFound(format!(
+                "platform skill '{skill_name}' not found on disk"
+            )));
+        }
+        let target = dir.join(&clean);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CoreError::Internal(format!("failed to create resource parent dir: {e}"))
+            })?;
+        }
+        fs::write(&target, content).map_err(|e| {
+            CoreError::Internal(format!("failed to write resource file '{clean}': {e}"))
+        })?;
+        Ok(clean)
+    }
+
+    /// Deletes a supporting file inside a platform skill directory and prunes empty parent subdirs.
+    pub fn delete_platform_skill_file(
+        &self,
+        workspace_id: &str,
+        skill_name: &str,
+        rel_path: &str,
+    ) -> Result<()> {
+        let clean = validate_skill_resource_path(rel_path)?;
+        let dir = self.platform_skill_dir(workspace_id, skill_name)?;
+        let target = dir.join(&clean);
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoreError::NotFound(format!(
+                    "resource file '{clean}' not found in skill '{skill_name}'"
+                )));
+            }
+            Err(e) => {
+                return Err(CoreError::Internal(format!(
+                    "failed to delete resource file '{clean}': {e}"
+                )));
+            }
+        }
+        // Prune empty intermediate directories up to `dir`
+        let mut cursor = target.parent();
+        while let Some(p) = cursor {
+            if p == dir {
+                break;
+            }
+            if let Ok(mut it) = fs::read_dir(p)
+                && it.next().is_none()
+            {
+                let _ = fs::remove_dir(p);
+                cursor = p.parent();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies a single platform skill into a bot's host workspace (`bots/<bot_id>/skills/<name>/`).
+    pub fn copy_skill_to_bot(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+        skill_name: &str,
+    ) -> Result<()> {
+        let src = self.platform_skill_dir(workspace_id, skill_name)?;
+        let ws = self.ensure_bot_workspace(workspace_id, bot_id)?;
+        let dst = ws.skills().join(skill_name);
+        copy_dir_replace(&src, &dst)
+    }
+
+    /// Removes a single skill copy from a bot's host workspace (idempotent).
+    pub fn remove_skill_from_bot(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+        skill_name: &str,
+    ) -> Result<()> {
+        validate_skill_name(skill_name)?;
+        let ws = self.bot_workspace(workspace_id, bot_id)?;
+        let dst = ws.skills().join(skill_name);
+        match fs::remove_dir_all(&dst) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CoreError::Internal(format!(
+                "failed to remove skill '{skill_name}' from bot workspace: {e}"
+            ))),
+        }
+    }
+
+    /// Synchronizes a bot's host `skills/` directory to match the exact set of attached platform skills:
+    /// copies every attached skill from platform storage and deletes any stale skill directories.
+    pub fn sync_bot_skills(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+        attached_skill_names: &[String],
+    ) -> Result<()> {
+        let ws = self.ensure_bot_workspace(workspace_id, bot_id)?;
+        let skills_root = ws.skills();
+        let wanted: BTreeSet<&str> = attached_skill_names.iter().map(String::as_str).collect();
+
+        if skills_root.is_dir() {
+            for entry in fs::read_dir(&skills_root)
+                .map_err(|e| CoreError::Internal(format!("failed to read bot skills dir: {e}")))?
+            {
+                let entry = entry.map_err(|e| {
+                    CoreError::Internal(format!("failed to iterate bot skills dir: {e}"))
+                })?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !wanted.contains(name_str.as_ref()) {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        for skill_name in attached_skill_names {
+            self.copy_skill_to_bot(workspace_id, bot_id, skill_name)?;
+        }
+        Ok(())
+    }
+
+    /// Discovers all valid skills currently installed in a bot's host workspace (`bots/<bot_id>/skills/`).
+    pub fn discover_bot_skills(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+    ) -> Result<SkillDiscoveryResult> {
+        let ws = self.bot_workspace(workspace_id, bot_id)?;
+        Ok(discover_bot_skills(&ws.skills()))
+    }
+
+    /// Collects all files under `bots/<bot_id>/skills/` as `(relative_path_under_skills, bytes)`
+    /// for mirroring into a bot's Computer sandbox (`/home/cua/workspace/.agents/skills/`).
+    pub fn collect_bot_skill_files(
+        &self,
+        workspace_id: &str,
+        bot_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let ws = self.bot_workspace(workspace_id, bot_id)?;
+        collect_all_files_under(&ws.skills())
     }
 }
 

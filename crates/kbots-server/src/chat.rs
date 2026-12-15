@@ -179,6 +179,7 @@ pub trait TurnContextHook: Send + Sync {
         thread_id: &str,
         team_id: Option<&str>,
         turn_id: &str,
+        user_message: &str,
     ) -> Result<PreparedTurnContext>;
 }
 
@@ -996,6 +997,7 @@ impl TurnCoordinator {
                     &thread.id,
                     thread.team_id.as_deref(),
                     assistant_msg_id,
+                    prompt,
                 )
                 .await
             {

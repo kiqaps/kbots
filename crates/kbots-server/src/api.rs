@@ -366,6 +366,7 @@ pub async fn delete_bot(
     let _ = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
     let thread_ids = repos::list_bot_thread_ids(&state.db, &auth.workspace_id, &id).await?;
     state.turns.cancel_bot_turns(&id).await;
+    state.cua_mcp.evict_bot(&id).await;
     let _ = state
         .sandboxes
         .destroy_bot_sandbox(&auth.workspace_id, &id)
