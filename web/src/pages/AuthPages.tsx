@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Bot, Lock, ShieldCheck } from "lucide-react";
+import { Lock, ShieldCheck } from "lucide-react";
 import { api, extractErrorMessage } from "@/api/client";
+import { BrandIcon } from "@/components/BrandIcon";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -50,9 +51,7 @@ export function SetupPage({ onComplete }: { onComplete: () => void }) {
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <Bot className="h-5 w-5" />
-            </div>
+            <BrandIcon className="h-10 w-10" />
             <div>
               <CardTitle>Initialize kbots</CardTitle>
               <CardDescription>Create your default workspace and owner account</CardDescription>
@@ -156,9 +155,7 @@ export function LoginPage({ onComplete }: { onComplete: () => void }) {
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-              <Bot className="h-5 w-5" />
-            </div>
+            <BrandIcon className="h-10 w-10" />
             <div>
               <CardTitle>Sign in to kbots</CardTitle>
               <CardDescription>Self-hosted multi-bot AI workspace</CardDescription>

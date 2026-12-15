@@ -56,13 +56,15 @@ function formatIdleTimeoutLabel(secs: number): string {
   return rem > 0 ? `${hrs}h ${rem}m` : `${hrs} hr`;
 }
 
+import type { SystemSettingsTab } from "@/pages/SystemSettingsPage";
+
 interface BotFormDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   editingBot?: BotResponse | null;
   emulatorMode?: boolean;
   onSaved?: (bot: BotResponse) => void;
-  onOpenSystemSettings?: () => void;
+  onOpenSystemSettings?: (tab?: SystemSettingsTab) => void;
 }
 
 export function BotFormDialog({
@@ -513,7 +515,7 @@ export function BotFormDialog({
                       className="text-primary underline font-medium"
                       onClick={() => {
                         onOpenChange(false);
-                        onOpenSystemSettings();
+                        onOpenSystemSettings("providers");
                       }}
                     >
                       Configure in System Settings
@@ -787,7 +789,7 @@ export function BotFormDialog({
                         data-testid="sandbox-warning-system-settings-btn"
                         onClick={() => {
                           onOpenChange(false);
-                          onOpenSystemSettings();
+                          onOpenSystemSettings("runtime");
                         }}
                       >
                         System Settings
@@ -902,7 +904,7 @@ export function BotFormDialog({
                         data-testid="sandbox-warning-system-settings-btn"
                         onClick={() => {
                           onOpenChange(false);
-                          onOpenSystemSettings();
+                          onOpenSystemSettings("runtime");
                         }}
                       >
                         System Settings
