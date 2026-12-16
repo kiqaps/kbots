@@ -26,7 +26,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
 base64 = "0.23"
-bollard = "0.18"
+bollard = "0.22"
 bytes = "1.10"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
