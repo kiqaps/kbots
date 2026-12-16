@@ -1151,6 +1151,7 @@ export function WorkspaceShell({
                   team={activeTeam}
                   allBots={bots}
                   workspaceMembers={workspaceMembers}
+                  currentUserHandle={auth.user?.handle}
                   thread={activeThread}
                   onCreateThread={handleCreateThread}
                   onDeleteThread={requestDeleteThread}
@@ -1362,6 +1363,7 @@ export function WorkspaceShell({
                 team={activeTeam}
                 allBots={bots}
                 workspaceMembers={workspaceMembers}
+                currentUserHandle={auth.user?.handle}
                 thread={activeThread}
                 onCreateThread={handleCreateThread}
                 onDeleteThread={requestDeleteThread}
