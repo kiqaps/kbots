@@ -80,6 +80,8 @@ pub struct BotRow {
     pub harness_config_json: String,
     pub sandbox_provider: String,
     pub sandbox_config_json: String,
+    #[sqlx(default)]
+    pub manages_environment: i64,
     pub status: String,
     pub created_at: String,
     pub updated_at: String,

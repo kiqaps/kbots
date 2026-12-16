@@ -605,6 +605,16 @@ pub async fn list_workspace_users(pool: &DbPool, workspace_id: &str) -> Result<V
         .map_err(map_sqlx_err)
 }
 
+pub async fn get_workspace_owner(pool: &DbPool, workspace_id: &str) -> Result<Option<UserRow>> {
+    sqlx::query_as(
+        "SELECT * FROM users WHERE workspace_id = ? AND role = 'owner' ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(map_sqlx_err)
+}
+
 pub async fn update_user_password(
     pool: &DbPool,
     workspace_id: &str,
@@ -778,6 +788,7 @@ pub struct CreateBotParams<'a> {
     pub harness_config_json: &'a str,
     pub sandbox_provider: &'a str,
     pub sandbox_config_json: &'a str,
+    pub manages_environment: bool,
 }
 
 pub async fn create_bot(pool: &DbPool, params: CreateBotParams<'_>) -> Result<BotRow> {
@@ -806,9 +817,10 @@ pub async fn create_bot_with_slug(
                 .await?
         }
     };
-    sqlx::query(
-        "INSERT INTO bots (id, workspace_id, name, slug, description, system_prompt, harness_type, harness_model, harness_config_json, sandbox_provider, sandbox_config_json, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+    let manages_env: i64 = if params.manages_environment { 1 } else { 0 };
+    let insert_with_env = sqlx::query(
+        "INSERT INTO bots (id, workspace_id, name, slug, description, system_prompt, harness_type, harness_model, harness_config_json, sandbox_provider, sandbox_config_json, manages_environment, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
     )
     .bind(&id)
     .bind(params.workspace_id)
@@ -821,11 +833,42 @@ pub async fn create_bot_with_slug(
     .bind(params.harness_config_json)
     .bind(params.sandbox_provider)
     .bind(params.sandbox_config_json)
+    .bind(manages_env)
     .bind(&now)
     .bind(&now)
     .execute(pool)
-    .await
-    .map_err(map_sqlx_err)?;
+    .await;
+    match insert_with_env {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(ref db_err))
+            if !params.manages_environment
+                && db_err
+                    .message()
+                    .contains("no column named manages_environment") =>
+        {
+            sqlx::query(
+                "INSERT INTO bots (id, workspace_id, name, slug, description, system_prompt, harness_type, harness_model, harness_config_json, sandbox_provider, sandbox_config_json, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+            )
+            .bind(&id)
+            .bind(params.workspace_id)
+            .bind(params.name)
+            .bind(&slug)
+            .bind(params.description)
+            .bind(params.system_prompt)
+            .bind(params.harness_type)
+            .bind(params.harness_model)
+            .bind(params.harness_config_json)
+            .bind(params.sandbox_provider)
+            .bind(params.sandbox_config_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        Err(e) => return Err(map_sqlx_err(e)),
+    }
     get_bot(pool, params.workspace_id, &id).await
 }
 
@@ -846,6 +889,20 @@ pub async fn get_bot(pool: &DbPool, workspace_id: &str, bot_id: &str) -> Result<
         .map_err(map_sqlx_err)
 }
 
+pub async fn find_bot_by_slug(
+    pool: &DbPool,
+    workspace_id: &str,
+    slug: &str,
+) -> Result<Option<BotRow>> {
+    let clean = slug.trim().trim_start_matches('@');
+    sqlx::query_as("SELECT * FROM bots WHERE workspace_id = ? AND LOWER(slug) = LOWER(?) LIMIT 1")
+        .bind(workspace_id)
+        .bind(clean)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_sqlx_err)
+}
+
 #[derive(Default)]
 pub struct UpdateBotParams {
     pub name: Option<String>,
@@ -857,6 +914,7 @@ pub struct UpdateBotParams {
     pub harness_config_json: Option<String>,
     pub sandbox_provider: Option<String>,
     pub sandbox_config_json: Option<String>,
+    pub manages_environment: Option<bool>,
     pub status: Option<String>,
 }
 
@@ -900,12 +958,15 @@ pub async fn update_bot(
     if let Some(v) = patch.sandbox_config_json {
         bot.sandbox_config_json = v;
     }
+    if let Some(v) = patch.manages_environment {
+        bot.manages_environment = if v { 1 } else { 0 };
+    }
     if let Some(v) = patch.status {
         bot.status = v;
     }
     bot.updated_at = now_rfc3339();
     sqlx::query(
-        "UPDATE bots SET name=?, slug=?, description=?, system_prompt=?, harness_type=?, harness_model=?, harness_config_json=?, sandbox_provider=?, sandbox_config_json=?, status=?, updated_at=?
+        "UPDATE bots SET name=?, slug=?, description=?, system_prompt=?, harness_type=?, harness_model=?, harness_config_json=?, sandbox_provider=?, sandbox_config_json=?, manages_environment=?, status=?, updated_at=?
          WHERE workspace_id = ? AND id = ?",
     )
     .bind(&bot.name)
@@ -917,6 +978,7 @@ pub async fn update_bot(
     .bind(&bot.harness_config_json)
     .bind(&bot.sandbox_provider)
     .bind(&bot.sandbox_config_json)
+    .bind(bot.manages_environment)
     .bind(&bot.status)
     .bind(&bot.updated_at)
     .bind(workspace_id)
@@ -3444,6 +3506,7 @@ mod llm_provider_tests {
                 harness_config_json: r#"{"preset":"codex","command":"npx","args":["x"],"env":{"A":"1"},"temperature":0.2}"#,
                 sandbox_provider: "none",
                 sandbox_config_json: "{}",
+                manages_environment: false,
             },
         )
         .await
@@ -3573,6 +3636,7 @@ mod llm_provider_tests {
                 harness_config_json: "{}",
                 sandbox_provider: "none",
                 sandbox_config_json: "{}",
+                manages_environment: false,
             },
         )
         .await
@@ -3655,6 +3719,7 @@ mod llm_provider_tests {
                 harness_config_json: "{}",
                 sandbox_provider: "none",
                 sandbox_config_json: "{}",
+                manages_environment: false,
             },
         )
         .await
@@ -3687,6 +3752,7 @@ mod llm_provider_tests {
                 harness_config_json: "{}",
                 sandbox_provider: "none",
                 sandbox_config_json: "{}",
+                manages_environment: false,
             },
             Some("reviewer"),
         )

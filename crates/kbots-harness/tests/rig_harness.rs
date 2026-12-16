@@ -114,6 +114,7 @@ async fn mcp_pool_compliance_disambiguation_headers_is_error_and_stdio_lifecycle
             harness_config_json: "{}",
             sandbox_provider: "none",
             sandbox_config_json: "{}",
+            manages_environment: false,
         },
     )
     .await

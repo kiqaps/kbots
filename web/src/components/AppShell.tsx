@@ -19,6 +19,7 @@ import {
   Plug,
   Plus,
   Settings,
+  Shield,
   Sun,
   Trash2,
   Users,
@@ -586,6 +587,7 @@ export function WorkspaceShell({
   }
 
   const emulatorMode = Boolean(healthQuery.data?.emulator_mode);
+  const isOwner = Boolean(auth.dev_no_auth || auth.user?.role === "owner");
 
   const sidebarContent = (isDrawer: boolean) => {
     const isCollapsed = railCollapsed && !isDrawer;
@@ -688,7 +690,18 @@ export function WorkspaceShell({
                   >
                     <SandboxDot status={b.sandbox_state} provider={b.sandbox_provider} />
                     {!isCollapsed ? (
-                      <span className="truncate">{b.name}</span>
+                      <>
+                        <span className="truncate">{b.name}</span>
+                        {b.manages_environment ? (
+                          <span
+                            title="Manages kbots environment"
+                            data-testid={`bot-env-badge-${b.id}`}
+                            className="shrink-0 text-amber-600 dark:text-amber-400"
+                          >
+                            <Shield className="h-3 w-3" />
+                          </span>
+                        ) : null}
+                      </>
                     ) : null}
                   </button>
                   {!isCollapsed ? (
@@ -1080,6 +1093,16 @@ export function WorkspaceShell({
                 <span className="font-semibold text-sm truncate" data-testid="active-bot-name">
                   {activeBot.name}
                 </span>
+                {activeBot.manages_environment ? (
+                  <Badge
+                    variant="warning"
+                    className="hidden sm:inline-flex items-center gap-1 text-[10px]"
+                    data-testid="active-bot-env-manager-badge"
+                  >
+                    <Shield className="h-3 w-3" />
+                    Env Manager
+                  </Badge>
+                ) : null}
                 <Badge variant="outline" className="hidden sm:inline-flex text-[10px]">
                   {formatBotHarnessLabel(activeBot)}
                 </Badge>
@@ -1597,6 +1620,7 @@ export function WorkspaceShell({
         onOpenChange={setBotDialogOpen}
         editingBot={editingBot}
         emulatorMode={emulatorMode}
+        isOwner={isOwner}
         onDeleteBot={requestDeleteBot}
         onOpenSystemSettings={openSystemSettings}
         onSaved={(saved) => {

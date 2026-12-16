@@ -661,6 +661,7 @@ async fn turn_hook_injects_identity_from_workspace_default_provider() {
             harness_config_json: "{}",
             sandbox_provider: "none",
             sandbox_config_json: "{}",
+            manages_environment: false,
         },
     )
     .await

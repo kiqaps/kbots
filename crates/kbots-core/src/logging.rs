@@ -648,7 +648,9 @@ fn is_sensitive_key(key: &str) -> bool {
 /// Redacts common bearer/session/API token patterns inside arbitrary string log values.
 pub fn redact_string_value(input: &str) -> String {
     let mut out = input.to_string();
-    for prefix in ["Bearer ", "bearer ", "sk-", "kb_", "kbmcp_", "cua_"] {
+    for prefix in [
+        "Bearer ", "bearer ", "sk-", "kb_", "kbmcp_", "kbenv_", "cua_",
+    ] {
         out = redact_prefixed_tokens(&out, prefix);
     }
     if out.len() > MAX_FIELD_STRING_LEN {
@@ -1191,15 +1193,17 @@ mod tests {
         assert!(!is_sensitive_key("token_id"));
 
         let scrubbed = redact_string_value(
-            "failed with Bearer supersecret12345 and sk-proj-secretkey99 and token kb_abcdef123456 and kbmcp_xyz9876543",
+            "failed with Bearer supersecret12345 and sk-proj-secretkey99 and token kb_abcdef123456 and kbmcp_xyz9876543 and kbenv_envsecret42",
         );
         assert!(scrubbed.contains("Bearer [REDACTED]"));
         assert!(scrubbed.contains("sk-[REDACTED]"));
         assert!(scrubbed.contains("kb_[REDACTED]"));
         assert!(scrubbed.contains("kbmcp_[REDACTED]"));
+        assert!(scrubbed.contains("kbenv_[REDACTED]"));
         assert!(!scrubbed.contains("supersecret12345"));
         assert!(!scrubbed.contains("secretkey99"));
         assert!(!scrubbed.contains("abcdef123456"));
+        assert!(!scrubbed.contains("envsecret42"));
     }
 
     #[test]
