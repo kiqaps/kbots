@@ -83,6 +83,11 @@ test("teams: create team, @mentions autocomplete, parallel bots, user notificati
   // 3. Send @all -> both bots reply in parallel!
   await input.fill("@all hello team!");
   await page.getByTestId("chat-send-btn").click();
+  await expect(
+    page
+      .getByTestId("chat-msg-user")
+      .locator('[data-testid="chat-mention"][data-mention-handle="all"][data-mention-kind="all"]'),
+  ).toBeVisible({ timeout: 10_000 });
   await expect(page.getByTestId("chat-msg-assistant")).toHaveCount(2, { timeout: 15_000 });
   await expect(
     page.locator(`[data-testid="chat-msg-assistant"][data-bot-handle="${writerHandle}"]`),
@@ -92,7 +97,7 @@ test("teams: create team, @mentions autocomplete, parallel bots, user notificati
   ).toBeVisible({ timeout: 15_000 });
 
   // 4. Bot writes to shared workspace & triggers bot->bot->user notification chain!
-  const writePrompt = `@${writerHandle} [call:kbots.team_file_write path="draft.md" content="Shared Draft v1"] [simulate:reply mention="${reviewerHandle}" text="Please review draft.md [simulate:reply mention=\\"dev-owner\\" text=\\"Ready for approval!\\"]"]`;
+  const writePrompt = `@${writerHandle} [call:kbots.team_file_write path="draft.md" content="Shared Draft v1"] [simulate:reply mention="${reviewerHandle}" text="Please review draft.md [simulate:reply mention=\\"dev-owner\\" text=\\"Ready for approval! (skip \`@ghost\` and user@example.com)\\"]"]`;
   await input.fill(writePrompt);
   await page.getByTestId("chat-send-btn").click();
 
@@ -100,6 +105,28 @@ test("teams: create team, @mentions autocomplete, parallel bots, user notificati
   await expect(page.getByTestId("chat-timeline")).toContainText("Ready for approval!", {
     timeout: 20_000,
   });
+
+  // Verify assistant Markdown messages style @mentions distinctly (and ignore inline code / emails)
+  await expect(
+    page
+      .locator(`[data-testid="chat-msg-assistant"][data-bot-handle="${writerHandle}"]`)
+      .locator(
+        `[data-testid="chat-mention"][data-mention-handle="${reviewerHandle}"][data-mention-kind="bot"]`,
+      ),
+  ).toBeVisible();
+  await expect(
+    page
+      .locator(`[data-testid="chat-msg-assistant"][data-bot-handle="${reviewerHandle}"]`)
+      .locator(
+        '[data-testid="chat-mention"][data-mention-handle="dev-owner"][data-mention-kind="self"]',
+      ),
+  ).toBeVisible();
+  await expect(
+    page.locator('[data-testid="chat-mention"][data-mention-handle="ghost"]'),
+  ).toHaveCount(0);
+  await expect(
+    page.locator('[data-testid="chat-mention"][data-mention-handle="example"]'),
+  ).toHaveCount(0);
 
   // 5. Verify notification arrived with direct link to the team thread
   const teamThreadUrl = page.url();

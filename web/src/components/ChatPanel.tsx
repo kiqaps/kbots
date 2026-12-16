@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -20,7 +20,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   api,
@@ -30,10 +30,19 @@ import {
   type ThreadRow,
   type WorkspaceMemberSummary,
 } from "@/api/client";
+import { MentionChip } from "@/components/ChatMention";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  rehypeChatMentions,
+  splitTextWithMentions,
+  type MentionMeta,
+} from "@/lib/mentions";
 import type { SystemSettingsTab } from "@/pages/SystemSettingsPage";
+
+const REMARK_PLUGINS = [remarkGfm];
+const TEAM_REHYPE_PLUGINS = [rehypeChatMentions];
 
 interface ToolEvent {
   id: string;
@@ -74,24 +83,23 @@ function advanceSafeBoundary(text: string, targetIndex: number): number {
   return targetIndex;
 }
 
-function renderTextWithMentions(text: string, onPrimaryBubble: boolean) {
-  const parts = text.split(/(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,47})/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith("@") && part.length > 1) {
+function renderTextWithMentions(
+  text: string,
+  onPrimaryBubble: boolean,
+  resolveMention: (handle: string) => MentionMeta,
+) {
+  return splitTextWithMentions(text, { ignoreBackticks: true }).map((seg, idx) => {
+    if (seg.type === "mention") {
       return (
-        <span
+        <MentionChip
           key={idx}
-          className={`inline-block rounded px-1 py-0 font-mono text-[0.92em] font-semibold ${
-            onPrimaryBubble
-              ? "bg-primary-foreground/20 text-primary-foreground"
-              : "bg-primary/15 text-primary"
-          }`}
-        >
-          {part}
-        </span>
+          raw={seg.raw}
+          meta={resolveMention(seg.handle)}
+          onPrimaryBubble={onPrimaryBubble}
+        />
       );
     }
-    return <span key={idx}>{part}</span>;
+    return <span key={idx}>{seg.value}</span>;
   });
 }
 
@@ -209,6 +217,7 @@ interface ChatPanelProps {
   team?: TeamResponse | null;
   allBots?: BotResponse[];
   workspaceMembers?: WorkspaceMemberSummary[];
+  currentUserHandle?: string | null;
   thread: ThreadRow | null;
   onCreateThread: () => Promise<ThreadRow | null>;
   onDeleteThread?: (thread: ThreadRow) => void;
@@ -222,6 +231,7 @@ export function ChatPanel({
   team,
   allBots = [],
   workspaceMembers = [],
+  currentUserHandle,
   thread,
   onCreateThread,
   onDeleteThread,
@@ -284,6 +294,75 @@ export function ChatPanel({
     for (const m of workspaceMembers) map.set(m.id, m);
     return map;
   }, [workspaceMembers]);
+
+  const botsByHandle = useMemo(() => {
+    const map = new Map<string, BotResponse>();
+    for (const b of allBots) map.set(b.slug.toLowerCase(), b);
+    if (team) {
+      for (const b of team.bots) map.set(b.slug.toLowerCase(), b);
+    }
+    if (bot) map.set(bot.slug.toLowerCase(), bot);
+    return map;
+  }, [allBots, team, bot]);
+
+  const membersByHandle = useMemo(() => {
+    const map = new Map<string, WorkspaceMemberSummary>();
+    for (const m of workspaceMembers) {
+      if (m.handle) map.set(m.handle.toLowerCase(), m);
+    }
+    return map;
+  }, [workspaceMembers]);
+
+  const resolveMentionMeta = useCallback(
+    (handle: string): MentionMeta => {
+      const normalized = handle.toLowerCase();
+      if (normalized === "all") {
+        return { kind: "all", handle: "all", label: "All Team Bots" };
+      }
+      const matchedBot = botsByHandle.get(normalized);
+      if (matchedBot) {
+        return { kind: "bot", handle: matchedBot.slug, label: matchedBot.name };
+      }
+      const matchedMember = membersByHandle.get(normalized);
+      if (matchedMember) {
+        const isSelf = Boolean(
+          currentUserHandle &&
+            matchedMember.handle.toLowerCase() === currentUserHandle.toLowerCase(),
+        );
+        return {
+          kind: isSelf ? "self" : "user",
+          handle: matchedMember.handle,
+          label: matchedMember.display_name,
+        };
+      }
+      if (currentUserHandle && normalized === currentUserHandle.toLowerCase()) {
+        return { kind: "self", handle: currentUserHandle, label: currentUserHandle };
+      }
+      return { kind: "unknown", handle: normalized };
+    },
+    [botsByHandle, membersByHandle, currentUserHandle],
+  );
+
+  const markdownComponents = useMemo<Components>(
+    () => ({
+      code: ({ className, children }) => (
+        <CodeBlock className={className}>{children}</CodeBlock>
+      ),
+      span: ({ node: _node, children, ...props }) => {
+        const attrs = props as Record<string, unknown>;
+        const mentionHandle = attrs["data-mention"];
+        if (typeof mentionHandle === "string" && mentionHandle.length > 0) {
+          const raw =
+            typeof attrs["data-mention-raw"] === "string"
+              ? attrs["data-mention-raw"]
+              : `@${mentionHandle}`;
+          return <MentionChip raw={raw} meta={resolveMentionMeta(mentionHandle)} />;
+        }
+        return <span {...props}>{children}</span>;
+      },
+    }),
+    [resolveMentionMeta],
+  );
 
   const mentionOptions = useMemo<MentionOption[]>(() => {
     if (!team) return [];
@@ -1172,7 +1251,9 @@ export function ChatPanel({
 
                   {isUser ? (
                     <p className="whitespace-pre-wrap">
-                      {isTeamMode ? renderTextWithMentions(msg.content, true) : msg.content}
+                      {isTeamMode
+                        ? renderTextWithMentions(msg.content, true, resolveMentionMeta)
+                        : msg.content}
                     </p>
                   ) : msg.content ? (
                     <div
@@ -1182,12 +1263,9 @@ export function ChatPanel({
                       data-streaming={msg.status === "streaming" ? "true" : undefined}
                     >
                       <ReactMarkdown
-                        remarkPlugins={[remarkGfm]}
-                        components={{
-                          code: ({ className, children }) => (
-                            <CodeBlock className={className}>{children}</CodeBlock>
-                          ),
-                        }}
+                        remarkPlugins={REMARK_PLUGINS}
+                        rehypePlugins={isTeamMode ? TEAM_REHYPE_PLUGINS : undefined}
+                        components={markdownComponents}
                       >
                         {msg.content}
                       </ReactMarkdown>
