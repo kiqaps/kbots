@@ -9,6 +9,7 @@ import {
   Download,
   Loader2,
   PlugZap,
+  Shield,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -19,6 +20,7 @@ import {
   type OpenAiApiMode,
   extractErrorMessage,
 } from "@/api/client";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -29,6 +31,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
   buildRigHarnessConfig,
@@ -65,6 +68,7 @@ interface BotFormDialogProps {
   onOpenChange: (open: boolean) => void;
   editingBot?: BotResponse | null;
   emulatorMode?: boolean;
+  isOwner?: boolean;
   onSaved?: (bot: BotResponse) => void;
   onDeleteBot?: (bot: BotResponse) => void;
   onOpenSystemSettings?: (tab?: SystemSettingsTab) => void;
@@ -75,6 +79,7 @@ export function BotFormDialog({
   onOpenChange,
   editingBot,
   emulatorMode,
+  isOwner = true,
   onSaved,
   onDeleteBot,
   onOpenSystemSettings,
@@ -89,6 +94,7 @@ export function BotFormDialog({
     emulatorMode ? "emulator_cua" : "none",
   );
   const [sandboxIdleTimeout, setSandboxIdleTimeout] = useState("");
+  const [managesEnvironment, setManagesEnvironment] = useState(false);
   const [selectedIntIds, setSelectedIntIds] = useState<string[]>([]);
   const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
 
@@ -219,6 +225,7 @@ export function BotFormDialog({
           ? (editingBot.sandbox_config as Record<string, unknown>).idle_timeout_secs
           : undefined;
       setSandboxIdleTimeout(typeof rawIdle === "number" ? String(rawIdle) : "");
+      setManagesEnvironment(Boolean(editingBot.manages_environment));
       const hydrated = hydrateRigFormState(editingBot.harness_config);
       setProviderId(hydrated.providerId);
       setApiMode(hydrated.apiMode);
@@ -237,6 +244,7 @@ export function BotFormDialog({
       setHarnessModel("");
       setSandboxProvider(emulatorMode ? "emulator_cua" : "none");
       setSandboxIdleTimeout("");
+      setManagesEnvironment(false);
       setSelectedIntIds([]);
       setSelectedSkillIds([]);
       setProviderId("");
@@ -390,6 +398,7 @@ export function BotFormDialog({
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
             sandbox_config: baseSandboxConfig,
+            ...(isOwner ? { manages_environment: managesEnvironment } : {}),
           },
         });
         if (apiErr || !data) {
@@ -408,6 +417,7 @@ export function BotFormDialog({
             harness_config: harnessConfig,
             sandbox_provider: sandboxProvider,
             sandbox_config: baseSandboxConfig,
+            manages_environment: isOwner ? managesEnvironment : false,
           },
         });
         if (apiErr || !data) {
@@ -1091,6 +1101,58 @@ export function BotFormDialog({
                   </span>
                 </p>
               )
+            ) : null}
+          </div>
+
+          <div
+            className={`rounded-lg border p-3 space-y-1.5 transition-colors ${
+              managesEnvironment ? "border-amber-500/40 bg-amber-500/5" : "bg-muted/20"
+            }`}
+            data-testid="bot-env-management-section"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                <Shield
+                  className={`h-4 w-4 shrink-0 mt-0.5 ${
+                    managesEnvironment
+                      ? "text-amber-600 dark:text-amber-400"
+                      : "text-muted-foreground"
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <label
+                      htmlFor="bot-manages-env"
+                      className="text-xs font-medium cursor-pointer"
+                    >
+                      Manage kbots Environment
+                    </label>
+                    {managesEnvironment ? (
+                      <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+                        Full Admin Access
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground mt-0.5">
+                    Allows this bot to create and manage bots &amp; teams, configure LLM providers
+                    &amp; integrations, manage skills, adjust all workspace settings, and interact
+                    with other bots (including any future kbots APIs).
+                  </p>
+                </div>
+              </div>
+              <Switch
+                id="bot-manages-env"
+                data-testid="bot-manages-environment-switch"
+                aria-label="Manage kbots Environment"
+                checked={managesEnvironment}
+                disabled={!isOwner}
+                onCheckedChange={setManagesEnvironment}
+              />
+            </div>
+            {!isOwner ? (
+              <p className="text-[11px] text-muted-foreground pt-0.5">
+                Only workspace owners can grant or modify environment management permissions.
+              </p>
             ) : null}
           </div>
 

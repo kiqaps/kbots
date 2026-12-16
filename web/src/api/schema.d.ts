@@ -1335,6 +1335,7 @@ export interface components {
             harness_model?: string | null;
             harness_type: string;
             id: string;
+            manages_environment: boolean;
             name: string;
             sandbox_config: unknown;
             sandbox_provider: string;
@@ -1363,6 +1364,7 @@ export interface components {
             harness_config?: unknown;
             harness_model?: string | null;
             harness_type?: string | null;
+            manages_environment?: boolean;
             name: string;
             sandbox_config?: unknown;
             sandbox_provider?: string | null;
@@ -1994,6 +1996,7 @@ export interface components {
             harness_config?: unknown;
             harness_model?: string | null;
             harness_type?: string | null;
+            manages_environment?: boolean | null;
             name?: string | null;
             sandbox_config?: unknown;
             sandbox_provider?: string | null;

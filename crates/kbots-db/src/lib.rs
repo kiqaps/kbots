@@ -145,6 +145,7 @@ mod tests {
                 harness_config_json: "{}",
                 sandbox_provider: "emulator_cua",
                 sandbox_config_json: "{}",
+                manages_environment: false,
             },
         )
         .await

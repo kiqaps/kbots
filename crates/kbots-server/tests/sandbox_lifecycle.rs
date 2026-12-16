@@ -37,6 +37,7 @@ async fn sandbox_lifecycle_wake_cua_mcp_queue_leases_and_idle_sweeper() {
             harness_config_json: "{}",
             sandbox_provider: "emulator_cua",
             sandbox_config_json: "{}",
+            manages_environment: false,
         },
     )
     .await
@@ -54,6 +55,7 @@ async fn sandbox_lifecycle_wake_cua_mcp_queue_leases_and_idle_sweeper() {
             harness_config_json: "{}",
             sandbox_provider: "emulator_cua",
             sandbox_config_json: "{}",
+            manages_environment: false,
         },
     )
     .await

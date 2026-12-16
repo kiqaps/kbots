@@ -1271,6 +1271,7 @@ async fn structured_log_redaction_and_legacy_acp_migration() {
             harness_config_json: r#"{"preset":"omp","command":"omp","args":["acp"],"env":{"X":"1"},"temperature":0.4}"#,
             sandbox_provider: "none",
             sandbox_config_json: "{}",
+            manages_environment: false,
         },
     )
     .await

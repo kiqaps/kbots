@@ -37,6 +37,7 @@ pub struct BotResponse {
     pub harness_config: serde_json::Value,
     pub sandbox_provider: String,
     pub sandbox_config: serde_json::Value,
+    pub manages_environment: bool,
     pub status: String,
     pub sandbox_state: String,
     pub created_at: String,
@@ -69,6 +70,7 @@ pub(crate) async fn to_bot_response(state: &AppState, bot: BotRow) -> BotRespons
         sandbox_provider: bot.sandbox_provider,
         sandbox_config: serde_json::from_str(&bot.sandbox_config_json)
             .unwrap_or_else(|_| serde_json::json!({})),
+        manages_environment: bot.manages_environment != 0,
         status: bot.status,
         sandbox_state: sb_state,
         created_at: bot.created_at,
@@ -89,6 +91,8 @@ pub struct CreateBotRequest {
     pub harness_config: Option<serde_json::Value>,
     pub sandbox_provider: Option<String>,
     pub sandbox_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub manages_environment: bool,
 }
 
 fn deserialize_nullable_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -111,6 +115,7 @@ pub struct UpdateBotRequest {
     pub harness_config: Option<serde_json::Value>,
     pub sandbox_provider: Option<String>,
     pub sandbox_config: Option<serde_json::Value>,
+    pub manages_environment: Option<bool>,
     pub status: Option<String>,
 }
 
@@ -163,6 +168,11 @@ pub async fn create_bot(
 ) -> ApiResult<(StatusCode, Json<BotResponse>)> {
     if req.name.trim().is_empty() {
         return Err(ApiError::bad_request("bot name is required"));
+    }
+    if req.manages_environment && !auth.is_owner() {
+        return Err(ApiError::forbidden(
+            "only workspace owners can create environment-managing bots",
+        ));
     }
     let default_harness = if state.emulator_mode {
         "emulator"
@@ -226,6 +236,7 @@ pub async fn create_bot(
             harness_config_json: &harness_cfg_str,
             sandbox_provider: req.sandbox_provider.as_deref().unwrap_or(default_sandbox),
             sandbox_config_json: &sandbox_cfg_str,
+            manages_environment: req.manages_environment,
         },
         req.slug.as_deref(),
     )
@@ -274,6 +285,13 @@ pub async fn update_bot(
     Path(id): Path<String>,
     Json(req): Json<UpdateBotRequest>,
 ) -> ApiResult<Json<BotResponse>> {
+    let existing = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
+    if (existing.manages_environment != 0 || req.manages_environment.is_some()) && !auth.is_owner()
+    {
+        return Err(ApiError::forbidden(
+            "only workspace owners can modify environment-managing bots or change environment management permissions",
+        ));
+    }
     if let Some(ref hc) = req.harness_config
         && !hc.is_object()
     {
@@ -302,7 +320,6 @@ pub async fn update_bot(
         .harness_model
         .map(|opt| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
     if cleaned_harness_model.is_some() || req.harness_type.is_some() {
-        let existing = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
         let effective_harness = req
             .harness_type
             .as_deref()
@@ -338,6 +355,7 @@ pub async fn update_bot(
             sandbox_config_json: req
                 .sandbox_config
                 .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "{}".to_string())),
+            manages_environment: req.manages_environment,
             status: req.status,
         },
     )
@@ -363,7 +381,12 @@ pub async fn delete_bot(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let _ = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
+    let existing = repos::get_bot(&state.db, &auth.workspace_id, &id).await?;
+    if existing.manages_environment != 0 && !auth.is_owner() {
+        return Err(ApiError::forbidden(
+            "only workspace owners can delete environment-managing bots",
+        ));
+    }
     let thread_ids = repos::list_bot_thread_ids(&state.db, &auth.workspace_id, &id).await?;
     state.turns.cancel_bot_turns(&id).await;
     state.cua_mcp.evict_bot(&id).await;
@@ -675,6 +698,22 @@ pub async fn send_thread_message(
         && repos::count_thread_user_messages(&state.db, &auth.workspace_id, &id).await? == 0;
 
     let (user_message, assistant_messages) = if let Some(ref team_id) = thread.team_id {
+        if !auth.is_owner() {
+            let team_bots = repos::list_team_bots(&state.db, &auth.workspace_id, team_id).await?;
+            let ws_users = repos::list_workspace_users(&state.db, &auth.workspace_id).await?;
+            let resolved = crate::mentions::resolve_team_mentions(
+                &req.content,
+                &team_bots,
+                &ws_users,
+                None,
+                Some(&auth.user_id),
+            );
+            if resolved.bots.iter().any(|b| b.manages_environment != 0) {
+                return Err(ApiError::forbidden(
+                    "only workspace owners can invoke environment-managing bots",
+                ));
+            }
+        }
         state
             .turns
             .start_team_message(
@@ -692,6 +731,11 @@ pub async fn send_thread_message(
             .as_deref()
             .ok_or_else(|| ApiError::internal("thread has neither bot_id nor team_id"))?;
         let bot = repos::get_bot(&state.db, &auth.workspace_id, bot_id).await?;
+        if bot.manages_environment != 0 && !auth.is_owner() {
+            return Err(ApiError::forbidden(
+                "only workspace owners can interact with environment-managing bots",
+            ));
+        }
         let (user_msg, assistant_msg, _join) = state
             .turns
             .start_chat_turn(

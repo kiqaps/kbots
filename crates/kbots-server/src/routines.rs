@@ -323,6 +323,20 @@ pub async fn list_bot_routines(
     Ok(Json(rows.into_iter().map(RoutineResponse::from).collect()))
 }
 
+async fn require_owner_if_env_manager_bot(
+    state: &AppState,
+    auth: &AuthContext,
+    bot_id: &str,
+) -> ApiResult<()> {
+    let bot = repos::get_bot(&state.db, &auth.workspace_id, bot_id).await?;
+    if bot.manages_environment != 0 && !auth.is_owner() {
+        return Err(ApiError::forbidden(
+            "only workspace owners can manage routines on environment-managing bots",
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/api/bots/{id}/routines",
@@ -337,6 +351,7 @@ pub async fn create_bot_routine(
     Path(bot_id): Path<String>,
     Json(req): Json<CreateRoutineRequest>,
 ) -> ApiResult<(StatusCode, Json<CreateRoutineResponse>)> {
+    require_owner_if_env_manager_bot(&state, &auth, &bot_id).await?;
     if req.name.trim().is_empty() || req.prompt.trim().is_empty() {
         return Err(ApiError::bad_request("name and prompt are required"));
     }
@@ -422,6 +437,7 @@ pub async fn update_routine(
     Json(req): Json<UpdateRoutineRequest>,
 ) -> ApiResult<Json<RoutineResponse>> {
     let existing = repos::get_routine(&state.db, &auth.workspace_id, &id).await?;
+    require_owner_if_env_manager_bot(&state, &auth, &existing.bot_id).await?;
     let eff_cron = req
         .cron_expr
         .as_ref()
@@ -480,6 +496,8 @@ pub async fn delete_routine(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
+    let existing = repos::get_routine(&state.db, &auth.workspace_id, &id).await?;
+    require_owner_if_env_manager_bot(&state, &auth, &existing.bot_id).await?;
     repos::delete_routine(&state.db, &auth.workspace_id, &id).await?;
     state.scheduler.notify_change();
     Ok(StatusCode::NO_CONTENT)
@@ -498,6 +516,7 @@ pub async fn trigger_routine_now(
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<RoutineRunRow>)> {
     let routine = repos::get_routine(&state.db, &auth.workspace_id, &id).await?;
+    require_owner_if_env_manager_bot(&state, &auth, &routine.bot_id).await?;
     let run = repos::insert_queued_routine_run(
         &state.db,
         &auth.workspace_id,

@@ -4179,6 +4179,7 @@
           "harness_config",
           "sandbox_provider",
           "sandbox_config",
+          "manages_environment",
           "status",
           "sandbox_state",
           "created_at",
@@ -4203,6 +4204,9 @@
           },
           "id": {
             "type": "string"
+          },
+          "manages_environment": {
+            "type": "boolean"
           },
           "name": {
             "type": "string"
@@ -4300,6 +4304,9 @@
               "string",
               "null"
             ]
+          },
+          "manages_environment": {
+            "type": "boolean"
           },
           "name": {
             "type": "string"
@@ -6913,6 +6920,12 @@
           "harness_type": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "manages_environment": {
+            "type": [
+              "boolean",
               "null"
             ]
           },

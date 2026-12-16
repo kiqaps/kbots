@@ -3,6 +3,7 @@ pub mod auth;
 pub mod chat;
 pub mod computer;
 pub mod cua_mcp;
+pub mod env_mcp;
 pub mod error;
 pub mod integrations;
 pub mod mentions;
@@ -150,6 +151,31 @@ fn render_bot_identity_section(
         return None;
     }
     Some(format!("## Identity\n{}", lines.join("\n")))
+}
+
+async fn render_environment_management_section(
+    db: &DbPool,
+    workspace_id: &str,
+    bot: &BotRow,
+) -> String {
+    let workspace_label = repos::get_workspace(db, workspace_id)
+        .await
+        .map(|ws| format!("{} (id: `{}`)", ws.name, ws.id))
+        .unwrap_or_else(|_| format!("`{workspace_id}`"));
+    format!(
+        "## Environment Management\n\
+         You are authorized as a **kbots Environment Manager** with full workspace owner permissions for workspace {workspace_label}.\n\
+         - Your bot ID is `{}` and your mention handle is `@{}`.\n\
+         - You have access to the `kbots_env` MCP tools to inspect and manage every aspect of kbots — including bots, teams, LLM providers, integrations, skills, routines, sandboxes, memories, workspace settings, users, notifications, system logs, and any new features added to kbots in the future:\n\
+           1. `api_list`: Discover all available kbots REST API endpoints and tags from the live OpenAPI specification (optionally filter by `tag` or `query`).\n\
+           2. `api_describe`: Inspect exact path/query parameters, request body JSON schema, enums, required fields, and response schemas for any endpoint before calling it.\n\
+           3. `api_request`: Execute any `/api/...` request (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) with workspace owner privileges.\n\
+           4. `chat_with_bot`: Send a message to another bot (by `bot_id`, `bot_handle`, or `thread_id`) or a team (`team_id`) and await their reply directly.\n\
+         - Always inspect unfamiliar endpoints with `api_list` / `api_describe` instead of guessing paths or request fields.\n\
+         - When creating `rig` bots via `POST /api/bots`, remember `harness_model` is required (you can inspect available providers/models via `/api/providers` and `/api/providers/discover-models`).\n\
+         - Verify target IDs carefully before destructive actions (deleting bots, teams, providers, skills, or integrations).",
+        bot.id, bot.slug
+    )
 }
 
 async fn render_team_context_section(
@@ -319,6 +345,19 @@ impl TurnContextHook for SandboxTurnHook {
             });
         }
 
+        // 2b. Environment Management /mcp/environment (only for bots marked manages_environment)
+        if bot.manages_environment != 0
+            && let (Some(base_url), Some(token)) = (&base_url_opt, &turn_token)
+        {
+            let mut env_headers = BTreeMap::new();
+            env_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            servers.push(McpServerConfig::Http {
+                name: "kbots_env".to_string(),
+                url: format!("{base_url}/mcp/environment"),
+                headers: env_headers,
+            });
+        }
+
         // 3. Enabled bot-attached integrations (mcp_http, mcp_stdio, slack, github)
         if let Ok(attached) = repos::list_bot_integrations(&self.db, workspace_id, &bot.id).await {
             for row in attached {
@@ -407,6 +446,12 @@ impl TurnContextHook for SandboxTurnHook {
             provider_label.as_deref(),
             model_label.as_deref(),
         );
+
+        let env_management_section = if bot.manages_environment != 0 {
+            Some(render_environment_management_section(&self.db, workspace_id, bot).await)
+        } else {
+            None
+        };
 
         let team_section = match team_id {
             Some(tid) => {
@@ -507,6 +552,9 @@ impl TurnContextHook for SandboxTurnHook {
         if let Some(identity) = identity_section {
             sections.push(identity);
         }
+        if let Some(env_mgmt) = env_management_section {
+            sections.push(env_mgmt);
+        }
         if let Some(team_ctx) = team_section {
             sections.push(team_ctx);
         }
@@ -541,6 +589,7 @@ pub struct AppState {
     pub turns: Arc<TurnCoordinator>,
     pub scheduler: Arc<RoutineScheduler>,
     pub internal_mcp: Arc<InternalMcpState>,
+    pub env_mcp: Arc<env_mcp::EnvMcpState>,
     pub cua_mcp: Arc<cua_mcp::CuaMcpProxy>,
     pub internal_base_url: Arc<RwLock<Option<String>>>,
     pub emulator_cluster_info: Arc<RwLock<Option<EmulatorClusterInfo>>>,
@@ -719,6 +768,7 @@ impl AppState {
                 },
             )),
         );
+        let env_mcp = Arc::new(env_mcp::EnvMcpState::new());
         let cua_mcp = Arc::new(cua_mcp::CuaMcpProxy::new());
         let device_auth_sessions = Arc::new(providers::DeviceAuthSessionStore::new());
 
@@ -731,6 +781,7 @@ impl AppState {
             turns,
             scheduler,
             internal_mcp,
+            env_mcp,
             cua_mcp,
             internal_base_url,
             emulator_cluster_info,
@@ -1380,6 +1431,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/mcp/cua",
             post(cua_mcp::handle_cua_mcp).delete(cua_mcp::handle_cua_mcp_delete),
+        )
+        .route(
+            "/mcp/environment",
+            post(env_mcp::handle_env_mcp).delete(env_mcp::handle_env_mcp_delete),
         )
         .route(
             "/api/webhooks/integrations/slack/{id}",

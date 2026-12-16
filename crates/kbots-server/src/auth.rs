@@ -9,8 +9,9 @@ use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
 use chrono::{Duration, Utc};
-use kbots_core::{format_rfc3339, generate_random_token, sha256_hex};
+use kbots_core::{SecretCipher, format_rfc3339, generate_random_token, sha256_hex};
 use kbots_db::repos;
 use kbots_db::{ApiTokenRow, PublicUser, UserRow, WorkspaceRow};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,59 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
 pub const SESSION_COOKIE_NAME: &str = "kbots_session";
+pub const ENV_MANAGER_TOKEN_PREFIX: &str = "kbenv_";
 const SESSION_TTL_DAYS: i64 = 14;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvManagerTokenClaims {
+    pub workspace_id: String,
+    pub bot_id: String,
+    pub user_id: String,
+    pub exp_unix: i64,
+}
+
+pub fn mint_env_manager_token(
+    cipher: &SecretCipher,
+    workspace_id: &str,
+    bot_id: &str,
+    user_id: &str,
+    ttl: std::time::Duration,
+) -> ApiResult<String> {
+    let claims = EnvManagerTokenClaims {
+        workspace_id: workspace_id.to_string(),
+        bot_id: bot_id.to_string(),
+        user_id: user_id.to_string(),
+        exp_unix: Utc::now().timestamp() + (ttl.as_secs() as i64).max(1),
+    };
+    let val = serde_json::to_value(&claims)
+        .map_err(|e| ApiError::internal(format!("failed to encode env manager claims: {e}")))?;
+    let blob = cipher
+        .encrypt_json(&val)
+        .map_err(|e| ApiError::internal(format!("failed to encrypt env manager token: {e}")))?;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blob);
+    Ok(format!("{ENV_MANAGER_TOKEN_PREFIX}{encoded}"))
+}
+
+pub fn verify_env_manager_token(
+    cipher: &SecretCipher,
+    raw_token: &str,
+) -> ApiResult<EnvManagerTokenClaims> {
+    let encoded = raw_token
+        .strip_prefix(ENV_MANAGER_TOKEN_PREFIX)
+        .ok_or_else(|| ApiError::unauthorized("invalid environment manager token prefix"))?;
+    let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| ApiError::unauthorized("malformed environment manager token"))?;
+    let val = cipher
+        .decrypt_json(&blob)
+        .map_err(|_| ApiError::unauthorized("invalid or tampered environment manager token"))?;
+    let claims: EnvManagerTokenClaims = serde_json::from_value(val)
+        .map_err(|_| ApiError::unauthorized("invalid environment manager token claims"))?;
+    if Utc::now().timestamp() > claims.exp_unix {
+        return Err(ApiError::unauthorized("environment manager token expired"));
+    }
+    Ok(claims)
+}
 
 pub fn hash_password(password: &str) -> Result<String, ApiError> {
     let salt = SaltString::generate(&mut OsRng);
@@ -88,8 +141,41 @@ pub async fn resolve_auth_from_headers(
     state: &AppState,
     headers: &HeaderMap,
 ) -> ApiResult<Option<AuthContext>> {
-    // 1. Bearer token (`Authorization: Bearer kb_...`)
+    // 1. Bearer token (`Authorization: Bearer kb_...` or internal `kbenv_...`)
     if let Some(bearer) = extract_bearer_token(headers) {
+        if bearer.starts_with(ENV_MANAGER_TOKEN_PREFIX) {
+            let claims = verify_env_manager_token(&state.cipher, &bearer)?;
+            let bot = repos::get_bot(&state.db, &claims.workspace_id, &claims.bot_id)
+                .await
+                .map_err(|_| ApiError::unauthorized("environment manager bot no longer exists"))?;
+            if bot.manages_environment == 0 {
+                tracing::warn!(
+                    target: "kbots_server::auth",
+                    workspace_id = %claims.workspace_id,
+                    bot_id = %claims.bot_id,
+                    "rejected environment manager token: bot permission revoked"
+                );
+                return Err(ApiError::forbidden(
+                    "bot is not authorized to manage the environment",
+                ));
+            }
+            let user =
+                repos::get_user_in_workspace(&state.db, &claims.workspace_id, &claims.user_id)
+                    .await
+                    .map_err(|_| ApiError::unauthorized("workspace owner no longer exists"))?;
+            if user.role != "owner" {
+                return Err(ApiError::forbidden(
+                    "environment manager requires workspace owner context",
+                ));
+            }
+            return Ok(Some(AuthContext {
+                workspace_id: user.workspace_id.clone(),
+                user_id: user.id.clone(),
+                role: user.role.clone(),
+                user,
+            }));
+        }
+
         let hash = sha256_hex(&bearer);
         if let Some(user) = repos::resolve_api_token_user(&state.db, &hash).await? {
             return Ok(Some(AuthContext {

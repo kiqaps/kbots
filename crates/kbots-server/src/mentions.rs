@@ -212,6 +212,7 @@ Também vale @ALL e duplicata @dev.
             harness_config_json: "{}".to_string(),
             sandbox_provider: "none".to_string(),
             sandbox_config_json: "{}".to_string(),
+            manages_environment: 0,
             status: "active".to_string(),
             created_at: String::new(),
             updated_at: String::new(),
