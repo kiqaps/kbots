@@ -32,7 +32,7 @@ chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive", "env"] }
-croner = "2.1"
+croner = "5.0"
 flate2 = "1.1"
 futures = "0.3"
 hex = "0.4"
